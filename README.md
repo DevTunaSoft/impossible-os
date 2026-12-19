@@ -43,6 +43,14 @@
 > [!NOTE]
 > **Status: pre-alpha, targeting a first public release on <!-- project:release_date_long -->August 8, 2028<!-- /project -->.** It boots on real hardware and runs a desktop, but it is not ready for daily use. The roadmap spans <!-- project:stat_todo_files -->243<!-- /project --> planning files across <!-- project:stat_todo_domains -->18<!-- /project --> domains, and <!-- project:stat_test_suites -->4,499<!-- /project --> kernel test suites (<!-- project:stat_test_assertions -->26,875<!-- /project --> assertion sites) run after every commit.
 
+
+## DevTunaSoft fork: Universal OS exploration
+
+This repository is a fork of [Rizonesoft's Impossible OS](https://github.com/rizonesoft/impossible-os). The DevTunaSoft fork is exploring this codebase as a starting point for Universal OS, with a long-term goal of running Windows, Linux, and Android applications in one operating system without requiring virtual machines or containers.
+
+This is a proposed direction, not an implemented capability or compatibility claim. The current codebase is x86-64 and Win32-first. Its [Linux compatibility roadmap](todo/10-platform-services/TODO-10-linux-compat.md) and [Android compatibility research](todo/18-future-research/TODO-06-android-app-compatibility.md) need to be reviewed against Universal OS requirements before an implementation plan is chosen. Upstream attribution and the GPL-3.0 license are preserved.
+
+
 ## Contents
 
 - [Why Impossible OS](#why-impossible-os)
