@@ -23,6 +23,7 @@
 #include "kernel/sched/irql.h"
 #include "kernel/acpi.h"    /* MAX_CPUS */
 #include "kernel/cpuid.h"   /* cpu_feature_mask_t */
+#include "kernel/timer.h"   /* timer_span_t */
 
 /* ---- AP trampoline data area layout ----
  * Shared data lives INSIDE the trampoline page at offset 0xE00 (phys 0x8E00).
@@ -148,6 +149,10 @@ uint64_t smp_us_to_tsc(uint32_t us, uint64_t tsc_hz);
  * there is none. Pure. */
 uint64_t smp_pick_tsc_hz(uint64_t mono_hz, uint64_t loader_hz);
 
+/* The same for a delay that must last: 0 unless the TSC is invariant, since any
+ * other may have sped up since its rate was measured. Pure. */
+uint64_t smp_delay_hz(uint64_t mono_hz, uint64_t loader_hz, int invariant);
+
 /* The TSC rate to time waits with on a machine whose loader gave none: the
  * cycles over SMP_TICK_SPAN ticks, MONO_TSC_HZ_MAX at most. A pending tick is up
  * to one period late, so the span is counted as SMP_TICK_SPAN - 1 periods, and a
@@ -177,23 +182,34 @@ uint64_t smp_ticks(uint32_t us);
 uint64_t smp_min_ticks(uint32_t us, uint64_t known_hz);
 
 /* A wait for another CPU or its interrupt controller, usable with interrupts
- * off. It is over after `us` microseconds of the TSC, or once that has not moved
- * for SMP_WAIT_STILL_PER_US looks in a row for each of them: nothing else runs on
+ * off. It is over after `us` microseconds of the TSC, or once that has not got further
+ * for SMP_WAIT_STILL_PER_US looks in a row for each of them; without a rate (a TSC that the
+ * clock refused) the looks alone end it: nothing else runs on
  * this CPU then to notice that the counter has stopped. A look costs a fenced
  * TSC read and the caller's pause, 10 to 60 ns, so a wait on a stopped counter is
  * never shorter than asked and at most about eight times as long. */
 #define SMP_WAIT_STILL_PER_US 128u
 typedef struct smp_wait {
     uint64_t (*now)(void);
-    uint64_t start, budget;
-    uint64_t last, still, still_max;
+    uint64_t last;
+    timer_span_t span;
+    int timed;                  /* time can end it */
 } smp_wait_t;
 void smp_wait_begin(smp_wait_t *w, uint32_t us);
+void smp_wait_set(smp_wait_t *w, uint32_t us, uint64_t tsc_hz);     /* tsc_hz 0 = no rate */
 int smp_wait_over(smp_wait_t *w);       /* stays over */
+/* Does time end it? A wait that is only worth its few microseconds is left out otherwise. */
+static inline int smp_wait_timed(const smp_wait_t *w)
+{
+    return w->timed;
+}
 #ifdef KERNEL_TESTS
 /* Waits begun on `cpu` read a stopped counter and end after `looks` of it;
  * looks 0 ends that. */
 void smp_wait_test_freeze(uint32_t cpu, uint32_t looks);
+uint32_t smp_wait_test_reads(void);     /* of that counter, ever */
+/* The rate smp_init() measured against the tick; returns the one before. */
+uint64_t smp_test_set_tick_rate(uint64_t hz);
 #endif
 
 #define AP_CANARY_MAGIC        0xDEADC0DE

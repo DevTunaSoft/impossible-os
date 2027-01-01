@@ -56,7 +56,7 @@ title: "TODO-09 -- File Manager"
 | 💎  |   2   | §2 Navigation pane -- design-order folders, This PC, drives, Network, accent selection bar             | §1 core layout; `vfs_stat` (exists); drive letter enumeration via VFS                         |  [ ]   |
 | 💎  |   3   | §3 View modes -- Icon grid (48 px), Detail table (sortable columns), multi-select, Registry persist    | §1+§2; `time_format()` (D08 T12 §2); uses the list view control when it is available; `icon_draw_scaled()` (exists) |  [ ]   |
 | 💎  |   4   | §4 File operations -- copy/cut/paste, delete (trash), rename (F2 inline), new folder, progress, Ctrl+Z | §3 selection; `clipboard_set(CLIP_FILES)` (TODO-01); `trash_delete()` (TODO-04)               |  [ ]   |
-| 💎  |   5   | §5 Context menus -- file/folder/empty-area menus; Properties dialog with permissions                   | §3 selection; §4 ops; `context_menu_show()` (D08 T09 §1); `file_assoc_open()` (TODO-02)       |  [ ]   |
+| 💎  |   5   | §5 Context menus -- file/folder/empty-area menus; Properties dialog with permissions                   | §3 selection; §4 ops; `context_menu_show()` (D08 T09 §1); `file_assoc_open()` (TODO-02 §1)       |  [ ]   |
 | 💎  |   6   | §6 File search -- toolbar search bar, `search_query_scoped()`, 150 ms debounce, clear-to-restore       | §1 toolbar; `search_query_scoped()` (TODO-05 §4); §2 file area                                |  [ ]   |
 | 💎  |   7   | §7 Drag and drop -- file→desktop, file→trash, file→other window, drop-onto; drag ghost + count badge   | §3 selection; §4 file ops; `wm_drag_start()` (08-graphics-ui/TODO-08 §7)                      |  [ ]   |
 | ⭐  |   8   | §8 Advanced -- preview pane, `CTRL_TABSTRIP` tabs, breadcrumb address bar, FTP/UNC path stub           | §1–§7; `CTRL_TABSTRIP` (D08 T05 §6); `stb_image` (exists)                                     |  [ ]   |
@@ -66,6 +66,8 @@ title: "TODO-09 -- File Manager"
 ---
 
 ## 1. Core Layout
+
+**Release:** 1
 
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer)
 
@@ -95,6 +97,8 @@ The Windows 11 File Explorer frame of `docs/design/shell.md#file-explorer`: a 40
 
 ## 2. Sidebar
 
+**Release:** 1
+
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer)
 
 The navigation pane of `docs/design/shell.md#file-explorer`: one flat list -- Desktop, Downloads, Documents, Pictures, Music, Videos, a separator, then This PC, each mounted drive, and Network. Items are 32 px with 16 px icons from the original set; the selected item gets `subtle_fill_hover` and a 3 px accent bar at its left edge. Free space per drive shows in the This PC content view ("Devices and drives" tiles with 6 px accent usage bars), not in the pane.
@@ -108,11 +112,15 @@ The navigation pane of `docs/design/shell.md#file-explorer`: one flat list -- De
 - [ ] Folder entries in design order (Desktop, Downloads, Documents, Pictures, Music, Videos) with `folder_*` icons; separator; This PC; drives; Network
   - Network lists discovered machines and their shares -> XREF: `07-networking/TODO-08-ssh-ftp-clients.md` §10 (Network Browsing and SMB Client)
 - [ ] Drive enumeration: `for c in 'A'..'Z'`: `vfs_find_mount(c)` → if mounted: add drive entry with free space
+- [ ] A memory card shows `device_memory_card`, not the icon of a removable drive
+  - **Requested-by:** impossible/icons 1798302788435867-a42fda
 - [ ] `vfs_get_free_space(path, free_bytes_out)` new VFS helper function (reads IXFS/FAT32 metadata)
 - [ ] Active item highlight: compare row path to `g_current_path`; draw 3 px accent left bar
 - [ ] Commit: `"filemgr: navigation pane -- design-order folders, This PC, drives, Network, accent selection bar"`
 
 ## 3. View Modes
+
+**Release:** 1
 
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer)
 
@@ -134,6 +142,8 @@ Icon view and details view per `docs/design/controls.md#list-tree-and-grid-views
 - [ ] Commit: `"filemgr: icon view, detail view, column sort, multi-select Ctrl+Shift+click, view mode persist"`
 
 ## 4. File Operations
+
+**Release:** 1
 
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer)
 
@@ -159,6 +169,8 @@ Ctrl+C → `clipboard_set(CLIP_FILES, path_list)`. Ctrl+X → cut mark. Ctrl+V �
 
 ## 5. Context Menus
 
+**Release:** 1
+
 **Design:** [`shell.md#context-menus`](../../docs/design/shell.md#context-menus)
 
 Right-click file → Open/Open With/Cut/Copy/Delete/Rename/Properties. Right-click folder → same + Open in New Window. Right-click empty → New (Folder/Text File/Shortcut)/View/Sort By/Paste/Select All. Properties dialog: name/path/size/type/dates/permissions.
@@ -171,6 +183,9 @@ Right-click file → Open/Open With/Cut/Copy/Delete/Rename/Properties. Right-cli
 - [ ] `void filemgr_show_file_context_menu(int entry_idx, int mx, int my)` -- `context_menu_show()` with file entries
 - [ ] `void filemgr_show_folder_context_menu(int entry_idx, int mx, int my)` -- file entries + "Open in New Window"
 - [ ] `void filemgr_show_empty_context_menu(int mx, int my)` -- New/View/Sort/Paste/Select All
+- [ ] A folder's Properties can give it another icon, as Customise does on Windows: projects, games, code, archives, shared or favourites, or its usual one again
+  - **Requested-by:** impossible/icons 1798302788435867-a42fda (`folder_projects`, `folder_games`, `folder_code`, `folder_archives`, `folder_shared`, `folder_favorites`)
+  - The choice is kept in the folder's `desktop.ini`; a folder that others may open shows `folder_shared` by itself unless one is chosen
 - [ ] `void filemgr_show_properties(int entry_idx)` -- dialog per `docs/design/controls.md#dialog` (card, radius 8, smoke scrim, 80 px footer with OK/Cancel/Apply); icon + name + stats table + permissions
 - [ ] Menus use the `shell.md#context-menus` geometry (256 px, 32 px items, 16 px glyphs, shortcut hints) and end with "Show more options" (Shift+F10)
   - the Windows 11 compact icon row (Cut, Copy, Rename, Share, Delete; Paste when applicable) sits at the top of file and folder menus per `docs/design/shell.md#context-menus` (40 px row of 32 px icon-only subtle buttons with tooltips)
@@ -182,6 +197,8 @@ Right-click file → Open/Open With/Cut/Copy/Delete/Rename/Properties. Right-cli
 - [ ] Commit: `"filemgr: context menus -- file/folder/empty, Properties dialog with size/dates/perms, Open With"`
 
 ## 6. File Search
+
+**Release:** 1
 
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer)
 
@@ -203,6 +220,8 @@ The 260 px search box at the right of the address row ("Search <location>") → 
 
 ## 7. Drag and Drop
 
+**Release:** 1
+
 **Design:** [`shell.md#window-chrome`](../../docs/design/shell.md#window-chrome)
 
 Drag files from file area to desktop (create shortcut or copy). Drag between two File Manager windows. Drag to trash icon → `trash_delete()`. Drop files onto File Manager window (copy to that directory). Semi-transparent icon stack ghost with item-count badge.
@@ -222,6 +241,8 @@ Drag files from file area to desktop (create shortcut or copy). Drag between two
 - [ ] Commit: `"filemgr: drag and drop -- ghost with count badge, drop to desktop/trash/other window, sidebar drop target"`
 
 ## 8. Advanced Features
+
+**Release:** 1
 
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer)
 
@@ -244,6 +265,8 @@ Preview pane (toggle right panel: text via `ttf_draw_string`, images via `stb_im
 
 ## 9. Fonts Folder
 
+**Release:** 1
+
 > **Spawned-by:** root
 
 **Design:** [`shell.md#file-explorer`](../../docs/design/shell.md#file-explorer), [`controls.md#dialog`](../../docs/design/controls.md#dialog)
@@ -265,6 +288,8 @@ Preview pane (toggle right panel: text via `ttf_draw_string`, images via `stb_im
 **Test checkpoint:** each command is walked by pointer and by keyboard, and an open folder follows a change made elsewhere. Test on: QEMU TCG + KVM.
 
 ## 10. Install Fonts by Right-Click and Drop
+
+**Release:** 1
 
 > **Spawned-by:** root
 

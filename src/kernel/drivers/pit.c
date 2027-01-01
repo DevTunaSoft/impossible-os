@@ -42,6 +42,14 @@ static inline void outb(uint16_t port, uint8_t val)
     __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
 }
 
+static inline uint8_t inb(uint16_t port)
+{
+    uint8_t val;
+
+    __asm__ volatile ("inb %1, %0" : "=a"(val) : "Nd"(port));
+    return val;
+}
+
 /* Global tick counter (volatile -- modified in interrupt context) */
 static volatile uint64_t tick_count = 0;
 
@@ -126,7 +134,7 @@ int pit_present(void)
     return acpi_pcat_compat() && !acpi_hw_reduced();
 }
 
-void pit_init(void)
+void pit_program(void)
 {
     /* Calculate the PIT divisor for the target frequency */
     pit_divisor = PIT_BASE_FREQ / PIT_TARGET_FREQ;
@@ -136,6 +144,11 @@ void pit_init(void)
     outb(PIT_CMD, PIT_CMD_CH0_RATE);
     outb(PIT_CHANNEL0, (uint8_t)(pit_divisor & 0xFF));        /* Low byte */
     outb(PIT_CHANNEL0, (uint8_t)((pit_divisor >> 8) & 0xFF)); /* High byte */
+}
+
+void pit_init(void)
+{
+    pit_program();
 
     /* Register our IRQ 0 handler (interrupt vector 32 after PIC remap) */
     idt_register_handler(32, pit_irq_handler);
@@ -149,6 +162,15 @@ void pit_init(void)
 
     klog(LOG_INFO, "timer", "PIT timer: %u Hz (divisor %u)",
            (uint64_t)pit_actual_freq, (uint64_t)pit_divisor);
+}
+
+uint32_t pit_read_count(void)
+{
+    uint32_t lo;
+
+    outb(PIT_CMD, 0x00);                    /* latch channel 0 */
+    lo = inb(PIT_CHANNEL0);
+    return lo | ((uint32_t)inb(PIT_CHANNEL0) << 8);
 }
 
 uint64_t pit_get_ticks(void)

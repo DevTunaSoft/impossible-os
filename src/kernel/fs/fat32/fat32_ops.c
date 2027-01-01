@@ -81,7 +81,7 @@ void fat32_unlock(struct fat32_volume *vol)
  * a chain. 0 on success. A link the FAT copies took only in part may already
  * name `next`, so it goes back to the free pool only once `last` is marked the
  * end again in every copy; if that cannot be done it stays allocated (a lost
- * cluster fsck reclaims), never free while a copy links to it. */
+ * cluster, which fsck keeps), never free while a copy links to it. */
 int fat32_link_fresh(struct fat32_volume *vol, uint32_t last, uint32_t next)
 {
     if (fat32_set_fat_link(vol, last, next) == 0)
@@ -126,6 +126,8 @@ static int fat32_vfs_set_times(struct vfs_node *node,
                                const filetime_t *ctime_p,
                                const filetime_t *mtime_p,
                                const filetime_t *atime_p);
+static int fat32_vfs_set_basic(struct vfs_node *node, const filetime_t *ctime_p, const filetime_t *mtime_p,
+                               const filetime_t *atime_p, uint32_t attributes);
 static int fat32_vfs_flush(struct vfs_node *node);
 static int fat32_vfs_delete_open(struct vfs_node *node);
 static int fat32_vfs_rename_open(struct vfs_node *node, const char *new_name, uint32_t flags);
@@ -173,6 +175,7 @@ struct vfs_ops fat32_file_ops = {
     .set_attr = fat32_vfs_set_attr,
     .replace  = fat32_vfs_replace,
     .set_times = fat32_vfs_set_times,
+    .set_basic = fat32_vfs_set_basic,
     .flush   = fat32_vfs_flush,
     .delete_open = fat32_vfs_delete_open,
     .rename_open = fat32_vfs_rename_open,
@@ -198,6 +201,7 @@ struct vfs_ops fat32_dir_ops = {
     .rmdir   = fat32_vfs_rmdir,
     .set_attr = fat32_vfs_set_attr,
     .set_times = fat32_vfs_set_times,
+    .set_basic = fat32_vfs_set_basic,
     .flush   = fat32_vfs_flush,
     .delete_open = fat32_vfs_delete_open,
     .rename_open = fat32_vfs_rename_open,
@@ -246,11 +250,22 @@ static int fat32_file_open(struct vfs_node *node, uint32_t flags)
     return 0;
 }
 
+/* 1 when the device is not known to have the whole name of `f`, after another try. */
+static int fat32_name_owed(struct fat32_volume *vol, const struct fat32_file *f)
+{
+    if (f->dirent_cluster < 2 || f->dirent_cluster > fat32_last_cluster(vol))
+        return 0;
+    return fat32_name_still_owed(vol, f->dir_cluster,
+                                 cluster_to_sector(vol, f->dirent_cluster) + f->dirent_offset / 512u,
+                                 f->dirent_offset % 512u, f->sfn);
+}
+
 /* Close writes the free count and then the volume's cached sectors back.
  * A close refused the lock, or whose write-back failed, reports it: the data
  * may still be only in the cache. The free count is the volume's, not the file's: one
  * that cannot be written stays owed, and a flush or the unmount tries it again and
- * reports it. The closes between do not, each waiting on the failing sector. */
+ * reports it. The closes between do not, each waiting on the failing sector. The file's own
+ * name does fail it while the device is not known to have it: without it the data is lost. */
 static int fat32_file_close(struct vfs_node *node)
 {
     struct fat32_volume *vol = vol_from_node(node);
@@ -263,6 +278,8 @@ static int fat32_file_close(struct vfs_node *node)
     if (!vol->fsinfo_failed)
         (void)fat32_fsinfo_flush(vol);
     rc = scache_flush(vol);
+    if (fat32_name_owed(vol, (const struct fat32_file *)node->fs_data))
+        rc = -1;
     fat32_unlock(vol);
     return rc;
 }
@@ -715,6 +732,15 @@ static int fat32_file_write_vfs(struct vfs_node *node, uint32_t offset,
         return -1;
     }
 
+    /* As a directory whose name is owed takes no new entry, a file takes no
+     * data: it would be acknowledged under a name the device may not have. */
+    if (fat32_name_owed(vol, f)) {
+        fat32_unlock(vol);
+        kfree(cluster_buf);
+        klog(LOG_WARN, "fat32", "the entry of %s is not on the disk; write refused", (uint64_t)(uintptr_t)node->name);
+        return -1;
+    }
+
     /* A write past the end first gives the file the bytes in between as zeros
      * (fat32_grow_zero), so the write lands inside the chain or just after its
      * end, never across a hole. */
@@ -838,7 +864,7 @@ static int fat32_file_write_vfs(struct vfs_node *node, uint32_t offset,
                  * A failed WRITE of it is NOT followed by a free: it can fail
                  * after the entry's sector landed, and freeing a cluster the
                  * disk references would hand it to a second file. Left
-                 * allocated, it is at worst a lost cluster fsck reclaims; a
+                 * allocated, it is at worst a lost cluster, which fsck keeps; a
                  * failure before any write frees it. */
                 int lrc = (scache_flush(vol) == 0)
                         ? fat32_link_first_cluster(vol, f, cluster, end > f->file_size ? end : 0) : -1;
@@ -1133,25 +1159,36 @@ static struct vfs_node *fat32_finddir(struct vfs_node *node, const char *name)
     return found;
 }
 
-/* VFS_NAME_* for `name` in `node`, by its long or its 8.3 spelling: every
- * window of the listing is read under one hold of the volume lock, so a name
- * deleted meanwhile cannot move another past the walk. */
-static int fat32_name_state(struct vfs_node *node, const char *name)
+/* Whether the listing of `dir_cluster` has `name`, by its long or its 8.3
+ * spelling: 0 when it does, 1 when it ends without it, -1 when it could not
+ * be read. Under the volume lock. */
+static int fat32_listing_has(struct fat32_volume *vol, uint32_t dir_cluster, const char *name)
 {
-    struct fat32_volume *vol = vol_from_node(node);
-    uint32_t dir_cluster = vol ? dir_cluster_from_node(node) : 0;
     struct fat32_file *slot = (struct fat32_file *)0;
     char shown[FAT32_SFN_STR];
     uint32_t i;
     int rc;
 
-    if (!dir_cluster || fat32_lock(vol) != 0)
-        return VFS_NAME_UNKNOWN;
     for (i = 0; (rc = fat32_dir_listing_at(vol, dir_cluster, i, &slot)) == 0; i++) {
         fat32_short_name_to_str(slot->sfn, shown);
         if (fat32_strcasecmp(slot->node.name, name) || fat32_strcasecmp(shown, name))
             break;
     }
+    return rc;
+}
+
+/* VFS_NAME_* for `name` in `node`: every window of the listing is read under
+ * one hold of the volume lock, so a name deleted meanwhile cannot move another
+ * past the walk. */
+static int fat32_name_state(struct vfs_node *node, const char *name)
+{
+    struct fat32_volume *vol = vol_from_node(node);
+    uint32_t dir_cluster = vol ? dir_cluster_from_node(node) : 0;
+    int rc;
+
+    if (!dir_cluster || fat32_lock(vol) != 0)
+        return VFS_NAME_UNKNOWN;
+    rc = fat32_listing_has(vol, dir_cluster, name);
     fat32_unlock(vol);
     return rc == 0 ? VFS_NAME_PRESENT : rc > 0 ? VFS_NAME_ABSENT : VFS_NAME_UNKNOWN;
 }
@@ -1445,7 +1482,8 @@ static int fat32_vfs_truncate(struct vfs_node *node, uint64_t new_size)
             return -1;
         /* A larger size is zeros the file holds on disk, as on Windows and
          * Linux: an entry whose size outruns its chain is corrupt. */
-        rc = (new_size > f->file_size) ? fat32_grow_zero(vol, f, node, (uint32_t)new_size) : 0;
+        rc = fat32_name_owed(vol, f) ? -1       /* before any cluster is taken for it */
+           : (new_size > f->file_size) ? fat32_grow_zero(vol, f, node, (uint32_t)new_size) : 0;
         if (rc == 0)
             rc = fat32_truncate_file(vol, f, (uint32_t)new_size);
         if (rc == 0) {
@@ -1508,12 +1546,10 @@ static int fat32_vfs_replace(struct vfs_node *node, uint32_t attributes)
     }
     if (fat32_lock(vol) != 0)
         return 0;   /* the chain stays allocated: lost space for repair, never reused */
+    /* It asks for a repair itself where it cannot free the chain. A free the device still owes is
+     * the volume's debt, as a delete's is: no clean marker goes down before it is stored. */
     fat32_free_chain(vol, old_chain);
-    if (scache_flush(vol) != 0) {
-        fat32_ask_repair(vol);
-        klog(LOG_WARN, "fat32", "replace: freeing the chain at cluster %u did not reach the device",
-             (uint64_t)old_chain);
-    }
+    (void)scache_flush(vol);
     vol->reclaims_pending--;
     fat32_unlock(vol);
     return 0;
@@ -1609,6 +1645,21 @@ static int fat32_vfs_set_times(struct vfs_node *node,
     if (fat32_lock_mutate(vol) != 0)
         return -1;
     rc = fat32_set_times(vol, (const struct fat32_file *)node->fs_data, ctime_p, mtime_p, atime_p);
+    fat32_unlock(vol);
+    return rc;
+}
+
+static int fat32_vfs_set_basic(struct vfs_node *node, const filetime_t *ctime_p, const filetime_t *mtime_p,
+                               const filetime_t *atime_p, uint32_t attributes)
+{
+    struct fat32_volume *vol = vol_from_node(node);
+    int rc;
+
+    if (!vol || !node->name[0]) return -1;
+    if (vol->read_only) return -1;
+    if (fat32_lock_mutate(vol) != 0)
+        return -1;
+    rc = fat32_set_basic(vol, (const struct fat32_file *)node->fs_data, ctime_p, mtime_p, atime_p, attributes);
     fat32_unlock(vol);
     return rc;
 }
@@ -1854,19 +1905,9 @@ struct fat32_volume *fat32_init(const struct blkdev *dev)
         klog(LOG_WARN, "fat32",
              "auto-fsck: dirty volume detected; running repair before mount");
         int fsck_rc = fat32_fsck(vol, 1);
-        /* Something is left to repair, so the next mount must look again: the
-         * in-use marker the repair may have just written has to outlast a
-         * power loss. One that was read rather than written may still be only
-         * in the device's cache, from a mount whose sync failed, so this sync
-         * is never skipped. It is here, not in fsck, because a device's flush
-         * may take the volume lock an online fsck holds. */
-        if (fsck_rc == 0 && vol->needs_repair && !vol->read_only) {
-            __atomic_store_n(&vol->dirty_since_sync, 1, __ATOMIC_RELEASE);
-            if (fat32_device_sync(vol) != 0) {
-                klog(LOG_WARN, "fat32", "auto-fsck: in-use marker did not reach the device");
-                fsck_rc = -1;
-            }
-        }
+        /* A repair ends with the device having stored it, and nothing else writes yet. */
+        if (fsck_rc == 0)
+            __atomic_store_n(&vol->dirty_since_sync, 0, __ATOMIC_RELEASE);
         if (fsck_rc == 0) {
             if (vol->needs_repair)
                 klog(LOG_WARN, "fat32",
@@ -2265,10 +2306,11 @@ int fat32_mark_clean(struct fat32_volume *vol)
      * so no replace starts between the flush and the seal. A failed FSInfo
      * hint does not hold back the cache: the directories and the FAT in it
      * are what a later mount cannot rebuild, and this is shutdown's only
-     * write-back of a volume it leaves dirty. */
+     * write-back of a volume it leaves dirty. The device makes all of it durable
+     * before it is given the marker: its own cache may store the marker first. */
     int info_rc = fat32_fsinfo_flush(vol);
-    int cache_rc = scache_flush(vol);
-    int flushed = info_rc == 0 && cache_rc == 0;
+    int cache_rc = scache_flush_all(vol);
+    int flushed = info_rc == 0 && cache_rc == 0 && fat32_device_order(vol) == 0;
 
     vol->sealed = 1;   /* no replace starts after this, until fat32_mark_dirty */
     if (!flushed)
@@ -2336,8 +2378,10 @@ int fat32_run_fsck(struct fat32_volume *vol, int fix)
         return -1;
     /* A replace that has detached its old chain and waits on the device sync
      * frees that chain itself; a repair now would free it first, and the
-     * replace's free would then release clusters a new file may hold. */
-    if (fix && (vol->reclaims_pending || vol->sealed)) {
+     * replace's free would then release clusters a new file may hold. A volume that a fault
+     * made read-only hides in its cache what the disk still has (a name that could not be
+     * taken away): the next mount repairs it, from the disk. */
+    if (fix && (vol->reclaims_pending || vol->sealed || vol->read_only)) {
         fat32_unlock(vol);
         return -1;
     }

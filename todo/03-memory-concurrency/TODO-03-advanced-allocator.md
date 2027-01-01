@@ -171,6 +171,8 @@ Replace the fixed 2 MiB first-fit allocator with a growable, SMP-safe heap. Star
 
 ## 2. Memory Pressure Notifications
 
+**Release:** later
+
 Poll PMM free-frame count at 1 Hz; broadcast pressure level to registered callbacks. Subsystems (glyph cache, disk buffer, SLAB shrinker) shed non-critical memory before OOM.
 
 **Files:** `src/kernel/mm/pressure.c` (new), `include/kernel/mm/pressure.h` (new)
@@ -415,6 +417,8 @@ Poll PMM free-frame count at 1 Hz; broadcast pressure level to registered callba
 
 ## 3. vmalloc -- Virtual Contiguous Allocator
 
+**Release:** 1
+
 Allocate virtually contiguous memory from scattered physical frames. For large kernel buffers that don't need DMA.
 
 **Files:** `src/kernel/mm/vmalloc.c` (new), `include/kernel/mm/vmalloc.h` (new)
@@ -436,6 +440,10 @@ Allocate virtually contiguous memory from scattered physical frames. For large k
       -> XREF: `02-kernel-core/TODO-21-process-model-extensions.md` §19 (item: "Caller staging-buffer release no longer races publication")
 - [ ] Image decoding (`src/kernel/image.c`) and the accessibility tree's pool (`src/desktop/ui_access_tree.c`) take their large buffers from vmalloc, not from one run of frames
   - Both fail today on fragmented memory although enough frames are free; the pool asks for about 6 MB in one run
+  - 2026-12-21: the boot matrix leg `map:tcg-96M` failed its wallpaper decode (3601 frames in one run) when the test kernel grew 14 frames; the second time this leg broke this way (Q85)
+  - Last green matrix `80687e3db`, first red `27d025982` (both 2026-12-21; the registry recovery commits between them); done when `map:tcg-96M` passes again
+  - 2026-12-22: it still fails, with 36 MiB free but no run of 3601 frames; the IXFS journal holds about 136 frames more from the mount on
+  - 2026-12-26: it fails on every run, at `1c5786a78` too: `[FAIL] IMG: PMM alloc failed for 14745601 bytes (3601 frames)`, then `wallpaper: failed to decode`
   - Test: with free memory split so that no run of 1 MiB is left, a large wallpaper decodes and the accessibility tree starts, and both give every frame back
 - [ ] Commit: `"mm: vmalloc -- virtual contiguous allocator, scattered PMM frames"`
 
@@ -444,6 +452,8 @@ Allocate virtually contiguous memory from scattered physical frames. For large k
 ---
 
 ## 4. SLAB Allocator + Lock-Free Per-CPU Fast Path
+
+**Release:** 1
 
 Pre-sized object caches for high-frequency kernel types. Lock-free per-CPU freelist using `cmpxchg` (inspired by Linux SLUB's `cmpxchg_double` pattern). No interrupt disable needed on the fast path.
 
@@ -471,6 +481,8 @@ Pre-sized object caches for high-frequency kernel types. Lock-free per-CPU freel
 
 ## 5. SLAB Shrinker
 
+**Release:** later
+
 Release fully-empty slab pages back to PMM on memory pressure.
 
 **Files:** `src/kernel/mm/slab.c`, `include/kernel/mm/slab.h`
@@ -486,6 +498,8 @@ Release fully-empty slab pages back to PMM on memory pressure.
 ---
 
 ## 6. Tagged Allocation API
+
+**Release:** later
 
 Mirror `ExAllocatePoolWithTag` -- every allocation carries a 4-byte tag. Tag mismatch on free = immediate panic.
 
@@ -504,6 +518,8 @@ Mirror `ExAllocatePoolWithTag` -- every allocation carries a 4-byte tag. Tag mis
 ---
 
 ## 7. NonPagedPool / PagedPool
+
+**Release:** later
 
 Two pool classes matching the Windows NT contract. NonPagedPool: always resident, DMA-safe, any IRQL. PagedPool: swappable, PASSIVE_LEVEL only.
 
@@ -524,6 +540,8 @@ Two pool classes matching the Windows NT contract. NonPagedPool: always resident
 ---
 
 ## 8. Out-of-Band Metadata
+
+**Release:** later
 
 > [!TIP]
 > **Neither Windows nor Linux does this.** Both store block headers immediately before user data (in-band). A heap overflow corrupts the next block's header, giving attackers control of the allocator. Out-of-band metadata stores headers in separate metadata pages -- overflow writes to user data only, never to allocator control structures.
@@ -548,6 +566,8 @@ Move SLAB and heap block headers to dedicated metadata pages, separate from user
 
 ## 9. Type-Isolated Pools (kalloc_type Model)
 
+**Release:** later
+
 > [!TIP]
 > **Inspired by Apple XNU kalloc_type.** Apple demonstrated that type isolation reduces UAF exploitation success rate from ~100% to ~8% by preventing cross-type reallocation. Windows has no type isolation at all. Linux has per-cache separation but allows cache merging, weakening isolation. Our implementation: strict type isolation with NO merging for security-critical types.
 
@@ -568,6 +588,8 @@ Assign security-critical kernel types to dedicated SLAB caches that are never me
 
 ## 10. Per-Page Header Encoding Keys
 
+**Release:** later
+
 > [!TIP]
 > **Better than Windows.** Windows XOR-encodes all block headers with a SINGLE per-heap key. One info leak anywhere in pool = all headers forgeable. Our approach: derive the encoding key from `page_address XOR boot_random_seed`. Each page has a unique key. An attacker must leak per-page info, not just a global secret.
 
@@ -586,6 +608,8 @@ Encode SLAB metadata entries with a key derived from the page address, preventin
 ---
 
 ## 11. Probabilistic Guard Pages (KFENCE Model)
+
+**Release:** later
 
 > [!TIP]
 > **Better than both.** Linux KFENCE samples 255 objects into a fixed pool -- too small to catch rare bugs. Windows Special Pool uses 2 pages per allocation -- too expensive for production. Our approach: integrate guard pages WITHIN the SLAB allocator. 1-2% of slab page boundaries become guard pages (not-present PTE). Near-zero average overhead because most allocations are unaffected. On a system with millions of allocations, even 1% sampling catches bugs within hours.
@@ -607,6 +631,8 @@ Insert not-present guard pages at random slab page boundaries. Any out-of-bounds
 
 ## 12. Production Quarantine (Delayed Reuse)
 
+**Release:** later
+
 > [!TIP]
 > **Better than both.** Windows only has quarantine in Driver Verifier (debug mode, 5-10x slowdown). Linux only has quarantine in KASAN (3x slowdown). Our approach: a small FIFO quarantine (256 KB default) that is ALWAYS active. Freed objects sit in quarantine before reuse. If any code touches a quarantined object, it reads `0xDEADDEAD` poison bytes -- detectable. Cost: 256 KB memory + one pointer indirection on free.
 
@@ -627,6 +653,8 @@ Hold freed SLAB objects in a per-cache FIFO quarantine before returning them to 
 
 ## 13. Zero-on-Free
 
+**Release:** later
+
 > [!TIP]
 > **Better than Windows.** Microsoft is moving to zero-on-alloc (hot path cost -- every allocation pays). Linux has CONFIG_INIT_ON_FREE but it's opt-in. Our approach: zero freed memory at FREE time, not ALLOC time. The cost is amortized -- free typically happens at lower priority than alloc. For quarantined objects, zeroing happens at quarantine eviction (even lower priority). Info leaks from stale data are eliminated without slowing down the allocation fast path.
 
@@ -646,6 +674,8 @@ Zero freed memory to eliminate information leaks from stale data.
 
 ## 14. Bulk Alloc/Free API
 
+**Release:** later
+
 Amortize per-object overhead across batches. Critical for networking (sk_buff-like structures) and VFS (inode batches).
 
 **Files:** `src/kernel/mm/slab.c`, `include/kernel/mm/slab.h`
@@ -660,6 +690,8 @@ Amortize per-object overhead across batches. Critical for networking (sk_buff-li
 ---
 
 ## 15. `/sys/slab` + `/sys/pooltags` + Shell Commands
+
+**Release:** later
 
 Surface live allocator state through VFS for diagnostics.
 
@@ -678,14 +710,17 @@ Surface live allocator state through VFS for diagnostics.
 
 ## 16. Growable Heap Follow-up: SMP Publisher Race, PMM Bound, Boot-Cap Regression
 
+**Release:** 1
+
 > **Spawned-by:** §1 (review)
-> **User impact:** none today; these harden tests and bound worst-case IRQ-off time on large allocations, and make the boot-cap and two-CPU growth guarantees proven by a real boot rather than by unit fixtures.
+> **User impact:** a machine with much memory still runs out of kernel heap at 16 MiB until someone raises the limit; the other items harden tests and bound worst-case IRQ-off time on large allocations, and make the boot-cap and two-CPU growth guarantees proven by a real boot rather than by unit fixtures.
 
 Carries every open item the section 1 reviews found (worker plan passes, main's rounds and performance pass), so section 1 could stamp on its shipped behaviour.
 
 **Files:** `include/kernel/mm/heap.h`, `include/kernel/mm/pmm.h`, `src/kernel/mm/heap.c`, `src/kernel/mm/pmm.c`, `src/kernel/registry.c`, `src/kernel/test/test_heap.c`, `src/kernel/test/test_pmm.c`, `scripts/test-heap-boot-cap.sh`
 
 - [ ] Verify each carried plan-pass item against the shipped heap and close the ones it already satisfies, with evidence
+- [ ] The default heap limit grows with the memory the machine has, between 16 and 256 MiB; today it is 16 MiB on every machine that sets none (`HEAP_DEFAULT_MAX_MIB_VALUE`). Test two memory sizes
 - [ ] Report heap growth off the allocation path: a high-water mark under the heap lock, logged by a caller-owned `sys_wq` item that never loses, starves or reorders a milestone; test it with a controlled worker (rounds 8-10)
 - [ ] Deliver a growth report posted before `sys_wq` exists once `boot_desktop.c` creates it
 - [ ] Bind a work queue to its worker before the worker can run: `workqueue_create` publishes `worker_pid` after `task_create`, so an early-scheduled worker exits (`workqueue.c`, round 10 P2)
@@ -842,6 +877,8 @@ Carries every open item the section 1 reviews found (worker plan passes, main's 
 
 ## 17. Review follow-up: Growable Heap Follow-up: SMP Publisher Race, PMM Bound, Boot-Cap Regression
 
+**Release:** 1
+
 > **Spawned-by:** section 16 (review)
 
 > **User impact:** Shared PMM fixture metadata causes deterministic false exhaustion, and the other findings below, stay in the shipped code until this section lands.
@@ -857,10 +894,19 @@ Section 16 (Growable Heap Follow-up: SMP Publisher Race, PMM Bound, Boot-Cap Reg
 - [ ] Early production growth reports remain pending after queue creation
   - P2, round pass at `ea7110283`, `src/kernel/main/boot_desktop.c:170-177`
   - Recommendation: Have the owning main lane publish sys_wq with release semantics and flush the production reporter immediately after successful creation. Verify delivery without additional growth.
+- [x] The timed-wait test tells a late wake from a host that gave the guest no time
+  - `test_pressure_blocking_alloc_and_psi` (`src/kernel/test/test_pressure.c`): both 48 ms bounds on the 40 ms wait fail when the host is busy and pass when it is not.
+  - Seen in CI parity on 24, 25 and 26 December. On the 26th it failed one gate run and refused two of four tries of one push, at load 8 to 15, with a kernel that was green on GitHub.
+  - Done when the time the guest did not run is measured and left out, a wake one 64 Hz tick late still fails, and the idle CPU is still idle during the wait.
+  - Done 2026-12-26: the wait is judged by the time its delivered ticks stand for. A deadline one 64 Hz period late fails on TCG and KVM; the suite passes at load 20 and with the guest at nice 19.
+  - Changed 2026-12-27: that measure failed once more under load at 100 Hz, where the wait reads the HPET and the test counted ticks. The test now reads what the kernel decides: the deadline, the ticks it arms (never past the deadline at 64 Hz) and when the sweep wakes a waiter. It no longer measures how long the wait took.
+  - Limit: ticks the kernel itself holds back (interrupts off for long) look the same from inside the guest and are not judged here. A timer that runs slow is: `irq_timer: LAPIC rate holds` compares it with the PM timer.
 
 ---
 
 ## 18. Per-Processor Free-Page Caches
+
+**Release:** 1
 
 > **Spawned-by:** root
 
@@ -883,6 +929,8 @@ Each processor keeps a small stock of single free frames and goes to the shared 
 ---
 
 ## 19. Memory Benchmark Against Linux on the Same Machine
+
+**Release:** later
 
 > **Spawned-by:** root
 

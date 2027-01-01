@@ -107,7 +107,7 @@ struct vfs_node;
 struct vfs_stat {
     uint64_t size;       /* file size in bytes */
     uint8_t  type;       /* VFS_FILE or VFS_DIRECTORY */
-    uint32_t ctime;      /* creation time (seconds since boot) */
+    uint32_t ctime;      /* creation time, Unix seconds; 0 when not kept */
     uint32_t mtime;      /* modification time */
     uint32_t atime;      /* access time */
     uint32_t blocks;     /* number of disk blocks used */
@@ -165,6 +165,8 @@ struct vfs_ops {
     int      (*open)(struct vfs_node *node, uint32_t flags);
     int      (*close)(struct vfs_node *node);
     int      (*read)(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+    /* As read, and the file does not note that it was read; NULL where a read notes nothing. */
+    int      (*read_quiet)(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buffer);
     int      (*write)(struct vfs_node *node, uint32_t offset, uint32_t size, const uint8_t *buffer);
     struct vfs_node *(*finddir)(struct vfs_node *node, const char *name);
     int      (*create)(struct vfs_node *parent, const char *name, uint8_t type);
@@ -178,6 +180,10 @@ struct vfs_ops {
     int      (*set_attr)(struct vfs_node *node, uint32_t attributes);
     int      (*set_times)(struct vfs_node *node, const filetime_t *ctime,
                           const filetime_t *mtime, const filetime_t *atime);
+    /* Optional: the times (NULL = unchanged) and the attributes (0 = unchanged) of
+     * FileBasicInformation in one change, all of it or none. */
+    int      (*set_basic)(struct vfs_node *node, const filetime_t *ctime, const filetime_t *mtime,
+                          const filetime_t *atime, uint32_t attributes);
     int      (*flush)(struct vfs_node *node);
     /* The index-th entry of a directory, copied into the caller's storage
      * while the filesystem holds its own lock. VFS_DIR_ENTRY, VFS_DIR_END or
@@ -342,6 +348,9 @@ static inline int vfs_offset_ok(uint64_t offset)
 /* Read from an open file */
 int vfs_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 
+/* As vfs_read, and the time of the last read stays as it was (Linux's O_NOATIME). */
+int vfs_read_quiet(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+
 /* Write to an open file */
 int vfs_write(struct vfs_node *node, uint32_t offset, uint32_t size, const uint8_t *buffer);
 
@@ -358,7 +367,8 @@ int vfs_readdir_entry(struct vfs_node *dir_node, uint32_t index, struct vfs_dire
 
 /* Whether a file or folder is at `path`, for a caller about to act on one
  * being missing: a failed open does not say. ABSENT only when the folder was
- * listed to its end without the name, or the name has no file behind it;
+ * listed to its end without the name, or the name has no file behind it (a
+ * file system whose folders have no checksum reads each until two reads agree);
  * UNKNOWN when some folder on the way could not be read. */
 #define VFS_NAME_PRESENT  1
 #define VFS_NAME_ABSENT   0

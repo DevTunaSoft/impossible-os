@@ -642,6 +642,29 @@ else
     #       mid-run so returned coordinates no longer describe it -- NEVER a
     #       coverage finding, NEVER silently downgraded to "unresolved")
     CACHE="$REPO_ROOT/build/todo-cache.json"
+    STUB_ROOT="$REPO_ROOT"
+    STUB_EXCLUDED="$GATE_EXCLUDED_TODO"
+    STUB_STAGED_TREE=""
+    # A TODO staged in part has text on disk that this commit does not hold, and
+    # it moved the population of the commit (2026-12-09). The index is then the
+    # tree to judge: exported whole, with a cache of its own, it holds nothing
+    # from outside the commit, so nothing is excluded. About 4 s, paid only then.
+    if [ -n "$GATE_STAGED_TODO" ] && [ -n "$(comm -12 <(printf '%s\n' "$GATE_STAGED_TODO") \
+            <(git -C "$REPO_ROOT" diff --name-only -- 'todo/*.md' 'todo/**/*.md' 2>/dev/null | sort -u))" ]; then
+        STUB_STAGED_TREE="$(mktemp -d -t lint-stub-tree.XXXXXX)" || STUB_STAGED_TREE=""
+        if [ -n "$STUB_STAGED_TREE" ] && mkdir -p "$STUB_STAGED_TREE/build" &&
+                git -C "$REPO_ROOT" checkout-index -a --prefix="$STUB_STAGED_TREE/" 2>/dev/null &&
+                python3 "$STUB_STAGED_TREE/scripts/todo-graph/build.py" --quiet \
+                    --root "$STUB_STAGED_TREE/todo" --repo-root "$STUB_STAGED_TREE" \
+                    --output "$STUB_STAGED_TREE/build/todo-cache.json" >/dev/null 2>&1; then
+            STUB_ROOT="$STUB_STAGED_TREE"
+            CACHE="$STUB_STAGED_TREE/build/todo-cache.json"
+            STUB_EXCLUDED=""
+        else
+            echo -e "${RED}error${NC}: Check 7 (stub-behind-stamp) could not read the staged tree -- a TODO is staged in part, and its text on disk is not what this commit holds"
+            ERRORS=$((ERRORS + 1))
+        fi
+    fi
     # A MISSING cache is built here, not skipped. `build-and-validate.sh`
     # without its keep flag deletes the cache on exit and build/ is untracked,
     # so "missing" was the common state, and rc 2 turned the whole stub walk
@@ -679,8 +702,8 @@ else
     # refuse the commit at rc 7 -- the wedge the set exists to prevent. The
     # helper now subtracts each named owner from the live population AND from
     # the baseline's per-owner contributions, and REFUSES if it cannot do both.
-    STUB_LINT_CACHE="$CACHE" STUB_LINT_REPO_ROOT="$REPO_ROOT" \
-        STUB_LINT_EXCLUDED="$GATE_EXCLUDED_TODO" \
+    STUB_LINT_CACHE="$CACHE" STUB_LINT_REPO_ROOT="$STUB_ROOT" \
+        STUB_LINT_EXCLUDED="$STUB_EXCLUDED" \
         python3 "$REPO_ROOT/scripts/lint/check_stub_behind_stamp.py" \
         >"$STUB_OUT_FILE" 2>"$STUB_ERR_FILE" || STUB_RC=$?
     # Drop findings owned by a todo file this commit does not touch -- see
@@ -813,6 +836,7 @@ else
             ;;
     esac
     rm -f "$STUB_ERR_FILE" "$STUB_OUT_FILE"
+    if [ -n "$STUB_STAGED_TREE" ]; then rm -rf -- "$STUB_STAGED_TREE"; fi
     fi
 fi
 
@@ -1406,7 +1430,8 @@ RUNNER_ROSTER = {"checks-runner.md", "git-historian.md", "gh-query-runner.md"}
 # silently inherits the session model (Opus). Opus is roster-gated like the
 # runner class: kernel-quality-auditor stays on Opus by operator decision
 # (2026-09-29), and any other agent moving up is a deliberate roster edit.
-MODEL_ALIASES = {"sonnet", "opus", "haiku", "inherit"}
+# Haiku is not an alias here: the operator rules it out (2026-12-26).
+MODEL_ALIASES = {"sonnet", "opus", "inherit"}
 # Every agent runs at medium by operator decision (2026-11-06). A missing line
 # silently inherits the session's effort, so absence is refused like a wrong value.
 AGENT_EFFORT = "medium"
@@ -1421,9 +1446,9 @@ for path in sorted(glob.glob(os.path.join(root, ".claude/agents/*.md"))):
     mln = text[:mm.start()].count('\n') + 1 if mm else 1
     model = mm.group(1).strip('"\'') if mm else ""
     if not mm:
-        viol.append((rel, 1, "no `model:` line (the agent would inherit the session model, usually Opus); pin an alias: sonnet, opus, haiku"))
+        viol.append((rel, 1, "no `model:` line (the agent would inherit the session model, usually Opus); pin an alias: sonnet, opus"))
     elif model not in MODEL_ALIASES:
-        viol.append((rel, mln, f"`model: {model}` is not an alias; use one of sonnet, opus, haiku, inherit so the agent follows the newest release"))
+        viol.append((rel, mln, f"`model: {model}` is not an alias; use one of sonnet, opus, inherit so the agent follows the newest release"))
     elif model == "opus" and base not in OPUS_ROSTER:
         viol.append((rel, mln, "`model: opus` but not in Check 14 OPUS_ROSTER (moving an agent to Opus is a deliberate roster edit in scripts/lint.sh)"))
     if base in OPUS_ROSTER and model != "opus":
@@ -3432,6 +3457,61 @@ elif [ -f "$REPO_ROOT/scripts/deferral_owners.py" ]; then
     if [ "$DFO_RC" -ne 0 ]; then
         printf '%s\n' "$DFO_OUT" | tail -21 | sed 's/^/  /'
         echo -e "${RED}error${NC}: Check 47 (deferral owners) -- unfinished work in a closed section with no open owner"
+        ERRORS=$((ERRORS + 1))
+    fi
+fi
+
+# ============================================================================
+# Check 48: the FAT32 driver reaches the device only through its proved, cached paths
+# ============================================================================
+# FAT has no checksum and the driver's cache may be ahead of the disk, so a repair step that
+# reads or writes the device by itself corrupts a volume quietly. The script names the functions
+# that may. Under the commit gate it reads the index (--staged). Skip via SKIP_LINT_FAT32_DEVICE=1.
+if [ "${SKIP_LINT_FAT32_DEVICE:-0}" = "1" ]; then
+    echo -e "${YELLOW}warn${NC}: Check 48 (FAT32 device access) skipped via SKIP_LINT_FAT32_DEVICE=1"
+    WARNINGS=$((WARNINGS + 1))
+elif ! python3 "$REPO_ROOT/scripts/lint/check_fat32_device_access.py" --selftest; then
+    echo -e "${RED}error${NC}: Check 48 (FAT32 device access) -- the selftest failed; the detector cannot be trusted"
+    ERRORS=$((ERRORS + 1))
+else
+    FDA_RC=0; FDA_SCOPE=()
+    [ "${LINT_GATE_SCOPE_STAGED:-}" = "1" ] && FDA_SCOPE=(--staged)
+    FDA_OUT=$(python3 "$REPO_ROOT/scripts/lint/check_fat32_device_access.py" "${FDA_SCOPE[@]}" "$REPO_ROOT" 2>&1) || FDA_RC=$?
+    if [ "$FDA_RC" -eq 1 ] && [ -n "$FDA_OUT" ]; then
+        printf '%s\n' "$FDA_OUT" | head -20 | sed 's/^/  /'
+        echo -e "${RED}error${NC}: Check 48 (FAT32 device access) -- use fat32_read_sector / fat32_read_dir_sectors and fat32_write_sectors_multi"
+        ERRORS=$((ERRORS + 1))
+    elif [ "$FDA_RC" -ne 0 ]; then
+        printf '%s\n' "$FDA_OUT" | head -20 | sed 's/^/  /'
+        echo -e "${RED}error${NC}: Check 48 (FAT32 device access) -- the scan failed (rc=$FDA_RC); no verdict"
+        ERRORS=$((ERRORS + 1))
+    fi
+fi
+
+# ============================================================================
+# Check 49: a kernel loop that waits by a raw counter goes through smp_wait_t
+# ============================================================================
+# A counter that stops or swings never reaches a deadline, so a loop with its own arithmetic can
+# hang a boot. The script names the loops that may read one and why. Under the commit gate it
+# reads the index (--staged). It also refuses a copy of the TSC's rate outside its owner, which
+# would outlive a refusal by the clock. Skip via SKIP_LINT_COUNTER_WAIT=1.
+if [ "${SKIP_LINT_COUNTER_WAIT:-0}" = "1" ]; then
+    echo -e "${YELLOW}warn${NC}: Check 49 (counter waits) skipped via SKIP_LINT_COUNTER_WAIT=1"
+    WARNINGS=$((WARNINGS + 1))
+elif ! python3 "$REPO_ROOT/scripts/lint/check_counter_wait.py" --selftest; then
+    echo -e "${RED}error${NC}: Check 49 (counter waits) -- the selftest failed; the detector cannot be trusted"
+    ERRORS=$((ERRORS + 1))
+else
+    CWT_RC=0; CWT_SCOPE=()
+    [ "${LINT_GATE_SCOPE_STAGED:-}" = "1" ] && CWT_SCOPE=(--staged)
+    CWT_OUT=$(python3 "$REPO_ROOT/scripts/lint/check_counter_wait.py" "${CWT_SCOPE[@]}" "$REPO_ROOT" 2>&1) || CWT_RC=$?
+    if [ "$CWT_RC" -eq 1 ] && [ -n "$CWT_OUT" ]; then
+        printf '%s\n' "$CWT_OUT" | head -20 | sed 's/^/  /'
+        echo -e "${RED}error${NC}: Check 49 (counter waits) -- wait by smp_wait_begin() and smp_wait_over(), or name the loop with its own bound in ALLOWED; ask boot_timing_tsc_freq() for a rate at each use"
+        ERRORS=$((ERRORS + 1))
+    elif [ "$CWT_RC" -ne 0 ]; then
+        printf '%s\n' "$CWT_OUT" | head -20 | sed 's/^/  /'
+        echo -e "${RED}error${NC}: Check 49 (counter waits) -- the scan failed (rc=$CWT_RC); no verdict"
         ERRORS=$((ERRORS + 1))
     fi
 fi

@@ -60,10 +60,16 @@ def _split(sock, session, cmd):
 
 
 def _wait_cmd(sock, pane, want):
+    """Until the pane's own process is WANT. tmux names the command it was asked to run before the process has the terminal,
+    then itself until the exec, so its first answer proves nothing (a push was refused on that, 2026-12-20)."""
     import time
-    for _ in range(50):
-        out = _tmux(sock, "display-message", "-p", "-t", pane, "#{pane_current_command}").strip()
-        if out == want:
+    for _ in range(100):
+        pid, shown = _tmux(sock, "display-message", "-p", "-t", pane, "#{pane_pid} #{pane_current_command}").split()
+        try:
+            runs = os.path.basename(pathlib.Path(f"/proc/{pid}/cmdline").read_text().split("\0")[0])
+        except OSError:
+            runs = ""
+        if runs == shown == want:
             return
         time.sleep(0.1)
     raise AssertionError(f"{pane} never ran {want}")
@@ -376,6 +382,24 @@ FAKE_BOX_STUCK = FAKE_BOX.replace('buf = "" if c in "\\r\\n" else buf + c',
                                   'buf = buf if c in "\\r\\n" else buf + c', 1)    # busy: Enter never clears it
 FAKE_BOX_DRAFT = FAKE_BOX.replace('buf = ""', 'buf = "my own draft"', 1)
 FAKE_BOX_TRUNCATING = FAKE_BOX.replace('else buf + c', 'else (buf + c)[:12]', 1)   # keeps only part of the steer
+FAKE_BOX_DRAWS_LATE = """import os, select, sys, time, tty
+R = {rule!r}
+tty.setraw(0)
+buf, whole_at = "", 0
+def draw():
+    shown = buf if time.time() >= whole_at else buf[:12]
+    sys.stdout.write("\\x1b[2J\\x1b[H" + R + "\\r\\n" + "\\u276f " + shown + "\\r\\n" + R + "\\r\\n")
+    sys.stdout.flush()
+draw()
+while True:
+    if select.select([0], [], [], 0.2)[0]:
+        c = os.read(0, 1).decode(errors="ignore")
+        whole_at = whole_at or time.time() + 3                 # a busy PC: the first part at once, the rest 3 s later
+        buf = "" if c in "\\r\\n" else buf + c
+    draw()
+"""
+# The 27 December case: the box shows nothing of what was typed for 12 s, then all of it.
+FAKE_BOX_DRAWS_LAST = FAKE_BOX_DRAWS_LATE.replace("buf[:12]", '""', 1).replace("time.time() + 3 ", "time.time() + 12", 1)
 FAKE_MENU = """import os, sys, tty
 tty.setraw(0)
 sys.stdout.write({rule!r} + "\\r\\n\\u276f 1. Yes\\r\\n  2. No\\r\\n" + {rule!r} + "\\r\\n")
@@ -395,9 +419,9 @@ def _fake_claude(tmp_path, sock, source, session="w10"):
                                       "repository": "../m", "session": session, "server": sock}])
 
 
-def _steer(tmp_path, root, target="mechanics", message="hello"):
+def _steer(tmp_path, root, target="mechanics", message="hello", **env):
     return subprocess.run(["bash", str(SCRIPTS / "watcher/steer.sh"), target, message],
-                          env=_steer_env(tmp_path, root), capture_output=True, text=True, timeout=60)
+                          env={**_steer_env(tmp_path, root), **env}, capture_output=True, text=True, timeout=60)
 
 
 def test_steer_to_a_claude_writer_is_delivered_when_seen_in_its_box_then_gone(tmp_path, servers):
@@ -551,9 +575,28 @@ def test_a_box_holding_an_operator_s_draft_gets_nothing_typed(tmp_path, servers)
     assert not (root / ".claude/overnight/watcher/steering.log").exists()
 
 
+def test_a_steer_drawn_in_parts_is_submitted_once_it_stands_whole(tmp_path, servers):
+    """2026-12-24: on a busy PC the box held a part of the steer after one second and all of it a little later."""
+    root = _fake_claude(tmp_path, servers("steerl"), FAKE_BOX_DRAWS_LATE)
+    r = _steer(tmp_path, root, message="a steer that is drawn late")
+    assert r.returncode == 0 and "delivered to mechanics" in r.stdout, r.stderr + r.stdout
+
+
+def test_a_steer_drawn_only_after_twelve_seconds_is_still_submitted(tmp_path, servers):
+    """2026-12-27: the box read empty for 8 s, the steer was given up, and its whole text then stood there unsent."""
+    import time
+    root = _fake_claude(tmp_path, servers("steerw"), FAKE_BOX_DRAWS_LAST)
+    t = time.monotonic()
+    r = _steer(tmp_path, root, message="a steer that is drawn last",
+               PATH=f"{_shim(tmp_path, 99)}:{tmp_path / 'bin'}:{os.environ['PATH']}")
+    assert r.returncode == 0 and "delivered to mechanics" in r.stdout, r.stderr + r.stdout
+    assert time.monotonic() - t >= 12                                 # no Enter while the box still read empty
+    assert sum(k.rstrip().endswith("Enter") for k in _keys(tmp_path)) == 1, _keys(tmp_path)
+
+
 def test_a_steer_that_does_not_land_whole_is_left_unsubmitted(tmp_path, servers):
     root = _fake_claude(tmp_path, servers("steert"), FAKE_BOX_TRUNCATING)
-    r = _steer(tmp_path, root)
+    r = _steer(tmp_path, root, STEER_DEADLINE_SECS="15")              # the full 45 s would only wait longer
     assert r.returncode == 3 and "left unsubmitted" in r.stderr, r.stderr + r.stdout
     assert "mechanics: (typed, not submitted) hello" in (root / ".claude/overnight/watcher/steering.log").read_text()
 
@@ -611,6 +654,49 @@ def test_an_antigravity_writer_gets_alt_m_and_codex_does_not(tmp_path, servers):
         assert r.returncode == 3, r.stderr + r.stdout
         sent = [k.split()[-1] for k in _keys(case)]
         assert sent[-2:] == (["Enter", "M-m"] if engine == "agy" else sent[-2:]) and ("M-m" in sent) == (engine == "agy"), sent
+
+
+FAKE_CODEX = """import os, sys, tty
+tty.setraw(0)
+buf, drops, sent = "", {drops}, ""
+def draw():
+    sys.stdout.write("\\x1b[2J\\x1b[H" + sent + "\\u203a " + (buf or "Ask Codex to do anything") + "\\r\\n  model\\r\\n")
+    sys.stdout.flush()
+draw()
+while True:
+    c = os.read(0, 1).decode(errors="ignore")
+    if c not in "\\r\\n":
+        buf += c
+    elif drops:
+        drops -= 1
+    elif buf:
+        sent, buf = "\\u203a " + buf + "\\r\\n", ""
+    draw()
+"""
+
+
+def test_a_codex_box_that_dropped_the_enter_gets_it_again(tmp_path, servers):
+    """2026-12-20, twice: Codex dropped the Enter (compacting, then a question open) and the steer waited in its box."""
+    for drops, enters, word in ((0, 1, "submitted into"), (2, 3, "submitted into"), (99, None, "left unsubmitted")):
+        case = tmp_path / f"d{drops}"
+        case.mkdir()
+        sock = servers(f"cdx{drops}")
+        fake = case / "fake.py"
+        fake.write_text(FAKE_CODEX.format(drops=drops))
+        writer = _session(sock, "s-c", ["bash", "-c", f"exec -a codex {sys.executable} {fake}"])
+        _wait_cmd(sock, writer, "codex")
+        _tmux(sock, "set-environment", "-t", "=s-c", "IMPOSSIBLE_OS_WRITER_PANE", writer)
+        root = _registry_root(case, [{"name": "w9", "kind": "session", "engine": "codex",
+                                      "repository": "../c", "session": "s-c", "server": sock}])
+        env = {**_steer_env(tmp_path, root), "STEER_DEADLINE_SECS": "12",
+               "PATH": f"{_shim(case, 99)}:{tmp_path / 'bin'}:{os.environ['PATH']}"}
+        r = subprocess.run(["bash", str(SCRIPTS / "watcher/steer.sh"), "w9", "hello"], env=env,
+                           capture_output=True, text=True, timeout=60)
+        pressed = sum(k.rstrip().endswith("Enter") for k in _keys(case))
+        assert r.returncode == 3 and word in r.stderr, (drops, r.stderr)
+        assert pressed == enters if enters else pressed > 3, (drops, _keys(case))
+        log = (root / ".claude/overnight/watcher/steering.log").read_text()
+        assert ("(typed, not submitted)" in log) == (enters is None), log
 
 
 def test_two_steers_to_one_writer_never_interleave(tmp_path, servers):

@@ -66,6 +66,13 @@ def test_the_command_runs_holding_the_lock_it_inherits(lock):
     assert push_lock.push_locked([]) == 2
 
 
+def test_an_option_is_answered_without_the_lock(monkeypatch, capsys):
+    """`--help` was taken for the command: it waited behind another session's push, to fail once it had the lock."""
+    monkeypatch.setattr(push_lock, "push_locked", lambda argv: pytest.fail(f"waited for the lock to run {argv}"))
+    assert push_lock.main(["--help"]) == 0 and "one push to main at a time" in capsys.readouterr().out
+    assert push_lock.main(["--hold"]) == 2 and "--hold" in capsys.readouterr().err
+
+
 def test_the_lock_file_is_where_sessions_on_an_older_checkout_take_it(lock, tmp_path):
     """The run and the operator's sessions pull at different times: a moved file would let two pushes run at once."""
     assert lock == tmp_path / "xdg/impossible-os/lanes/bus/push.lock"
@@ -106,7 +113,10 @@ def test_a_killed_wrapper_still_frees_the_lock_at_the_deadline(tmp_path):
              "time.sleep(60)\n")
     code = (f"import sys\nsys.path.insert(0, {str(SCRIPTS)!r})\nimport push_lock\npush_lock.PUSH_SECS = 2.0\n"
             f"sys.exit(push_lock.push_locked([sys.executable, '-c', {stall!r}]))\n")
-    wrapper = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    waits = tmp_path / "waits"
+    waits.mkdir()
+    wrapper = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env={**os.environ, "TMPDIR": str(waits)})
     try:
         stalled = [int(p) for p in _wait_for(pids).split()]
         wrapper.kill()
@@ -116,6 +126,7 @@ def test_a_killed_wrapper_still_frees_the_lock_at_the_deadline(tmp_path):
         with push_lock.push_lock(timeout=2.0 + push_lock.GROUP_GRACE + 8):
             assert time.monotonic() - start < 2.0 + push_lock.GROUP_GRACE + 8
         assert all(_gone(p) for p in stalled), stalled
+        assert not list(waits.iterdir()), "the queue folder outlived the push"
     finally:
         if wrapper.poll() is None:
             wrapper.kill()
@@ -240,3 +251,40 @@ def test_held_sees_the_lock_its_supervisor_keeps_and_nothing_else(lock):
         fcntl.flock(elsewhere.fileno(), fcntl.LOCK_EX)
         env = dict(os.environ, IMPOSSIBLE_OS_PUSH_LOCK_HELD="1", IMPOSSIBLE_OS_PUSH_LOCK_FD="200")
         assert subprocess.run([sys.executable, "-c", ask], env=env, timeout=60).returncode == 1
+
+
+def _fake_bosun(tmp_path, wait):
+    """A bosun that keeps each job in its queue for `wait` seconds."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "bosun").write_text(f'#!/usr/bin/env bash\necho "$*" > {tmp_path}/asked\nsleep {wait}\n'
+                                 'while [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+    (fake / "bosun").chmod(0o755)
+    return f"{fake}:{os.environ['PATH']}"
+
+
+def test_time_in_the_queue_does_not_count_toward_the_push_limit(tmp_path, monkeypatch):
+    """2026-12-23: a push waits for bosun slots that other projects hold. The wait is not the push's own work."""
+    monkeypatch.setenv("PATH", _fake_bosun(tmp_path, 4))
+    monkeypatch.setattr(push_lock, "PUSH_SECS", 2.0)
+    heavy = ["bash", str(SCRIPTS / "hooks/heavy.sh")]
+    assert push_lock.push_locked([*heavy, "bash", "-c", "exit 7"]) == 7
+    assert (tmp_path / "asked").read_text().startswith("run --max-wait 900 -- ")
+    start = time.monotonic()                                # the job itself still has only PUSH_SECS
+    assert push_lock.push_locked([*heavy, "sleep", "60"]) == push_lock.EXIT_PUSH_TIMEOUT
+    assert time.monotonic() - start < 20
+
+
+def test_a_queue_that_never_ends_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", _fake_bosun(tmp_path, 60))
+    monkeypatch.setattr(push_lock, "PUSH_SECS", 1.0)
+    monkeypatch.setattr(push_lock, "QUEUE_SECS", 2.0)
+    start = time.monotonic()
+    assert push_lock.push_locked(["bash", str(SCRIPTS / "hooks/heavy.sh"), "true"]) == push_lock.EXIT_PUSH_TIMEOUT
+    assert time.monotonic() - start < 20
+
+
+def test_the_runner_suite_waits_its_turn_like_the_other_heavy_gates():
+    hook = (SCRIPTS.parent / ".githooks/pre-push").read_text()
+    calls = [ln for ln in hook.replace("\\\n", " ").splitlines() if "run-all.sh" in ln and not ln.lstrip().startswith("#")]
+    assert calls and all("scripts/hooks/heavy.sh" in ln for ln in calls), calls

@@ -48,9 +48,6 @@ static const stage_meta_t s_meta[BOOT_STAGE_COUNT] = {
 static boot_stage_entry_t s_history[BOOT_STAGE_HISTORY_MAX];
 static uint32_t           s_history_count;
 
-/* TSC at kernel entry -- used as elapsed-ms baseline */
-static uint64_t s_kernel_entry_tsc;
-
 /* ---- Inline TSC read ---------------------------------------------------- */
 
 static inline uint64_t rdtsc(void)
@@ -58,14 +55,6 @@ static inline uint64_t rdtsc(void)
     uint32_t lo, hi;
     __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
-}
-
-/* TSC delta to milliseconds -- avoids divide-by-zero when freq / 1000 == 0 */
-static uint32_t boot_prog_tsc_delta_ms(uint64_t delta, uint64_t freq)
-{
-    if (freq < 1000)
-        return 0;
-    return (uint32_t)((delta * 1000ULL) / freq);
 }
 
 /* ---- Hex helpers for serial output -------------------------------------- */
@@ -234,14 +223,6 @@ void post_display16(uint16_t code)
 #define BOOT_TIMELINE_BUF_SIZE  (BOOT_TIMELINE_BUF_PAGES * 4096u)
 #define BOOT_TIMELINE_RECORD_MAX 192   /* slack over the ~160 worst-case */
 
-/* Safe TSC delta -> ms: clamps reverse-ordered timestamps to 0 instead of
- * wrapping the unsigned subtraction. */
-static uint32_t safe_tsc_delta_ms(uint64_t later, uint64_t earlier)
-{
-    if (later <= earlier) return 0;
-    return boot_timing_tsc_delta_ms(later - earlier);
-}
-
 /* Saturating uint32 add. Returns UINT32_MAX on overflow so callers can
  * detect the saturation (any UINT32_MAX result with a non-saturated input
  * is by definition a wrapped sum). */
@@ -252,31 +233,24 @@ static uint32_t sat_add_u32(uint32_t a, uint32_t b)
     return s;
 }
 
-void boot_timeline_dump_json(void)
+uint32_t boot_timeline_dump_json(void)
 {
     const boot_timing_step_t *steps;
     uint32_t count, i;
     struct vfs_node *f;
     uint8_t *buf;
     uint32_t pos = 0;
-    uint64_t freq, base;
+    boot_step_time_t times[BOOT_TIMING_MAX_STEPS];
+    uint64_t first = boot_timing_first_tsc();
 
-    count = boot_timing_get_steps(&steps);
-    if (count < 2) return;
-
-    freq = boot_timing_tsc_freq();
-    if (freq < 1000)
-        return;
-    (void)freq;  /* delta math now goes through boot_timing_tsc_delta_ms */
-    base = steps[0].tsc;
+    if (boot_timing_get_steps(&steps) < 2) return 0;
 
     buf = (uint8_t *)pmm_alloc_run(BOOT_TIMELINE_BUF_PAGES);
-    if (!buf) return;
+    if (!buf) return 0;
 
     /* Anchor TSC steps to firmware reset when FPDT is reliable, otherwise
      * to bl_entry. boot_timing_bl_entry_ms_since_reset() returns 0 in the
-     * unreliable case so the offset becomes a no-op. The safe delta
-     * refuses wraparound when steps[0] precedes bl_entry.
+     * unreliable case so the offset becomes a no-op.
      *
      * tsc_unreliable propagates to every emitted TSC record so consumers
      * can distinguish ms-since-reset (FPDT reliable, anchored) from
@@ -284,16 +258,23 @@ void boot_timeline_dump_json(void)
      * this, fallback boots looked like absolute timelines.  */
     uint32_t reset_anchor_ms = boot_timing_bl_entry_ms_since_reset();
     uint64_t bl_entry = g_boot_info.timing.bl_entry;
-    uint32_t step0_offset_ms = safe_tsc_delta_ms(steps[0].tsc, bl_entry);
+    uint32_t step0_offset_ms;
+    int based = boot_ms_between(bl_entry, first, &step0_offset_ms);
     uint32_t tsc_anchor_ms = sat_add_u32(reset_anchor_ms, step0_offset_ms);
     /* TSC entries are absolute ms-since-reset only when the FPDT firmware
-     * anchor AND the bootloader bl_entry sample are valid AND none of the
-     * arithmetic saturated. step0_offset_ms == UINT32_MAX or the anchor
-     * sum at UINT32_MAX both signal an overflowed base. */
+     * anchor AND the bootloader bl_entry sample are valid AND the sum of
+     * the two did not saturate. */
     int tsc_unreliable = (reset_anchor_ms == 0) || (bl_entry == 0)
-                         || (steps[0].tsc < bl_entry)
-                         || (step0_offset_ms == 0xFFFFFFFFu)
+                         || !based
                          || (tsc_anchor_ms == 0xFFFFFFFFu);
+
+    /* Last, since it answers for every time made of the TSC up to here. */
+    count = boot_perf_times(times, boot_perf_timed);
+    if (count < 2) {
+        klog(LOG_INFO, "boot", "boot-timeline.json: no trusted times this boot; the file stays as it is");
+        pmm_free_run(buf, BOOT_TIMELINE_BUF_PAGES);
+        return 0;
+    }
 
     /* Prepend up to 5 FPDT phase entries so the timeline starts at firmware
      * reset (or all-zero with unreliable=true on VirtualBox-style firmware
@@ -332,25 +313,11 @@ void boot_timeline_dump_json(void)
     for (i = 0; i < count; i++) {
         if (pos + BOOT_TIMELINE_RECORD_MAX >= BOOT_TIMELINE_BUF_SIZE)
             goto close;
-        /* Detect reverse-ordered TSC samples explicitly: silent clamping
-         * to 0 in safe_tsc_delta_ms() would otherwise emit a plausible
-         * `unreliable:false` record from corrupt timing data. Once a
-         * reverse step is seen, this and every subsequent record is
-         * stamped unreliable. */
-        if (steps[i].tsc < base) tsc_unreliable = 1;
-        if (i + 1 < count && steps[i + 1].tsc < steps[i].tsc)
-            tsc_unreliable = 1;
-        uint32_t step_off = safe_tsc_delta_ms(steps[i].tsc, base);
+        uint32_t step_off = times[i].at_ms;
         uint32_t start_ms = sat_add_u32(tsc_anchor_ms, step_off);
-        uint32_t dur_ms = 0;
-        if (i + 1 < count)
-            dur_ms = safe_tsc_delta_ms(steps[i + 1].tsc, steps[i].tsc);
-        /* Per-record saturation marks this and the rest unreliable.
-         * dur_ms saturation is the same class -- a forward TSC delta
-         * large enough to saturate is corrupt timing data, not a real
-         * boot duration. */
-        if (start_ms == 0xFFFFFFFFu || step_off == 0xFFFFFFFFu ||
-            dur_ms == 0xFFFFFFFFu)
+        uint32_t dur_ms = times[i].took_ms;
+        /* Saturation marks this record and the rest unreliable. */
+        if (start_ms == 0xFFFFFFFFu)
             tsc_unreliable = 1;
 
         /* Truncate step name to 32 chars max for JSON safety */
@@ -413,6 +380,11 @@ close:
             for (tj = 0; fn[tj]; tj++) tl_path[tp++] = fn[tj];
         }
         tl_path[tp] = '\0';
+        if (!boot_perf_timed()) {
+            klog(LOG_INFO, "boot", "boot-timeline.json: the clock was refused meanwhile; the file stays as it is");
+            pmm_free_run(buf, BOOT_TIMELINE_BUF_PAGES);
+            return 0;
+        }
         /* Single-open create + truncate (same pattern as boot_version.c /
          * boot_trend.c / boot_health.c). Truncation matters: a later boot
          * with fewer records would otherwise leave stale tail bytes from
@@ -451,6 +423,7 @@ close:
         for (pg = 0; pg < BOOT_TIMELINE_BUF_PAGES; pg++)
             pmm_free_frame(mm_hhdm_to_phys(buf) + pg * 4096);
     }
+    return count;
 }
 
 /* ---- API ---------------------------------------------------------------- */
@@ -466,18 +439,8 @@ void boot_stage_report(boot_stage_t stage, const char *msg)
 
     m = &s_meta[stage];
 
-    /* Record kernel entry baseline */
-    if (stage == BOOT_STAGE_KERNEL_ENTRY)
-        s_kernel_entry_tsc = now;
-
-    /* Compute elapsed ms */
-    if (s_kernel_entry_tsc > 0) {
-        uint64_t freq = boot_timing_tsc_freq();
-        if (freq >= 1000) {
-            uint64_t delta = now - s_kernel_entry_tsc;
-            elapsed = boot_prog_tsc_delta_ms(delta, freq);
-        }
-    }
+    /* 0 when there is none: the line and the history have no other way to say so. */
+    elapsed = boot_ms_since_start(now);
 
     /* Record in stage history (drops when buffer full) */
     if (s_history_count < BOOT_STAGE_HISTORY_MAX) {
@@ -517,12 +480,7 @@ void boot_stage_report(boot_stage_t stage, const char *msg)
 
 uint32_t boot_get_elapsed_ms(void)
 {
-    uint64_t freq, delta;
-    if (s_kernel_entry_tsc == 0) return 0;
-    freq = boot_timing_tsc_freq();
-    if (freq < 1000) return 0;
-    delta = rdtsc() - s_kernel_entry_tsc;
-    return boot_prog_tsc_delta_ms(delta, freq);
+    return boot_ms_since_start(rdtsc());
 }
 
 const boot_stage_entry_t *boot_stage_history_get(uint32_t *out_count)

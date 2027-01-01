@@ -593,29 +593,20 @@ static void __attribute__((noreturn)) panic_machine_reset(void)
 }
 
 /* One second of the restart countdown without interrupts or the scheduler
- * clock: TSC-paced when the TSC was calibrated at boot, else an iteration
+ * clock: TSC-paced when the TSC's rate is known, else an iteration
  * bound (`pause` costs roughly 10-150 cycles, so this is about 0.1-1.5 s on a
- * 1-4 GHz part: imprecise, but always finite). A TSC that has stopped ends the
- * second too: a look at it takes 10 ns or more, so a second is never cut short. */
+ * 1-4 GHz part: imprecise, but always finite). */
 #define PANIC_FALLBACK_PAUSES_PER_SECOND  10000000u
-#define PANIC_TSC_LOOKS_PER_SECOND        (1000000u * SMP_WAIT_STILL_PER_US)
 
 static void panic_wait_one_second(void)
 {
-    uint64_t hz = boot_timing_tsc_freq();
-    uint32_t lo, hi;
-    uint64_t start, now;
+    smp_wait_t w;
     uint32_t n;
 
-    if (hz) {
-        __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-        start = ((uint64_t)hi << 32) | lo;
-        n = 0;
-        do {
+    if (smp_ticks(1u) != 0) {
+        smp_wait_begin(&w, 1000000u);
+        while (!smp_wait_over(&w))
             __asm__ volatile ("pause" ::: "memory");
-            __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-            now = ((uint64_t)hi << 32) | lo;
-        } while (now - start < hz && ++n < PANIC_TSC_LOOKS_PER_SECOND);
         return;
     }
     for (n = 0; n < PANIC_FALLBACK_PAUSES_PER_SECOND; n++)
@@ -2681,25 +2672,11 @@ void panic_evidence_consume_at(volatile struct panic_evidence *page, uint32_t ep
 {
     if (epoch == 0u)
         return;
-    /* NOT persisted, unlike every other edge in this lifecycle, and the
-     * asymmetry is the point.
-     *
-     * Consume retires a crash on the strength of last-panic.txt having been
-     * written. Making the retirement durable is only safe if the FILE is
-     * durable, and it is not yet: the caller treats vfs_flush() == 0 as proof,
-     * while the fallback filesystem's flush writes its own caches without a
-     * device-level sync. A durable clear on top of that turns a reset in the
-     * window into deterministic loss of BOTH copies -- the record retired for
-     * good, the file never on the platter.
-     *
-     * The cost of leaving it in cache is that a reset can restore the still
-     * valid word and the next boot re-reports a crash the user has already
-     * seen. That is an annoyance; losing the evidence is the failure this
-     * whole subsystem exists to prevent, so the annoyance wins. Persist this
-     * edge once the backend can prove a device-level sync -- tracked as a
-     * parked item in TODO-10 with the filesystem-side owner named. */
-    (void)__sync_bool_compare_and_swap(ev_pubword(page),
-                                       ev_pubword_val(epoch), 0ull);
+    /* Made durable like every other edge, so a reset cannot bring back a crash
+     * the user has seen. The caller comes here only after vfs_flush() returned
+     * 0 for last-panic.txt, and on FAT32 and IXFS alike that means the device
+     * was synced, so the file is on the medium before the record goes. */
+    (void)panic_evidence_revoke_at(page, epoch);
 }
 
 void panic_evidence_consume(void)

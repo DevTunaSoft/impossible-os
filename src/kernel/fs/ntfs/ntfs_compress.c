@@ -255,9 +255,8 @@ int64_t ntfs_read_compressed_data(struct ntfs_volume *vol,
         uint64_t avail = cu_bytes - offset_in_cu;
         uint64_t chunk;
         int ri;
-        uint64_t cu_disk_clusters = 0;
+        uint64_t cu_disk_clusters = 0, covered = 0, needed;
         int cu_is_sparse = 1;
-        uint64_t cu_first_lcn = 0;
 
         if (want > avail)
             want = avail;
@@ -269,7 +268,6 @@ int64_t ntfs_read_compressed_data(struct ntfs_volume *vol,
          * are allocated across that range. */
         cu_disk_clusters = 0;
         cu_is_sparse = 1;
-        cu_first_lcn = 0;
 
         for (ri = 0; ri < run_count; ri++) {
             uint64_t run_start = runs[ri].vcn_start;
@@ -280,23 +278,22 @@ int64_t ntfs_read_compressed_data(struct ntfs_volume *vol,
             if (run_end <= cu_start_vcn || run_start >= cu_end_vcn)
                 continue;
 
-            if (runs[ri].lcn != NTFS_LCN_SPARSE) {
-                /* Non-sparse run overlapping this CU */
-                uint64_t overlap_start = (run_start > cu_start_vcn) ?
-                                          run_start : cu_start_vcn;
-                uint64_t overlap_end = (run_end < cu_end_vcn) ?
-                                        run_end : cu_end_vcn;
-                uint64_t overlap = overlap_end - overlap_start;
+            {
+                uint64_t overlap = (run_end < cu_end_vcn ? run_end : cu_end_vcn) -
+                                   (run_start > cu_start_vcn ? run_start : cu_start_vcn);
 
-                if (cu_is_sparse) {
-                    /* First non-sparse run -- record its LCN */
-                    uint64_t vcn_offset = overlap_start - run_start;
-                    cu_first_lcn = runs[ri].lcn + vcn_offset;
+                covered += overlap;
+                if (runs[ri].lcn != NTFS_LCN_SPARSE) {
                     cu_is_sparse = 0;
+                    cu_disk_clusters += overlap;
                 }
-                cu_disk_clusters += overlap;
             }
         }
+
+        /* A hole is a run that says so. Clusters that no run names are damage. */
+        needed = (real_size - cu_start_vcn * cluster_size + cluster_size - 1u) / cluster_size;
+        if (covered < (needed < cu_clusters ? needed : cu_clusters))
+            return -1;
 
         if (cu_is_sparse) {
             /* Entire CU is sparse -- fill with zeros */
@@ -327,21 +324,13 @@ int64_t ntfs_read_compressed_data(struct ntfs_volume *vol,
                 return -1;
             }
 
-            /* Read compressed data from disk. The compressed clusters are
-             * contiguous starting at cu_first_lcn. */
-            {
-                uint64_t disk_lba = (cu_first_lcn * cluster_size) /
-                                    vol->bytes_per_sector;
-                uint32_t sect_count = comp_bytes / vol->bytes_per_sector;
-                if (sect_count == 0)
-                    sect_count = 1;
-
-                if (blkdev_read(vol->dev, disk_lba, sect_count,
-                                comp_buf) != 0) {
-                    kfree(comp_buf);
-                    kfree(decomp_buf);
-                    return -1;
-                }
+            /* The compressed bytes are the unit's first clusters, in as many
+             * runs as the volume had room for. */
+            if (ntfs_read_data(vol, runs, run_count, (cu_start_vcn + cu_clusters) * cluster_size,
+                               cu_start_vcn * cluster_size, comp_bytes, comp_buf) != (int64_t)comp_bytes) {
+                kfree(comp_buf);
+                kfree(decomp_buf);
+                return -1;
             }
 
             /* Decompress */
@@ -911,6 +900,13 @@ int ntfs_write_compressed_data(struct ntfs_volume *vol, uint64_t inode,
     cu_bytes    = cu_clusters * cs;
     attr_off    = (uint32_t)(data_attr - rec);
 
+    /* Units between the initialized part and this write are not rewritten
+     * here, and would show what their clusters held before the file. */
+    if (nrhdr.init_size < nrhdr.real_size && offset > nrhdr.init_size) {
+        kfree(rec);
+        return NTFS_ERR_IO;
+    }
+
     txn = ntfs_txn_begin(vol);
     if (!txn) {
         kfree(rec);
@@ -941,7 +937,7 @@ int ntfs_write_compressed_data(struct ntfs_volume *vol, uint64_t inode,
         /* If this is a partial CU write, read back the existing data first */
         if (off_in_cu > 0 || chunk < cu_bytes) {
             int64_t rr = ntfs_read_compressed_data(vol, runs, run_count,
-                                                    nrhdr.real_size,
+                                                    nrhdr.init_size,
                                                     nrhdr.compression_unit,
                                                     cu_start, cu_bytes,
                                                     cu_plain);
@@ -1009,7 +1005,8 @@ int ntfs_write_compressed_data(struct ntfs_volume *vol, uint64_t inode,
                 ntfs_le64_write(rec + attr_off + 0x18, last_vcn);
                 ntfs_le64_write(rec + attr_off + 0x28, nrhdr.alloc_size);
                 ntfs_le64_write(rec + attr_off + 0x30, nrhdr.real_size);
-                ntfs_le64_write(rec + attr_off + 0x38, nrhdr.real_size);
+                ntfs_le64_write(rec + attr_off + 0x38, offset + length > nrhdr.init_size
+                                                       ? offset + length : nrhdr.init_size);
                 ntfs_memcpy(rec + attr_off + run_off, run_buf, (uint32_t)encoded);
             }
         }

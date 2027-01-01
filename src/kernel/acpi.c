@@ -18,6 +18,7 @@
  *   3. Fall back to triple fault
  * ============================================================================ */
 
+#include "boot/boot_recovery_helpers.h"   /* boot_fadt_pm_timer */
 #include "kernel/acpi.h"
 #include "kernel/boot_info.h"
 #include "kernel/mm/vmm.h"
@@ -27,6 +28,7 @@
 #include "kernel/printk.h"
 #include "kernel/fs/fat32.h"
 #include "kernel/irq.h"
+#include "kernel/timer.h"      /* counter_advances */
 #include "kernel/drivers/pic.h"
 #include "kernel/drivers/ioapic.h"
 #include "kernel/smp.h"
@@ -83,6 +85,7 @@ static inline uint8_t inb_acpi(uint16_t port)
 /* ---- Internal state ---- */
 
 static const struct acpi_fadt *fadt_ptr = (const struct acpi_fadt *)0;
+static unsigned int s_pmtimer_port, s_pmtimer_bits;     /* from the FADT, once; port 0 for none */
 static uint16_t pm1a_cnt_port = 0;
 
 /* Sleep type values parsed from the DSDT \_Sx_ objects. INVALID means the
@@ -1295,6 +1298,14 @@ static int acpi_init_inner(void)
 
     fadt = (const struct acpi_fadt *)fadt_hdr;
     fadt_ptr = fadt;
+    /* The loader's own rule, X_PM_TMR_BLK first: both ends then use one timer or none. */
+    if (!boot_fadt_pm_timer((const unsigned char *)fadt, fadt->header.length, &s_pmtimer_port, &s_pmtimer_bits))
+        s_pmtimer_port = s_pmtimer_bits = 0;
+    /* A clock on a timer that stands still would never move. */
+    if (s_pmtimer_port != 0 && !counter_advances(acpi_pmtimer_read_value)) {
+        klog(LOG_WARN, "acpi", "PM timer at port 0x%x stands still, not used", (uint64_t)s_pmtimer_port);
+        s_pmtimer_port = s_pmtimer_bits = 0;
+    }
 
     /* Extract PM1a control block port. A legacy System-I/O address must fit in
      * 16 bits: narrowing a malformed value such as 0x10000 to uint16_t yields
@@ -2458,12 +2469,15 @@ static void acpi_storage_quiesce(void)
 {
     extern struct vfs_node *vfs_get_drive_root(char letter);
     extern int blkdev_shutdown_all(void);
+    extern int ixfs_seal_mounted(void);
 
-    /* Settings changed since the periodic flush, before the volumes close. */
-    if (registry_flush_checked() > 0)
+    /* The last save of the settings, before the volumes close. */
+    if (registry_end_saving() > 0)
         printk("[ACPI] WARNING: a registry hive could not be saved\n");
     if (fat32_seal_mounted(vfs_get_drive_root) != 0)
         printk("[ACPI] WARNING: a volume's cache flush failed -- its clean bit may not be durable\n");
+    if (ixfs_seal_mounted() != 0)
+        printk("[ACPI] WARNING: an IXFS volume could not be committed\n");
     if (blkdev_shutdown_all() != 0)
         printk("[ACPI] WARNING: storage did not cleanly quiesce\n");
     /* That the steps ran, for the shutdown leg; what they report is in the warnings. */
@@ -2688,7 +2702,9 @@ uint64_t acpi_get_hpet_base(void)
 
     data = (const uint8_t *)hpet_hdr;
 
-    /* Base address is at offset 44 (GAS.address field), unaligned. */
+    /* The address is of memory (GAS.address_space_id 0), at offset 44, unaligned. */
+    if (data[40] != 0)
+        return 0;
     for (uint32_t b = 0; b < 8; b++)
         base |= (uint64_t)data[44 + b] << (8u * b);
     return base;
@@ -2696,24 +2712,12 @@ uint64_t acpi_get_hpet_base(void)
 
 uint16_t acpi_get_pmtimer_port(void)
 {
-    if (!fadt_ptr)
-        return 0;
-    /* pm_timer_block is at FADT offset 76 (4 bytes) -- needs length >= 80. */
-    if (fadt_ptr->header.length < 80)
-        return 0;
-    return (uint16_t)fadt_ptr->pm_timer_block;
+    return (uint16_t)s_pmtimer_port;
 }
 
 int acpi_pmtimer_is_32bit(void)
 {
-    if (!fadt_ptr)
-        return 0;
-    /* flags is at FADT offset 112 (4 bytes) -- needs length >= 116 (same
-     * bounds rule as acpi_hw_reduced); a short table cannot prove TMR_VAL_EXT. */
-    if (fadt_ptr->header.length < 116)
-        return 0;
-    /* FADT flags bit 8: TMR_VAL_EXT -- 1 = 32-bit PM Timer */
-    return (fadt_ptr->flags & (1u << 8)) ? 1 : 0;
+    return s_pmtimer_bits == 32u;
 }
 
 static inline uint32_t pmtimer_inl(uint16_t port)

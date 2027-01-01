@@ -1535,6 +1535,34 @@ static void test_watch_judge(const char *suite)
     }
 }
 
+/* The suites that took longest, longest first. A run that comes near its limit says here where
+ * the time went. */
+#define TEST_SLOW_KEPT 5u
+static struct { const char *name; uint32_t ms; } s_slow[TEST_SLOW_KEPT];
+
+static void test_note_slow(const char *name, uint32_t ms)
+{
+    uint32_t i = TEST_SLOW_KEPT;
+
+    while (i > 0 && s_slow[i - 1u].ms < ms) {
+        i--;
+        if (i + 1u < TEST_SLOW_KEPT)
+            s_slow[i + 1u] = s_slow[i];
+    }
+    if (i < TEST_SLOW_KEPT) {
+        s_slow[i].name = name;
+        s_slow[i].ms = ms;
+    }
+}
+
+static void test_report_slow(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < TEST_SLOW_KEPT && s_slow[i].ms >= 1000u; i++)
+        klog(LOG_INFO, "TEST", "slow suite: %u ms %s", (uint64_t)s_slow[i].ms, s_slow[i].name);
+}
+
 void test_runner_run(void)
 {
     uint64_t run_start = system_get_ticks();
@@ -1630,6 +1658,7 @@ void test_runner_run(void)
 
         uint32_t pre_pass = g_test_state.passed;
         uint32_t pre_fail = g_test_state.failed;
+        const uint64_t suite_start = system_get_ticks();
         uint32_t pre_skip = g_test_state.skipped;
         uint32_t pre_pend = g_test_state.pending;
 
@@ -1646,7 +1675,7 @@ void test_runner_run(void)
          * drain block below overwrites it with the current suite's
          * delta after this body returns, so each suite reads the
          * IMMEDIATELY-PRECEDING completed suite's value. */
-        s_heap_used_at_entry  = heap_get_used();
+        s_heap_used_at_entry  = heap_get_requested();
         s_expected_leak_bytes = 0;
         s_leak_ignore         = 0;
         s_leak_reason         = (void *)0;
@@ -1686,10 +1715,10 @@ void test_runner_run(void)
         /* Leak check runs AFTER the action drain so tests that use
          * TEST_SCRATCH_KBUF or TEST_KLOG_SUPPRESS (both register
          * cleanup via) get clean delta=0. The delta is the signed
-         * difference in heap_get_used(); kmalloc includes block-
-         * header overhead so an intentional kmalloc(64) without
-         * kfree typically produces delta > 64. */
-        int64_t heap_after = (int64_t)heap_get_used();
+         * difference in heap_get_requested(): the sizes asked for, so a
+         * buffer replaced by one of the same size is no leak whatever
+         * block each came from, and a kmalloc(64) never freed is 64. */
+        int64_t heap_after = (int64_t)heap_get_requested();
         s_last_leak_delta = heap_after - (int64_t)s_heap_used_at_entry;
 
         if (s_leak_ignore) {
@@ -1707,10 +1736,9 @@ void test_runner_run(void)
                 s_last_leak_delta >= s_expected_leak_bytes) {
                 /* TEST_EXPECT_LEAK armed with a positive byte count and
                  * the observed positive delta meets-or-exceeds it. The
-                 * lower-bound match (>=) tolerates kmalloc block-header
-                 * overhead -- a kmalloc(64) unfreed surfaces as ~72-80
-                 * byte delta. Tests that need strict equality should
-                 * use TEST_ASSERT_EQ on heap_get_used() directly.
+                 * lower-bound match (>=) tolerates other allocations
+                 * made along with it. Tests that need strict equality should
+                 * use TEST_ASSERT_EQ on heap_get_requested() directly.
                  *
                  * Negative or zero `bytes` is rejected as malformed
                  * (not an opt-out) so a stale TEST_EXPECT_LEAK(-1, ...)
@@ -1748,6 +1776,7 @@ void test_runner_run(void)
         copy_user_fail_task_filter_clear();
         copy_user_fail_max_injections_clear();
 
+        test_note_slow(s->name, (uint32_t)(system_get_ticks() - suite_start) * 10u);
         uint32_t suite_fails = g_test_state.failed - pre_fail;
 
         /* The [COUNT] record. This delta used to be computed and discarded on
@@ -1843,6 +1872,7 @@ void test_runner_run(void)
     }
 
     /* ---- Summary ---- */
+    test_report_slow();
     uint64_t run_ms   = (system_get_ticks() - run_start) * 10;
     uint64_t run_sec  = run_ms / 1000;
     uint64_t run_frac = (run_ms % 1000) / 100;
@@ -1853,7 +1883,7 @@ void test_runner_run(void)
     uint32_t qleaked = g_test_state.quota_leaked;
 
     /* Single canonical summary including pending (deferred-feature
-     * stubs) and leaked (suites with non-zero heap_get_used delta
+     * stubs) and leaked (suites with non-zero heap_get_requested delta
      * absent TEST_EXPECT_LEAK). 'tests passed' prefix is load-bearing
      * for scripts/test.sh's summary regex. scripts/test.sh parses the
      * 'N leaked' number and folds it into FAILED -- any unannotated

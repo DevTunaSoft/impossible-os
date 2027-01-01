@@ -29,8 +29,28 @@ static int ixfs_file_close(struct vfs_node *node)
     return 0;
 }
 
+/* Note that V was read, as Linux's relatime does: only when it changed since it was last read or
+ * the last note is a day old, so a read is not a write each time. */
+static void ixfs_note_read(struct ixfs_volume *vol, struct ixfs_vnode *v)
+{
+    const uint32_t now = ixfs_now(), at = v->inode.i_atime, mt = v->inode.i_mtime;
+    struct ixfs_inode staged;
+
+    /* No clock (0) notes nothing, and a note only ever moves the time on: a write time in the
+     * future is no change since the last read until the clock reaches it. */
+    if (vol->read_only || now <= at ||
+        (now - at < IXFS_ATIME_INTERVAL && !(at < mt && mt <= now)))
+        return;
+    if (ixfs_op_begin(vol, 1, 0) != 0)
+        return;
+    staged = v->inode;              /* the cached inode changes only with the volume's */
+    staged.i_atime = now;
+    if (ixfs_op_end(vol, ixfs_write_inode(vol, v->ino, &staged) == 0) == 0)
+        v->inode.i_atime = now;
+}
+
 static int ixfs_file_read(struct vfs_node *node, uint32_t offset,
-                          uint32_t size, uint8_t *buffer)
+                          uint32_t size, uint8_t *buffer, int note)
 {
     struct ixfs_vnode *v = (struct ixfs_vnode *)node->fs_data;
     struct ixfs_volume *vol = v->vol;
@@ -52,8 +72,8 @@ static int ixfs_file_read(struct vfs_node *node, uint32_t offset,
         uint32_t i;
         for (i = 0; i < size; i++)
             buffer[i] = src[offset + i];
-        v->inode.i_atime = (uint32_t)uptime();
-        ixfs_write_inode(vol, v->ino, &v->inode);
+        if (note)
+            ixfs_note_read(vol, v);
         return (int)size;
     }
 
@@ -106,11 +126,8 @@ static int ixfs_file_read(struct vfs_node *node, uint32_t offset,
 
     kfree(data_buf);
 
-    /* Update access time */
-    if (bytes_read > 0) {
-        v->inode.i_atime = (uint32_t)uptime();
-        ixfs_write_inode(vol, v->ino, &v->inode);
-    }
+    if (bytes_read > 0 && note)
+        ixfs_note_read(vol, v);
 
     return (int)bytes_read;
 }
@@ -119,8 +136,8 @@ static int ixfs_file_read(struct vfs_node *node, uint32_t offset,
  * is built in a copy and published to the vnode only when every step
  * succeeded, so a failure leaves the file inline and unchanged. The caller
  * then writes through the ordinary extent path, which handles any offset,
- * and commits the inode with the rest of its metadata. */
-static int ixfs_promote_inline(struct ixfs_volume *vol, struct ixfs_vnode *v)
+ * and writes the inode; a failure of the operation gives the block back. */
+static int ixfs_promote_inline(struct ixfs_volume *vol, struct ixfs_vnode *v, struct ixfs_inode *out)
 {
     struct ixfs_inode next = v->inode;
     uint8_t saved[IXFS_INLINE_MAX];
@@ -139,7 +156,7 @@ static int ixfs_promote_inline(struct ixfs_volume *vol, struct ixfs_vnode *v)
     for (i = 0; i < IXFS_INLINE_MAX; i++)
         ((uint8_t *)next.i_extents)[i] = 0;
     if (old_size == 0) {
-        v->inode = next;
+        *out = next;
         return 0;
     }
 
@@ -147,39 +164,35 @@ static int ixfs_promote_inline(struct ixfs_volume *vol, struct ixfs_vnode *v)
     if (disk_block == 0)
         return -1;
     buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
-    if (!buf) {
-        ixfs_free_block(vol, disk_block);
+    if (!buf)
         return -1;
-    }
     for (i = 0; i < IXFS_BLOCK_SIZE; i++)
         buf[i] = (i < old_size) ? saved[i] : 0;
     if (ixfs_write_block(vol, disk_block, buf) != 0) {
         kfree(buf);
-        ixfs_free_block(vol, disk_block);
         return -1;
     }
     kfree(buf);
     next.i_size = old_size;
-    v->inode = next;
+    *out = next;
     return 0;
 }
 
 static int ixfs_zero_past_eof(struct ixfs_volume *vol, struct ixfs_vnode *v);
 
-static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
-                           uint32_t size, const uint8_t *buffer)
+/* One part of a write, inside an operation of its own: the bytes written,
+ * fewer than asked when the volume filled up, or -1 with the vnode as it was.
+ * The operation then drops every block written and gives back every one taken. */
+static int ixfs_write_part(struct vfs_node *node, uint32_t offset,
+                           uint32_t size, uint32_t more, const uint8_t *buffer)
 {
     struct ixfs_vnode *v = (struct ixfs_vnode *)node->fs_data;
     struct ixfs_volume *vol = v->vol;
     uint32_t bytes_written = 0;
     uint32_t blk_index, blk_offset;
 
-    if (vol->read_only) return -1;
     uint8_t *data_buf;
-
-    if (!v) return -1;
-    if (size == 0u)
-        return 0;   /* moves no byte, so changes neither EOF nor timestamps */
+    const struct ixfs_inode prior = v->inode;
 
     /* Inline path: data fits entirely within the 48-byte extent area */
     if (v->inode.i_extent_flags & IXFS_INLINE) {
@@ -188,7 +201,6 @@ static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
         if (v->inode.i_size > IXFS_INLINE_MAX)
             return -1;   /* malformed inline inode */
         if (end <= IXFS_INLINE_MAX) {
-            struct ixfs_inode before = v->inode;
             uint8_t *dst = (uint8_t *)v->inode.i_extents;
             uint32_t i;
 
@@ -198,10 +210,10 @@ static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
                 dst[offset + i] = buffer[i];
             if (end > v->inode.i_size)
                 v->inode.i_size = (uint32_t)end;
-            v->inode.i_mtime = (uint32_t)uptime();
+            v->inode.i_mtime = ixfs_now();
             v->inode.i_atime = v->inode.i_mtime;
             if (ixfs_write_inode(vol, v->ino, &v->inode) != 0) {
-                v->inode = before;
+                v->inode = prior;
                 return -1;
             }
             v->node.size = v->inode.i_size;
@@ -210,16 +222,14 @@ static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
 
         /* Past inline capacity: move the existing bytes into a block, then
          * write through the extent path below, at any offset. */
-        if (ixfs_promote_inline(vol, v) != 0)
+        if (ixfs_promote_inline(vol, v, &v->inode) != 0)
             return -1;
     }
 
     /* A write past EOF first clears the stale bytes past the old EOF. */
-    if ((uint64_t)offset > v->inode.i_size && ixfs_zero_past_eof(vol, v) != 0)
-        return -1;
-
     data_buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
-    if (!data_buf) return -1;
+    if (!data_buf || ((uint64_t)offset > v->inode.i_size && ixfs_zero_past_eof(vol, v) != 0))
+        goto fail;
 
     blk_index = offset / IXFS_BLOCK_SIZE;
     blk_offset = offset % IXFS_BLOCK_SIZE;
@@ -235,7 +245,9 @@ static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
              * logical index only once its bytes are in the cache, so a
              * failed write never leaves the file reading a block's previous
              * contents. */
-            disk_block = ixfs_alloc_block(vol);
+            disk_block = ixfs_alloc_block_after(vol, blk_index ? ixfs_get_block(vol, &v->inode, blk_index - 1u) : 0,
+                                                (uint32_t)(((uint64_t)size - bytes_written + more + blk_offset +
+                                                            IXFS_BLOCK_SIZE - 1u) / IXFS_BLOCK_SIZE));
             if (disk_block == 0)
                 break;
             for (i = 0; i < IXFS_BLOCK_SIZE; i++)
@@ -247,8 +259,9 @@ static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
             disk_block = ixfs_cow_block(vol, &v->inode, blk_index, disk_block);
             if (disk_block == 0)
                 break;
-            /* Read existing block for partial writes */
-            if (ixfs_read_block(vol, disk_block, data_buf) != 0)
+            /* What the write leaves of the block stays: one it replaces whole is not read. */
+            if ((blk_offset != 0 || size - bytes_written < IXFS_BLOCK_SIZE) &&
+                ixfs_read_block(vol, disk_block, data_buf) != 0)
                 break;
         }
 
@@ -274,62 +287,93 @@ static int ixfs_file_write(struct vfs_node *node, uint32_t offset,
         blk_index++;
     }
 
-    /* Update inode size and timestamps. The end is 64-bit: a write ending
-     * at 4 GiB must not wrap to 0 and leave its bytes past EOF. */
-    {
-        uint64_t end = (uint64_t)offset + bytes_written;
+    if (bytes_written == 0u)
+        goto fail;
 
-        if (bytes_written != 0u && end > v->inode.i_size)
-            v->inode.i_size = end;   /* a write that moved no byte moves no EOF */
-    }
-
-    if (bytes_written != 0u) {
-        v->inode.i_mtime = (uint32_t)uptime();
-        v->inode.i_atime = v->inode.i_mtime;
-    }
-
-    /* Flush metadata atomically via journal. A write whose inode or
-     * allocation could not be recorded is reported as failed: its bytes
-     * would not be reachable after a remount. */
-    {
-        int mrc;
-
-        /* Allocation first, then the inode that references it, each
-         * submitted before the next: an I/O failure between them leaks a
-         * block (fsck reclaims it) but never leaves an inode pointing at a
-         * free block, and nothing is committed after a failure. These are
-         * submission orders only; a device's volatile cache may reorder
-         * them across a power cut, and durable ordering is the redo
-         * journal's (Q93), not this path's. vfs_flush syncs the device. */
-        ixfs_txn_begin(vol);
-        v->node.size = v->inode.i_size;
-        mrc = ixfs_flush_bitmap(vol);
-        if (mrc == 0)
-            mrc = ixfs_flush_superblock(vol);
-        if (mrc == 0)
-            mrc = ixfs_write_inode(vol, v->ino, &v->inode);
-        if (mrc == 0)
-            mrc = ixfs_cache_flush(vol);
-        if (mrc == 0)
-            mrc = ixfs_txn_commit(vol);
-        else
-            ixfs_txn_abort(vol);
-        kfree(data_buf);
-        if (mrc != 0 || (bytes_written == 0 && size > 0))
-            return -1;
-    }
+    /* The end is 64-bit: a write ending at 4 GiB must not wrap to 0 and leave
+     * its bytes past EOF. */
+    if ((uint64_t)offset + bytes_written > v->inode.i_size)
+        v->inode.i_size = (uint64_t)offset + bytes_written;
+    v->inode.i_mtime = ixfs_now();
+    v->inode.i_atime = v->inode.i_mtime;
+    if (ixfs_write_inode(vol, v->ino, &v->inode) != 0)
+        goto fail;
+    v->node.size = v->inode.i_size;
+    kfree(data_buf);
     return (int)bytes_written;
+
+fail:
+    kfree(data_buf);
+    v->inode = prior;
+    return -1;
+}
+
+/* The most blocks one part of a write covers, so that a transaction of the
+ * smallest volume holds the part and what goes with it. */
+#define IXFS_WRITE_PART(vol) ((vol)->j.more >= IXFS_JOURNAL_MORE ? 8u : 4u)
+
+/* Write a file in parts that each fit a transaction, cut at block ends. After
+ * a crash each part is whole or absent. A failure past the first part returns
+ * the bytes written before it. */
+static int ixfs_file_write(struct vfs_node *node, uint32_t offset, uint32_t size, const uint8_t *buffer)
+{
+    struct ixfs_volume *vol = ((struct ixfs_vnode *)node->fs_data)->vol;
+    const uint32_t part = IXFS_WRITE_PART(vol);
+    uint32_t done = 0;
+
+    if (vol->read_only || (uint64_t)offset + size > 0x100000000ull)
+        return -1;                      /* past the last 32-bit offset it would start over at 0 */
+    while (done < size) {               /* a write of no byte changes neither EOF nor times */
+        const uint32_t at = offset + done;
+        uint32_t n = part * IXFS_BLOCK_SIZE - at % IXFS_BLOCK_SIZE, blocks;
+        int rc;
+
+        if (n > size - done)
+            n = size - done;
+        /* The blocks it touches, the inode, and one a file grows out of or whose end it clears. */
+        blocks = (at % IXFS_BLOCK_SIZE + n + IXFS_BLOCK_SIZE - 1u) / IXFS_BLOCK_SIZE + 2u;
+        if (ixfs_op_begin(vol, blocks, blocks) != 0)
+            return done ? (int)done : -1;
+        rc = ixfs_write_part(node, at, n, size - done - n, buffer + done);
+        if (ixfs_op_end(vol, rc > 0) != 0)
+            return done ? (int)done : -1;
+        done += (uint32_t)rc;
+        if ((uint32_t)rc < n)
+            break;
+    }
+    return (int)done;
 }
 
 /* Forward declarations for file ops */
 static int ixfs_vfs_stat(struct vfs_node *node, struct vfs_stat *st);
 static int ixfs_vfs_truncate(struct vfs_node *node, uint64_t new_size);
 static int ixfs_vfs_flush(struct vfs_node *node);
+static int ixfs_l_set_attr(struct vfs_node *n, uint32_t a);
+static int ixfs_l_set_times(struct vfs_node *n, const filetime_t *c, const filetime_t *m, const filetime_t *a);
+static int ixfs_l_set_basic(struct vfs_node *n, const filetime_t *c, const filetime_t *m, const filetime_t *a,
+                            uint32_t attributes);
 
 /* Every operation on a volume runs under its lock (see ixfs_internal.h);
  * the unlocked bodies call each other directly, never through a table. */
-#define IXFS_LOCKED(vol, expr) do { ixfs_vol_lock(vol); rc = (expr); \
-                                    ixfs_vol_unlock(vol); } while (0)
+#define IXFS_LOCKED(vol, expr) do { struct ixfs_volume *lv = (vol); \
+                                    rc = -1; \
+                                    if (ixfs_vol_lock(lv) == 0) { \
+                                        rc = (expr); \
+                                        ixfs_settle(lv); \
+                                        ixfs_vol_unlock(lv); \
+                                    } } while (0)
+
+/* The same for a change: all of `expr`, or on a failure none of it. It takes
+ * at most `slots` blocks of the journal and allocates at most `blocks`. */
+#define IXFS_CHANGE(vol, slots, blocks, expr) do { struct ixfs_volume *cv = (vol); \
+                                    rc = -1; \
+                                    if (ixfs_vol_lock(cv) == 0) { \
+                                        if (ixfs_op_begin(cv, slots, blocks) == 0) { \
+                                            rc = (expr); \
+                                            (void)ixfs_op_end(cv, rc == 0); \
+                                        } \
+                                        ixfs_vol_unlock(cv); \
+                                    } } while (0)
 
 static struct ixfs_volume *ixfs_node_vol(struct vfs_node *n)
 {
@@ -339,7 +383,14 @@ static struct ixfs_volume *ixfs_node_vol(struct vfs_node *n)
 static int ixfs_l_read(struct vfs_node *n, uint32_t off, uint32_t sz, uint8_t *b)
 {
     int rc;
-    IXFS_LOCKED(ixfs_node_vol(n), ixfs_file_read(n, off, sz, b));
+    IXFS_LOCKED(ixfs_node_vol(n), ixfs_file_read(n, off, sz, b, 1));
+    return rc;
+}
+
+static int ixfs_l_read_quiet(struct vfs_node *n, uint32_t off, uint32_t sz, uint8_t *b)
+{
+    int rc;
+    IXFS_LOCKED(ixfs_node_vol(n), ixfs_file_read(n, off, sz, b, 0));
     return rc;
 }
 
@@ -360,7 +411,7 @@ static int ixfs_l_stat(struct vfs_node *n, struct vfs_stat *st)
 static int ixfs_l_truncate(struct vfs_node *n, uint64_t sz)
 {
     int rc;
-    IXFS_LOCKED(ixfs_node_vol(n), ixfs_vfs_truncate(n, sz));
+    IXFS_CHANGE(ixfs_node_vol(n), 2, 1, ixfs_vfs_truncate(n, sz));
     return rc;
 }
 
@@ -439,8 +490,7 @@ static int ixfs_volume_info(struct vfs_node *n, struct vfs_volume_info *out, uin
         uint32_t per_blk = IXFS_DEV_SECTORS_PER_BLK(vol->dev);
         uint64_t free_blocks;
 
-        /* A superblock whose checksum failed at mount has no sizes to give. */
-        if (vol->sb_damaged || per_blk == 0 || ixfs_groups_free(vol, &free_blocks) != 0)
+        if (per_blk == 0 || ixfs_groups_free(vol, &free_blocks) != 0)
             return -1;
         out->total_units = vol->sb.s_total_blocks;
         /* What the allocator can hand out: it takes a block only while both
@@ -471,6 +521,7 @@ struct vfs_ops ixfs_file_ops = {
     .open    = ixfs_file_open,
     .close   = ixfs_file_close,
     .read    = ixfs_l_read,
+    .read_quiet = ixfs_l_read_quiet,
     .write   = ixfs_l_write,
     .finddir = (void *)0,
     .create  = (void *)0,
@@ -480,8 +531,9 @@ struct vfs_ops ixfs_file_ops = {
     .truncate = ixfs_l_truncate,
     .mkdir   = (void *)0,
     .rmdir   = (void *)0,
-    .set_attr = (void *)0,
-    .set_times = (void *)0,
+    .set_attr = ixfs_l_set_attr,      /* a file's times and attributes are set as a folder's */
+    .set_times = ixfs_l_set_times,
+    .set_basic = ixfs_l_set_basic,
     .flush   = ixfs_l_flush,
     .name    = ixfs_l_name,
     .volume_label = ixfs_l_volume_label,
@@ -493,6 +545,12 @@ struct vfs_ops ixfs_file_ops = {
 _Static_assert(IXFS_BLOCK_SIZE % sizeof(struct ixfs_dir_entry) == 0,
                "a directory entry never spans two listing blocks");
 
+/* The two entries a folder has for itself and for the one above it. */
+static int ixfs_dot_name(const char *name)
+{
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
 /* A name IXFS stores as one directory entry, by the rules Windows gives every
  * file name: not empty, not "." or "..", shorter than IXFS_MAX_NAME, and no
  * control character or any of " * / : < > ? \\ |. A separator in an entry
@@ -503,9 +561,7 @@ static int ixfs_name_storable(const char *name)
     uint32_t n;
     int k;
 
-    if (!name || !name[0])
-        return 0;
-    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
+    if (!name || !name[0] || ixfs_dot_name(name))
         return 0;
     for (n = 0; name[n]; n++) {
         if (n + 1u >= IXFS_MAX_NAME || (uint8_t)name[n] < 0x20u)
@@ -535,7 +591,7 @@ static int ixfs_readdir_into(struct vfs_node *node, uint32_t index, struct vfs_d
 
     if (!v) return VFS_DIR_ERROR;
 
-    total_entries = v->inode.i_size / sizeof(struct ixfs_dir_entry);
+    total_entries = ixfs_dir_entries(&v->inode);
 
     data_buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
     if (!data_buf) return VFS_DIR_ERROR;
@@ -611,12 +667,10 @@ static struct vfs_node *ixfs_named_node(struct vfs_node *dir, struct ixfs_vnode 
  * -1 for a block that cannot be read or a hole the folder's size covers. *slot
  * is the first free slot, IXFS_NO_SLOT when there is none, or the slot the
  * name was found in, whose block is then in `buf`. */
-#define IXFS_NO_SLOT 0xFFFFFFFFu
-
 static int ixfs_name_scan(struct ixfs_volume *vol, struct ixfs_vnode *pv, const char *name,
                           uint8_t *buf, uint32_t *slot)
 {
-    uint32_t total = pv->inode.i_size / sizeof(struct ixfs_dir_entry);
+    uint32_t total = ixfs_dir_entries(&pv->inode);
     uint32_t i;
 
     *slot = IXFS_NO_SLOT;
@@ -640,6 +694,19 @@ static int ixfs_name_scan(struct ixfs_volume *vol, struct ixfs_vnode *pv, const 
         }
     }
     return 0;
+}
+
+int ixfs_root_lists(struct ixfs_volume *vol)
+{
+    const struct ixfs_inode *root = &vol->vnodes[0].inode;
+    const struct ixfs_dir_entry *self = (const struct ixfs_dir_entry *)vol->blk_buf;
+    uint32_t block;
+
+    if ((root->i_mode & IXFS_S_TYPEMASK) != IXFS_S_DIR || ixfs_dir_entries(root) < 2u)      /* itself, its parent */
+        return 0;
+    block = ixfs_get_block(vol, root, 0);
+    return block >= vol->sb.s_data_start && ixfs_read_block(vol, block, vol->blk_buf) == 0 &&
+           self->d_inode == IXFS_ROOT_INODE && ixfs_dirent_name_ok(self) && ixfs_strcmp(self->d_name, ".");
 }
 
 /* ixfs_name_scan's answer, from the folder's index when it has one. Past
@@ -688,6 +755,8 @@ static struct vfs_node *ixfs_finddir(struct vfs_node *node, const char *name)
      * memory for only one the file would read as missing. */
     kfree(buf);
     found = d_ino != 0 ? ixfs_get_vnode(v->vol, d_ino) : (struct ixfs_vnode *)0;
+    if (found && ixfs_dot_name(stored))
+        return &found->node;            /* known by its own name, in its own folder */
     return found ? ixfs_named_node(node, found, stored) : (struct vfs_node *)0;
 }
 
@@ -727,12 +796,9 @@ static int ixfs_name_state(struct vfs_node *node, const char *name)
  * reference, which the caller drops; NULL with *err -VFS_OPEN_EEXIST for a
  * name the folder has (never handed back as made: an exclusive create would
  * claim, and its caller then delete, someone else's file), -VFS_OPEN_EROFS on
- * a read-only volume, -1 otherwise. Under the volume lock, all or nothing:
- * whatever a step needs is ready before it, the name is published by the last
- * write that can fail, and a failure before that undoes the earlier steps in
- * reverse. An undo that cannot be written leaves the volume read-only with the
- * inode still allocated: an inode no name reaches is lost space, a freed one a
- * name still reaches would be two files on one inode. */
+ * a read-only volume, -1 otherwise. Runs inside an operation, which on a
+ * failure drops every write and gives back every block; only what the vnodes
+ * hold is put back here. */
 /* 1 when one of the first n listing blocks of a folder is block blk. */
 static int ixfs_listing_has_block(struct ixfs_volume *vol, struct ixfs_inode *dir, uint32_t n, uint32_t blk)
 {
@@ -755,7 +821,7 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
     struct vfs_node *made = (struct vfs_node *)0;
     uint32_t new_ino, dir_block, total_entries, free_slot, slot, child_blk = 0;
     uint8_t *lbuf, *ibuf, *cbuf = (uint8_t *)0;
-    int found, grew = 0, grew_written = 0, reread = 0;
+    int found, reread = 0;
 
     *err = -1;
     if (!pv) return made;
@@ -767,6 +833,7 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
     if (!ixfs_name_storable(name) || !ixfs_listing_size_ok(&pv->inode))
         return made;
 
+    saved_dir = pv->inode;
     lbuf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
     ibuf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
     if (type == VFS_DIRECTORY)
@@ -780,13 +847,11 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
             *err = -VFS_OPEN_EEXIST;
         goto out;
     }
-    total_entries = (uint32_t)(pv->inode.i_size / sizeof(struct ixfs_dir_entry));
+    total_entries = ixfs_dir_entries(&pv->inode);
 
-    /* Reserve first, under the volume lock, before anything else is read or
-     * written: a block the folder grows by and a new folder's own block come
-     * from the allocator in memory, so a full volume fails here with nothing
-     * to undo. Then a free inode is found (0 = reserved, 1 = root), and only
-     * then is anything written; every failure gives the blocks back. The
+    /* Reserve first, before anything else is read: a block the folder grows
+     * by and a new folder's own block come from the allocator in memory. Then
+     * a free inode is found (0 = reserved, 1 = root). The
      * block the entry goes in is ready in lbuf: a free slot's block (read
      * again unless the scan read it last), the part-filled last block the
      * scan read last, or for an append that starts a block, that block
@@ -816,47 +881,33 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
                 goto out;   /* the append block is a listing block too */
             memset(lbuf, 0, IXFS_BLOCK_SIZE);
         } else {
-            saved_dir = pv->inode;
             dir_block = ixfs_add_block_to_extent(vol, &pv->inode);
-            if (dir_block == 0) {
-                pv->inode = saved_dir;
+            if (dir_block == 0)
                 goto out;
-            }
-            grew = 1;
             memset(lbuf, 0, IXFS_BLOCK_SIZE);
             /* Grown at the append position (not after a hole), onto a block
              * that is none of the listing's own: a bitmap that calls a
              * listing block free hands it out again. */
             if (ixfs_get_block(vol, &pv->inode, slot / IXFS_DIRENTS_PER_BLOCK) != dir_block ||
                 ixfs_listing_has_block(vol, &saved_dir, slot / IXFS_DIRENTS_PER_BLOCK, dir_block))
-                goto undo_grow;
+                goto out;
         }
     }
     if (type == VFS_DIRECTORY) {
         child_blk = ixfs_alloc_block(vol);
         if (child_blk == 0)
-            goto undo_grow;
+            goto out;
         /* Nor may the new folder's block be one of the parent's listing: a
          * bitmap that calls one free hands it out again. */
         if (child_blk == dir_block ||
             ixfs_listing_has_block(vol, &pv->inode,
                                    (total_entries + IXFS_DIRENTS_PER_BLOCK - 1) / IXFS_DIRENTS_PER_BLOCK, child_blk))
-            goto undo_child;
+            goto out;
     }
     new_ino = ixfs_find_free_inode(vol, ibuf);
     if (new_ino == 0 || (reread && ixfs_read_block(vol, dir_block, lbuf) != 0))
-        goto undo_child;
+        goto out;
 
-    /* A new listing block (the one a folder grows by, zeroed, and a new
-     * folder's own, holding . and ..) is on the medium with its checksum
-     * before any inode maps it: one mapped with no stored checksum is
-     * evidence the mount check does not have, and C: would mount read-only
-     * after a power cut here. The folder's size then covers the whole block,
-     * before a name goes in it: a name is only ever written inside the size,
-     * so no order of the later writes leaves one past the folder's end. One
-     * folder in, or one entry in IXFS_DIRENTS_PER_BLOCK, pays the flush. */
-    if (slot == total_entries && ixfs_write_block(vol, dir_block, lbuf) != 0)
-        goto undo_child;
     if (type == VFS_DIRECTORY) {
         memset(cbuf, 0, IXFS_BLOCK_SIZE);
         de = (struct ixfs_dir_entry *)cbuf;
@@ -865,26 +916,12 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
         de[1].d_inode = pv->ino;
         ixfs_strcpy(de[1].d_name, "..", IXFS_MAX_NAME);
         if (ixfs_write_block(vol, child_blk, cbuf) != 0)
-            goto undo_child;
+            goto out;
     }
-    if ((slot == total_entries || type == VFS_DIRECTORY) && ixfs_cache_flush_sync(vol) != 0)
-        goto undo_child;
-    if (slot == total_entries) {
-        uint64_t old_size = pv->inode.i_size;
-
+    if (slot == total_entries) {        /* the folder covers the whole block, the free slots too */
         pv->inode.i_size = ((uint64_t)slot / IXFS_DIRENTS_PER_BLOCK + 1u) * IXFS_BLOCK_SIZE;
-        if (ixfs_write_inode_buf(vol, pv->ino, &pv->inode, ibuf) != 0) {
-            pv->inode.i_size = old_size;
-            goto undo_child;
-        }
-        grew_written = grew;
-        /* A new block is mapped by the same write that covers it. One mapped
-         * before (a listing made with its size at its last name) is not: its
-         * size is on the medium before the name is. */
-        if (!grew && ixfs_cache_flush_sync(vol) != 0) {
-            pv->inode.i_size = old_size;    /* the next name flushes it again */
-            goto undo_child;
-        }
+        if (ixfs_write_inode_buf(vol, pv->ino, &pv->inode, ibuf) != 0)
+            goto out;
     }
 
     memset(&new_inode, 0, sizeof(new_inode));
@@ -893,7 +930,7 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
                       : (IXFS_S_FILE | IXFS_PERM_FILE);
     new_inode.i_links = 1;
     {
-        uint32_t now = (uint32_t)uptime();
+        uint32_t now = ixfs_now();
         new_inode.i_ctime = now;
         new_inode.i_mtime = now;
         new_inode.i_atime = now;
@@ -913,70 +950,35 @@ static struct vfs_node *ixfs_create_node(struct vfs_node *parent, const char *na
 
     /* The inode, then its node held, then the name. */
     if (ixfs_write_inode_buf(vol, new_ino, &new_inode, ibuf) != 0)
-        goto undo_child;
+        goto out;
     vol->sb.s_free_inodes--;
     nv = ixfs_get_vnode(vol, new_ino);
     if (!nv)
-        goto undo_inode;
+        goto out;
     (void)ixfs_named_node(parent, nv, name);
     nv->node.ref_count++;
 
     de = (struct ixfs_dir_entry *)lbuf + slot % IXFS_DIRENTS_PER_BLOCK;
     de->d_inode = new_ino;
     ixfs_strcpy(de->d_name, name, IXFS_MAX_NAME);
-    /* The entry write publishes the name; nothing after it can fail. */
-    if (ixfs_write_block(vol, dir_block, lbuf) != 0)
-        goto undo_node;
-    ixfs_flush_bitmap(vol);
-    ixfs_flush_superblock(vol);
+    if (ixfs_write_block(vol, dir_block, lbuf) != 0) {
+        nv->node.ref_count--;
+        nv->ino = 0;                    /* the slot retires, as an unlink retires it */
+        goto out;
+    }
 
     /* Invalidate hash index -- will rebuild on next finddir */
     ixfs_hash_free(pv);
     *err = 0;
     made = &nv->node;
-    goto out;
-
-undo_node:
-    nv->node.ref_count--;
-    nv->ino = 0;   /* the slot retires, as an unlink retires it */
-undo_inode:
-    memset(&new_inode, 0, sizeof(new_inode));
-    if (ixfs_write_inode_buf(vol, new_ino, &new_inode, ibuf) != 0) {
-        ixfs_enter_read_only(vol);
-        klog(LOG_ERROR, "ixfs", "create of '%s' could not be undone; the volume is now read-only", name);
-        goto out;
-    }
-    vol->sb.s_free_inodes++;
-undo_child:
-    if (child_blk)
-        ixfs_free_block(vol, child_blk);
-undo_grow:
-    if (grew) {
-        pv->inode = saved_dir;
-        if (grew_written && ixfs_write_inode_buf(vol, pv->ino, &pv->inode, ibuf) != 0) {
-            ixfs_enter_read_only(vol);
-            klog(LOG_ERROR, "ixfs", "create of '%s' could not be undone; the volume is now read-only", name);
-            goto out;
-        }
-        ixfs_free_block(vol, dir_block);
-    }
 out:
+    if (!made)
+        pv->inode = saved_dir;
     pv->node.size = pv->inode.i_size;
     kfree(cbuf);
     kfree(ibuf);
     kfree(lbuf);
     return made;
-}
-
-static int ixfs_create(struct vfs_node *parent, const char *name, uint8_t type)
-{
-    int err;
-    struct vfs_node *made = ixfs_create_node(parent, name, type, &err);
-
-    if (!made)
-        return err == -VFS_OPEN_EROFS ? err : -1;
-    made->ref_count--;
-    return 0;
 }
 
 static int ixfs_unlink(struct vfs_node *parent, const char *name)
@@ -987,10 +989,10 @@ static int ixfs_unlink(struct vfs_node *parent, const char *name)
     uint32_t i, dir_block = 0;
     uint8_t *data_buf, *ibuf;
 
-    if (!pv) return -1;
+    if (!pv || !name || ixfs_dot_name(name)) return -1;
     if (vol->read_only) return -1;
 
-    total_entries = pv->inode.i_size / sizeof(struct ixfs_dir_entry);
+    total_entries = ixfs_dir_entries(&pv->inode);
 
     data_buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
     if (!data_buf) return -1;
@@ -1022,8 +1024,7 @@ static int ixfs_unlink(struct vfs_node *parent, const char *name)
 
             /* If it's a directory, check it's empty first */
             if (target.i_mode & IXFS_S_DIR) {
-                uint32_t d_total = target.i_size
-                                 / sizeof(struct ixfs_dir_entry);
+                uint32_t d_total = ixfs_dir_entries(&target);
                 uint32_t d_real = 0;
                 uint32_t d_idx;
                 uint8_t *dir_buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
@@ -1069,27 +1070,17 @@ static int ixfs_unlink(struct vfs_node *parent, const char *name)
                 }
             }
 
-            /* The inode, then the name, and only then the blocks: freed
-             * sooner, they could go to another file while a failed write left
-             * this one holding them. A write that fails changes nothing, so
-             * only an inode already written is put back, and the file stays.
-             * A name with a free inode behind it (kept by the mount check)
-             * has nothing to free: only the entry goes. */
+            /* The inode and the name, and only then the blocks: a write that
+             * fails before them changes nothing, and the file stays. A name
+             * with a free inode behind it (kept by the mount check) has
+             * nothing to free: only the entry goes. */
             had_file = !ixfs_inode_is_free(&target);
             memset(&gone, 0, sizeof(gone));
             ibuf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
-            if (!ibuf || (had_file && ixfs_write_inode_buf(vol, target_ino, &gone, ibuf) != 0)) {
-                kfree(ibuf);
-                kfree(data_buf);
-                return -1;
-            }
             de->d_inode = 0;
             de->d_name[0] = '\0';
-            if (ixfs_write_block(vol, dir_block, data_buf) != 0) {
-                if (had_file && ixfs_write_inode_buf(vol, target_ino, &target, ibuf) != 0) {
-                    ixfs_enter_read_only(vol);
-                    klog(LOG_ERROR, "ixfs", "delete of '%s' could not be undone; the volume is now read-only", name);
-                }
+            if (!ibuf || (had_file && ixfs_write_inode_buf(vol, target_ino, &gone, ibuf) != 0) ||
+                ixfs_write_block(vol, dir_block, data_buf) != 0) {
                 kfree(ibuf);
                 kfree(data_buf);
                 return -1;
@@ -1108,11 +1099,6 @@ static int ixfs_unlink(struct vfs_node *parent, const char *name)
                 }
             }
 
-            /* Flush metadata */
-            ixfs_write_inode(vol, pv->ino, &pv->inode);
-            ixfs_flush_bitmap(vol);
-            ixfs_flush_superblock(vol);
-
             /* Invalidate hash index -- will rebuild on next finddir */
             ixfs_hash_free(pv);
 
@@ -1128,7 +1114,7 @@ static int ixfs_unlink(struct vfs_node *parent, const char *name)
 /* Rename a file or directory within the same parent directory. A name
  * another entry holds is refused, and so is VFS_RENAME_REPLACE_EXISTING,
  * which IXFS does not offer yet. */
-int ixfs_rename(struct vfs_node *parent, const char *old_name,
+static int ixfs_rename(struct vfs_node *parent, const char *old_name,
                const char *new_name, uint32_t flags)
 {
     struct ixfs_vnode *pv = (struct ixfs_vnode *)parent->fs_data;
@@ -1138,7 +1124,7 @@ int ixfs_rename(struct vfs_node *parent, const char *old_name,
     int same = 0;
     uint8_t *data_buf;
 
-    if (!pv || !old_name || !new_name || !ixfs_name_storable(new_name))
+    if (!pv || !old_name || ixfs_dot_name(old_name) || !new_name || !ixfs_name_storable(new_name))
         return -1;
     if (vol->read_only)
         return -1;
@@ -1149,7 +1135,7 @@ int ixfs_rename(struct vfs_node *parent, const char *old_name,
         return -1;
     }
 
-    total_entries = pv->inode.i_size / sizeof(struct ixfs_dir_entry);
+    total_entries = ixfs_dir_entries(&pv->inode);
 
     data_buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
     if (!data_buf) return -1;
@@ -1184,12 +1170,15 @@ int ixfs_rename(struct vfs_node *parent, const char *old_name,
 
     {
         struct ixfs_dir_entry *de = (struct ixfs_dir_entry *)data_buf + src_slot;
+        struct ixfs_inode dir = pv->inode;
         uint32_t d_ino = de->d_inode;
         uint32_t k;
 
+        dir.i_mtime = ixfs_now();
         ixfs_strcpy(de->d_name, new_name, IXFS_MAX_NAME);
-        if (ixfs_write_block(vol, src_block, data_buf) != 0)
+        if (ixfs_write_block(vol, src_block, data_buf) != 0 || ixfs_write_inode(vol, pv->ino, &dir) != 0)
             goto fail;
+        pv->inode = dir;
 
         /* The node a handle holds open is named by the new entry from now
          * on, and the directory's hash index, keyed on the old name, is
@@ -1200,10 +1189,6 @@ int ixfs_rename(struct vfs_node *parent, const char *old_name,
                 ixfs_strcpy(vol->vnodes[k].node.name, new_name, VFS_MAX_NAME);
         }
         ixfs_hash_free(pv);
-
-        /* Update parent timestamps */
-        pv->inode.i_mtime = (uint32_t)uptime();
-        ixfs_write_inode(vol, pv->ino, &pv->inode);
     }
     kfree(data_buf);
     return 0;
@@ -1307,9 +1292,8 @@ static int ixfs_zero_past_eof(struct ixfs_volume *vol, struct ixfs_vnode *v)
 }
 
 /* Shrink an extent-mapped file to new_size (smaller than its size). The
- * shortened inode is written and flushed before any block it drops is
- * released, so a failure leaves the stored inode, the file and the
- * allocator as they were. No byte inside the old file is touched. The
+ * shortened inode is written before any block it drops is released, so a
+ * failure leaves the inode, the file and the allocator as they were. No byte inside the old file is touched. The
  * retained block count is 64-bit: a 32-bit round-up near 4 GiB wraps to 0. */
 static int ixfs_shrink(struct ixfs_volume *vol, struct ixfs_vnode *v, uint64_t new_size)
 {
@@ -1338,12 +1322,10 @@ static int ixfs_shrink(struct ixfs_volume *vol, struct ixfs_vnode *v, uint64_t n
     staged.i_extent_count = (uint8_t)ei;
     staged.i_size = new_size;
     staged.i_blocks = new_blocks;
-    staged.i_mtime = (uint32_t)uptime();
+    staged.i_mtime = ixfs_now();
 
-    if (ixfs_write_inode(vol, v->ino, &staged) != 0 || ixfs_cache_flush(vol) != 0) {
-        (void)ixfs_write_inode(vol, v->ino, &before);
+    if (ixfs_write_inode(vol, v->ino, &staged) != 0)
         return -1;
-    }
     v->inode = staged;
     ixfs_free_from(vol, &before, new_blocks);
     return 0;
@@ -1354,6 +1336,7 @@ static int ixfs_vfs_truncate(struct vfs_node *node, uint64_t new_size)
 {
     struct ixfs_vnode *v;
     struct ixfs_volume *vol;
+    struct ixfs_inode staged;
 
     if (!node || !node->fs_data)
         return -1;
@@ -1366,25 +1349,25 @@ static int ixfs_vfs_truncate(struct vfs_node *node, uint64_t new_size)
     vol = v->vol;   /* the vnode's own volume, never the first mounted one */
     if (!vol || vol->read_only)
         return -1;
+    if (new_size == v->inode.i_size)
+        return 0;                   /* as SetEndOfFile at the end the file has: no time moves */
 
     if (v->inode.i_extent_flags & IXFS_INLINE) {
         /* An inline file's i_extents hold its bytes, not extents: never
          * walk them as block runs. Within capacity the bytes are trimmed
          * or zero-extended in place; past it the file is promoted and the
          * extension is a sparse hole. */
-        uint8_t *dat = (uint8_t *)v->inode.i_extents;
         uint32_t cur = v->inode.i_size, i;
 
         if (cur > IXFS_INLINE_MAX)
             return -1;   /* malformed inline inode */
         if (new_size <= IXFS_INLINE_MAX) {
+            staged = v->inode;      /* the cached inode changes only with the one on the disk */
             for (i = (uint32_t)new_size; i < IXFS_INLINE_MAX; i++)
-                dat[i] = 0;
-            v->inode.i_size = new_size;
+                ((uint8_t *)staged.i_extents)[i] = 0;
         } else {
-            if (ixfs_promote_inline(vol, v) != 0)
+            if (ixfs_promote_inline(vol, v, &staged) != 0)
                 return -1;
-            v->inode.i_size = new_size;   /* 64-bit: the extension is a hole */
         }
     } else if (new_size < v->inode.i_size) {
         /* The shrink has recorded the inode; nothing is left to write. */
@@ -1396,69 +1379,71 @@ static int ixfs_vfs_truncate(struct vfs_node *node, uint64_t new_size)
         /* Extend: the bytes past the old EOF read as zeros (sparse file) */
         if (new_size > v->inode.i_size && ixfs_zero_past_eof(vol, v) != 0)
             return -1;
-        v->inode.i_size = new_size;
+        staged = v->inode;
     }
 
-    v->inode.i_mtime = (uint32_t)uptime();
-    node->size = v->inode.i_size;
-    return ixfs_write_inode(vol, v->ino, &v->inode) == 0 ? 0 : -1;
+    staged.i_size = new_size;
+    staged.i_mtime = ixfs_now();
+    if (ixfs_write_inode(vol, v->ino, &staged) != 0)
+        return -1;                  /* a stat and a read still see the file as it was */
+    v->inode = staged;
+    node->size = staged.i_size;
+    return 0;
 }
 
-/* VFS-compatible mkdir: creates a directory via ixfs_create */
-static int ixfs_vfs_mkdir(struct vfs_node *parent, const char *name)
+/* VFS set_attr: the Windows attributes a file or folder gets (FILE_ATTRIBUTE_*). A v2 inode keeps
+ * read-only alone, as the owner's write bit (a read-only file is one nobody may write); archive
+ * and normal say nothing it keeps. Hidden, system and the rest wait for the v3 inode's Win32
+ * attribute field (i_win32_attrs): until then they are refused, not dropped. The times stay:
+ * setting attributes is no write to the file. */
+#define IXFS_ATTR_KEPT (VFS_ATTR_READONLY | VFS_ATTR_ARCHIVE | 0x10u /* directory */ | 0x80u /* normal */)
+static int ixfs_vfs_set_basic(struct vfs_node *node, const filetime_t *ctime_p, const filetime_t *mtime_p,
+                              const filetime_t *atime_p, uint32_t attributes)
 {
-    return ixfs_create(parent, name, VFS_DIRECTORY);
+    struct ixfs_vnode *v;
+    struct ixfs_inode staged;
+    const uint16_t write = IXFS_S_IWUSR | IXFS_S_IWGRP | IXFS_S_IWOTH;
+
+    if (!node || !node->fs_data)
+        return -1;
+    v = (struct ixfs_vnode *)node->fs_data;
+    if (v->vol->read_only || (attributes & ~IXFS_ATTR_KEPT))
+        return -1;
+    staged = v->inode;              /* published only once it is on the disk */
+    if (attributes & VFS_ATTR_READONLY)
+        staged.i_mode = (uint16_t)(staged.i_mode & ~write);
+    else if (attributes && !(staged.i_mode & IXFS_S_IWUSR))
+        staged.i_mode = (uint16_t)(staged.i_mode | IXFS_S_IWUSR);
+    if (ctime_p)
+        staged.i_ctime = ctime_p->seconds;
+    if (mtime_p)
+        staged.i_mtime = mtime_p->seconds;
+    if (atime_p)
+        staged.i_atime = atime_p->seconds;
+    if (__builtin_memcmp(&staged, &v->inode, sizeof(staged)) == 0)
+        return 0;
+    if (ixfs_write_inode(v->vol, v->ino, &staged) != 0)
+        return -1;
+    v->inode = staged;
+    return 0;
 }
 
-/* VFS-compatible rmdir: ixfs_unlink already checks for empty directories */
-static int ixfs_vfs_rmdir(struct vfs_node *parent, const char *name)
-{
-    return ixfs_unlink(parent, name);
-}
-
-/* VFS-compatible set_attr: update permission bits in inode i_mode */
+/* VFS set_attr and set_times: the parts of set_basic, which sets both in one inode write. */
 static int ixfs_vfs_set_attr(struct vfs_node *node, uint32_t attributes)
 {
-    struct ixfs_vnode *v;
-    if (!node || !node->fs_data)
-        return -1;
-
-    v = (struct ixfs_vnode *)node->fs_data;
-    if (v->vol->read_only)
-        return -1;
-
-    /* Update lower 12 bits (permissions), preserve type bits */
-    v->inode.i_mode = (v->inode.i_mode & IXFS_S_TYPEMASK)
-                    | (uint16_t)(attributes & 0x0FFF);
-    v->inode.i_mtime = (uint32_t)uptime();
-    return ixfs_write_inode(v->vol, v->ino, &v->inode) == 0 ? 0 : -1;
+    if (!attributes)
+        attributes = 0x80u;         /* normal: 0 is no attribute to set_basic */
+    return ixfs_vfs_set_basic(node, (const filetime_t *)0, (const filetime_t *)0, (const filetime_t *)0,
+                              attributes);
 }
 
-/* VFS-compatible set_times: update inode timestamps selectively */
-static int ixfs_vfs_set_times(struct vfs_node *node,
-                              const filetime_t *ctime_p,
-                              const filetime_t *mtime_p,
+static int ixfs_vfs_set_times(struct vfs_node *node, const filetime_t *ctime_p, const filetime_t *mtime_p,
                               const filetime_t *atime_p)
 {
-    struct ixfs_vnode *v;
-    if (!node || !node->fs_data)
-        return -1;
-
-    v = (struct ixfs_vnode *)node->fs_data;
-    if (v->vol->read_only)
-        return -1;
-
-    if (ctime_p)
-        v->inode.i_ctime = ctime_p->seconds;
-    if (mtime_p)
-        v->inode.i_mtime = mtime_p->seconds;
-    if (atime_p)
-        v->inode.i_atime = atime_p->seconds;
-
-    return ixfs_write_inode(v->vol, v->ino, &v->inode) == 0 ? 0 : -1;
+    return ixfs_vfs_set_basic(node, ctime_p, mtime_p, atime_p, 0);
 }
 
-/* VFS-compatible flush: flush bitmap and superblock to disk */
+/* VFS-compatible flush: what the volume owes is on the medium when it returns 0. */
 static int ixfs_vfs_flush(struct vfs_node *node)
 {
     struct ixfs_vnode *v;
@@ -1470,30 +1455,11 @@ static int ixfs_vfs_flush(struct vfs_node *node)
         return -1;  /* a write this mount acknowledged was dropped when it went read-only */
     if (v->vol->read_only)
         return 0;   /* nothing can be dirty on a read-only mount */
-    /* With nothing changed since the last write, only the device's own cache
-     * is left: no bitmap, superblock or journal block is written again. */
+    /* With nothing owed, only the device's own cache is left; a commit ends
+     * with its record past the device's cache. */
     if (!ixfs_owes_writes(v->vol))
-        return blkdev_sync(v->vol->dev) == 0 ? 0 : -1;
-    {
-        int rc;
-
-        /* Bitmap, superblock, then the data and inodes the cache holds,
-         * then the commit and the device's own cache; the first failure
-         * stops the sequence and nothing is committed after it. */
-        ixfs_txn_begin(v->vol);
-        rc = ixfs_flush_bitmap(v->vol);
-        if (rc == 0)
-            rc = ixfs_flush_superblock(v->vol);
-        if (rc == 0)
-            rc = ixfs_cache_flush(v->vol);
-        if (rc == 0)
-            rc = ixfs_txn_commit(v->vol);
-        else
-            ixfs_txn_abort(v->vol);
-        if (rc == 0 && blkdev_sync(v->vol->dev) != 0)
-            rc = -1;
-        return rc == 0 ? 0 : -1;
-    }
+        return ixfs_sync(v->vol);
+    return ixfs_commit(v->vol);
 }
 
 static int ixfs_l_readdir_entry(struct vfs_node *n, uint32_t i, struct vfs_dirent *out)
@@ -1515,63 +1481,78 @@ static struct vfs_node *ixfs_l_finddir(struct vfs_node *n, const char *name)
     struct vfs_node *r;
     struct ixfs_volume *vol = ixfs_node_vol(n);
 
-    ixfs_vol_lock(vol);
+    if (ixfs_vol_lock(vol) != 0)
+        return (struct vfs_node *)0;
     r = ixfs_finddir(n, name);
+    ixfs_settle(vol);
     ixfs_vol_unlock(vol);
     return r;
+}
+
+static struct vfs_node *ixfs_create_locked(struct vfs_node *p, const char *name, uint8_t type, int *err,
+                                           int hold)
+{
+    struct ixfs_volume *vol = ixfs_node_vol(p);
+    struct vfs_node *made = (struct vfs_node *)0;
+
+    *err = -1;
+    if (ixfs_vol_lock(vol) != 0)
+        return made;
+    if (ixfs_op_begin(vol, 3, 2) == 0) {
+        made = ixfs_create_node(p, name, type, err);
+        (void)ixfs_op_end(vol, made != 0);
+        if (made && !hold)
+            made->ref_count--;
+    } else if (vol->read_only) {
+        *err = -VFS_OPEN_EROFS;
+    }
+    ixfs_vol_unlock(vol);
+    return made;
 }
 
 static struct vfs_node *ixfs_l_create_node(struct vfs_node *p, const char *name, uint8_t type,
                                            int *err)
 {
-    struct ixfs_volume *vol = ixfs_node_vol(p);
-    struct vfs_node *made;
-
-    ixfs_vol_lock(vol);
-    made = ixfs_create_node(p, name, type, err);
-    ixfs_vol_unlock(vol);
-    return made;
+    return ixfs_create_locked(p, name, type, err, 1);
 }
 
 static int ixfs_l_create(struct vfs_node *p, const char *name, uint8_t type)
 {
-    int rc;
-    IXFS_LOCKED(ixfs_node_vol(p), ixfs_create(p, name, type));
-    return rc;
+    int err;
+
+    if (ixfs_create_locked(p, name, type, &err, 0))
+        return 0;
+    return err == -VFS_OPEN_EROFS ? err : -1;
 }
 
 static int ixfs_l_unlink(struct vfs_node *p, const char *name)
 {
     int rc;
-    IXFS_LOCKED(ixfs_node_vol(p), ixfs_unlink(p, name));
+    IXFS_CHANGE(ixfs_node_vol(p), 2, 0, ixfs_unlink(p, name));
     return rc;
 }
 
 static int ixfs_l_rename(struct vfs_node *p, const char *o, const char *n, uint32_t f)
 {
     int rc;
-    IXFS_LOCKED(ixfs_node_vol(p), ixfs_rename(p, o, n, f));
+    IXFS_CHANGE(ixfs_node_vol(p), 2, 0, ixfs_rename(p, o, n, f));
     return rc;
 }
 
 static int ixfs_l_mkdir(struct vfs_node *p, const char *name)
 {
-    int rc;
-    IXFS_LOCKED(ixfs_node_vol(p), ixfs_vfs_mkdir(p, name));
-    return rc;
+    return ixfs_l_create(p, name, VFS_DIRECTORY);
 }
 
 static int ixfs_l_rmdir(struct vfs_node *p, const char *name)
 {
-    int rc;
-    IXFS_LOCKED(ixfs_node_vol(p), ixfs_vfs_rmdir(p, name));
-    return rc;
+    return ixfs_l_unlink(p, name);      /* which refuses a folder that is not empty */
 }
 
 static int ixfs_l_set_attr(struct vfs_node *n, uint32_t a)
 {
     int rc;
-    IXFS_LOCKED(ixfs_node_vol(n), ixfs_vfs_set_attr(n, a));
+    IXFS_CHANGE(ixfs_node_vol(n), 1, 0, ixfs_vfs_set_attr(n, a));
     return rc;
 }
 
@@ -1579,7 +1560,15 @@ static int ixfs_l_set_times(struct vfs_node *n, const filetime_t *c, const filet
                             const filetime_t *a)
 {
     int rc;
-    IXFS_LOCKED(ixfs_node_vol(n), ixfs_vfs_set_times(n, c, m, a));
+    IXFS_CHANGE(ixfs_node_vol(n), 1, 0, ixfs_vfs_set_times(n, c, m, a));
+    return rc;
+}
+
+static int ixfs_l_set_basic(struct vfs_node *n, const filetime_t *c, const filetime_t *m, const filetime_t *a,
+                            uint32_t attributes)
+{
+    int rc;
+    IXFS_CHANGE(ixfs_node_vol(n), 1, 0, ixfs_vfs_set_basic(n, c, m, a, attributes));
     return rc;
 }
 
@@ -1601,6 +1590,7 @@ struct vfs_ops ixfs_dir_ops = {
     .rmdir   = ixfs_l_rmdir,
     .set_attr = ixfs_l_set_attr,
     .set_times = ixfs_l_set_times,
+    .set_basic = ixfs_l_set_basic,
     .flush   = ixfs_l_flush,
     .name    = ixfs_l_name,
     .volume_label = ixfs_l_volume_label,

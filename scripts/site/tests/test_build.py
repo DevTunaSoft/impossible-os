@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -24,7 +25,15 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 A11Y = HERE.parent / "a11y"                     # the browser audit (npm ci --prefix scripts/site/a11y)
+BROWSER = (bool(shutil.which("node") and (A11Y / "node_modules" / "playwright-core").is_dir()
+                and (os.environ.get("CHROME") or list(Path.home().glob(".cache/ms-playwright/chromium-*")))),
+           "the browser tools are not installed (npm ci --prefix scripts/site/a11y, then "
+           "node scripts/site/a11y/node_modules/playwright-core/cli.js install chromium)")
 sys.path.insert(0, str(HERE.parent))
+
+sys.path.insert(0, str(HERE.parents[1]))
+import clean_tmp  # noqa: E402
+clean_tmp.own()   # every folder a test makes, and every browser it starts, goes when this process ends
 
 import build as B  # noqa: E402
 B.REPO_REAL = B.REPO   # the real checkout, for fixtures that borrow a canonical input
@@ -1625,7 +1634,7 @@ class ReleaseDocs(unittest.TestCase):
     for an invented owner (the drift check's owner scan would rightly flag one)."""
 
     TEMPLATE = ('<link rel="canonical" href="%CANONICAL%"><link rel="icon" href="%SITE_ROOT%icon.png">'
-                '<a class="edit" href="%EDIT%">edit</a><a class="home" href="%ROOT%">docs</a>%BODY%')
+                '<span class="edit">%EDIT%</span><a class="home" href="%ROOT%">docs</a>%BODY%')
 
     def setUp(self):
         self.saved = (B.REPO, B.ROOT, B.SOURCE, B._FILESET, B._DIRSET, B.ANCHOR_CACHE,
@@ -1820,11 +1829,53 @@ class ReleaseDocs(unittest.TestCase):
         self.assertIn('href="https://@GH@/oldo/impossible-os/blob/main/src/x.c#L1"', page)   # left as written
         self.assertIn('click b href &quot;https://@GH@/o/impossible-os/blob/main/src/x.c&quot;', page)
         self.assertIn('/blob/main/todo/01-x/TODO-01-a.md', self.fold(files["docs/coverage.html"].decode("utf-8")))
+        # Every source link names a file of the repository; a page the generator writes has none.
+        for name, data in files.items():
+            if name.endswith(".html"):
+                for source in re.findall(r"/n/impossible-os/blob/main/([^\"#&]+)", self.fold(data.decode("utf-8"))):
+                    self.assertTrue((self.root / source).is_file(), f"{name} links to {source}")
 
-    @unittest.skipUnless(shutil.which("node") and (A11Y / "node_modules" / "playwright-core").is_dir()
-                         and (os.environ.get("CHROME") or list(Path.home().glob(".cache/ms-playwright/chromium-*"))),
-                         "the browser tools are not installed (npm ci --prefix scripts/site/a11y, then "
-                         "node scripts/site/a11y/node_modules/playwright-core/cli.js install chromium)")
+    def test_the_sister_sites_stand_in_every_navigation(self):
+        for page, start, end in (("index.html", '<ul class="nav-links"', "</ul>"),
+                                 ("index.html", '<div class="footer-links">', "</div>"),
+                                 ("docs-template.html", '<div class="top-links">', "</div>")):
+            text = (B.REPO_REAL / "gh-pages" / page).read_text(encoding="utf-8")
+            part = text[text.index(start):]
+            part = part[:part.index(end)]
+            for name in ("sdk", "brand", "fonts"):
+                self.assertEqual(part.count('href="{{%s_url}}/"' % name), 1, f"{name} in {page}, {start}")
+
+    @unittest.skipUnless(*BROWSER)
+    def test_the_navigation_fits_and_opens_on_a_narrow_window(self):
+        facts = json.loads((B.REPO_REAL / "project.json").read_text(encoding="utf-8"))
+
+        def measure(page, links, *widths):
+            text = (B.REPO_REAL / "gh-pages" / page).read_text(encoding="utf-8")
+            for key, value in facts.items():
+                text = text.replace("{{%s}}" % key, str(value))
+            folder = tempfile.TemporaryDirectory(prefix="nav-")
+            self.addCleanup(folder.cleanup)
+            at = Path(folder.name) / page
+            at.write_text(text, encoding="utf-8")
+            r = subprocess.run(["node", str(A11Y / "nav.mjs"), str(at), links, *map(str, widths)],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        sisters = {"SDK", "Brand", "Fonts"}
+        rows = measure("index.html", ".nav-links a", 320, 768, 1100, 1101, 1280)
+        for row in rows:
+            with self.subTest(width=row["width"]):
+                self.assertEqual((row["over"], row["bar"]), (0, rows[-1]["bar"]), "the bar is one line and fits")
+                self.assertLessEqual(sisters, set(row["opened"] if row["menu"] else row["links"]))
+                if row["menu"]:                 # a button that opens nothing hides every link
+                    self.assertEqual((row["links"], row["expanded"], row["outside"], row["closed"]), ([], "true", 0, []))
+        self.assertEqual([row["menu"] for row in rows], [True, True, True, False, False])
+        docs = measure("docs-template.html", ".top-links a", 320, 821, 1280)
+        self.assertEqual([(row["over"], row["bar"]) for row in docs], [(0, docs[-1]["bar"])] * 3)
+        self.assertLessEqual(sisters, set(docs[1]["links"]))
+
+    @unittest.skipUnless(*BROWSER)
     def test_in_a_browser_the_match_is_marked_and_the_audit_catches_planted_defects(self):
         self.fixture()
         self.write("gh-pages/index.html", '<!DOCTYPE html><html lang="en"><head><title>{{name}}</title></head><body>'
@@ -1837,7 +1888,9 @@ class ReleaseDocs(unittest.TestCase):
         self.write("gh-pages/docs-template.html",       # the shipped template, script and all
                    (B.REPO_REAL / "gh-pages" / "docs-template.html").read_text(encoding="utf-8")
                    .replace("{{license}}", "GPL-3.0-only")            # facts this fixture's project.json lacks
-                   .replace("{{sdk_url}}", "https://sdk.example.invalid"))
+                   .replace("{{sdk_url}}", "https://sdk.example.invalid")
+                   .replace("{{brand_url}}", "https://brand.example.invalid")
+                   .replace("{{fonts_url}}", "https://fonts.example.invalid"))
         self.write("src/x.c", "int x;\n")
         self.write("img.png", "png")
         self.write("docs/sub/code.md", "# Code\n\nwombat before any heading.\n\n## Intro\n\nwombat in the intro.\n\n"
@@ -2266,6 +2319,30 @@ class RetainedReleases(unittest.TestCase):
         self.deploy(live)                                           # the site-live repair: redeploy main
         self.assertEqual(self.verify(base), [])
 
+    def test_the_site_names_its_commit_and_every_published_file(self):
+        self.fixture()
+        self.write("gh-pages/index.html", '<a href="{{repo_url}}/commit/{{commit}}">{{commit_short}}</a>')
+        head = self.commit("the first page names its commit")
+        self.R.publish(self.store, self.build_main(), render=self.render, new_store=True)
+        live = self.tmpdir("live-")
+        self.deploy(live)
+        record = json.loads((live / "site.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["commit"], head)
+        self.assertIn(f'/commit/{head}">{head[:7]}</a>', (live / "index.html").read_text(encoding="utf-8"))
+        want = {p.relative_to(live).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in live.rglob("*") if p.is_file() and p.name != "site.json"}
+        self.assertEqual(record["files"], want)
+        self.assertIn("docs/v1/index.html", want)                   # a retained release is published too
+        self.assertIn("docs/versions.json", want)
+
+        base = self.serve(live)
+        self.assertEqual(self.verify(base), [])
+        page = record["files"]["docs/v1/index.html"]
+        for wrong in ({**record, "commit": self.sha1},                              # another commit
+                      {**record, "files": {**record["files"], "docs/v1/index.html": "0" * len(page)}}):
+            (live / "site.json").write_text(json.dumps(wrong, separators=(",", ":")) + "\n", encoding="utf-8")
+            self.assertEqual(self.verify(base), ["DIFFERS     site.json"])
+
     def test_publish_skips_presite_and_unversioned_tags_and_refuses_a_moved_tag(self):
         self.fixture(presite=True)
         self.git("tag", "vx/rc")                                    # not one path segment: never listed
@@ -2391,6 +2468,7 @@ class RetainedReleases(unittest.TestCase):
     def test_new_store_gets_a_manifest_and_a_deleted_store_is_refused(self):
         self.git("init", "-q", "-b", "main")
         self.write("README.md", "x\n")
+        self.write("project.json", self.project("o", []))
         self.commit("no site yet")
         self.R.REPO = self.root
         self.main_mode()
@@ -3261,7 +3339,7 @@ class SitePolish(unittest.TestCase):
         page = B.Page(src=Path("docs/k/x.md"), rel="k/x.md", url="k/x.html", title="X %ROOT%",
                       body="<p>see %EDIT% and %UPDATED%</p>", summary="word " * 40)
         tpl = ("<title>%TITLE%</title><meta content=\"%DESCRIPTION%\"><link href=\"%CANONICAL%\">"
-               "%BODY%<footer>%UPDATED%<a href=\"%EDIT%\"></a></footer>%NOT_A_KEY%")
+               "%BODY%<footer>%UPDATED%%EDIT%</footer>%NOT_A_KEY%")
         out = B.render_page(tpl, facts, {}, page, "2026-09-28")
         self.assertIn("<title>X %ROOT%</title>", out)
         self.assertIn("<p>see %EDIT% and %UPDATED%</p>", out)          # body text is never rescanned
@@ -3701,6 +3779,26 @@ class LinkCheck(unittest.TestCase):
         self.assertEqual(got[f"{self.base}/ok"], ("OK", ""))
         self.assertEqual(got[f"{self.base}/slow"][0], "UNVERIFIED")
         self.assertIn("budget", got[f"{self.base}/slow"][1])
+
+    def test_the_landing_pages_are_filled_as_the_build_fills_them(self):
+        """An unfilled {{commit}} was fetched as an address and reported dead."""
+        links = self.L.collect()
+        self.assertEqual([u for u in links if "{{" in u], [])
+        head = self.L.B.git("rev-parse", "HEAD").strip()
+        self.assertTrue(any(u.endswith(f"/commit/{head}") for u in links))
+
+    def test_an_unknown_template_key_stops_the_check(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        import io
+        facts = self.L.B.load_project()
+        del facts["donate_url"]
+        with patch.object(self.L.B, "load_project", lambda: facts):
+            with self.assertRaisesRegex(self.L.TemplateError, "unknown template key .*donate_url"):
+                self.L.collect()
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(self.L.main(["--list"]), 2)
+        self.assertIn("linkcheck cannot run", err.getvalue())
 
     def test_main_exit_codes_allowlist_and_list(self):
         from contextlib import redirect_stdout, redirect_stderr

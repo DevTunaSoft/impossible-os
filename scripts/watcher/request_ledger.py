@@ -20,7 +20,9 @@ A request that is still open or taken is followed whatever its age; --since leav
   request_ledger.py --stale                           what needs a follow-up, one line each, nothing when all is well
 """
 import argparse
+import concurrent.futures
 import datetime
+import functools
 import json
 import os
 import pathlib
@@ -34,22 +36,27 @@ import todo_fence  # noqa: E402
 
 BASE = pathlib.Path(os.environ.get("REQUEST_LEDGER_BASE") or ROOT.parent)
 START = "2026-12-16"                                   # the rule that a large request becomes a row began here
-OPEN_H, TAKEN_H, ADOPT_H, FINDING_H = 1, 24, 72, 24              # one hour unread: on 2026-12-18 one waited nearly three unnoticed
-ID = re.compile(r"\b\d{16}-[0-9a-f]{6}\b")
+OPEN_H, TAKEN_H, ADOPT_H, FINDING_H, BEGUN_H = 1, 24, 72, 24, 3              # one hour unread: on 2026-12-18 one waited nearly three unnoticed
+# An id is the time in microseconds, so it opens with 1 until 2033. A pattern that opens with a plain character is found
+# many times faster than one that opens with a boundary, and this one reads every roadmap of every project.
+ID = re.compile(r"1(?<!\w1)\d{15}-[0-9a-f]{6}\b")
 
 
 def when(stamp):
     return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
+@functools.lru_cache(maxsize=None)                      # a check asks for each post three times, and a store file never changes
 def head(path):
     """The `key: value` lines of one store file, to its first empty line."""
     out = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line:
-            break
-        key, _, value = line.partition(": ")
-        out[key.rstrip(":")] = value.strip()
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            line = line.rstrip("\n")
+            if not line:
+                break
+            key, _, value = line.partition(": ")
+            out[key.rstrip(":")] = value.strip()
     return out
 
 
@@ -135,27 +142,44 @@ def ticked(text, section):
     return bool(row and row[1] == "x")
 
 
-def mentions(repo):
-    """message id -> [(file, section number, whether its row is ticked)] over a checkout's roadmap."""
+def mentions(repo, wanted=None):
+    """message id -> [(file, section number, whether its row is ticked)] over a checkout's roadmap, for the ids in WANTED
+    (None: every one). A file that names none of them is not split into sections: over 49 checkouts that was most of a
+    check's time, and on a busy PC the check ran past the recorder's limit (2026-12-25)."""
     out = {}
     for path in sorted(repo.glob("todo/*/TODO-*.md")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        if not ID.search(text):
+        named = set(ID.findall(text))
+        if not (named if wanted is None else named & wanted):
             continue
+        rows = "\n".join(line for line in text.splitlines() if line.startswith("|"))
         # The shared splitter decides what a section is, and leaves out an example in a code fence.
         for section, _, lines in todo_fence.section_blocks(text, unmasked=True):
-            for ident in ID.findall("\n".join(lines)):
-                out.setdefault(ident, []).append((path.relative_to(repo).as_posix(), section, ticked(text, section)))
+            idents = [i for i in ID.findall("\n".join(lines)) if wanted is None or i in wanted]
+            done = bool(idents) and ticked(rows, section)
+            for ident in idents:
+                out.setdefault(ident, []).append((path.relative_to(repo).as_posix(), section, done))
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def history(repo, tip):
+    """Every commit of TIP, read once; empty when the checkout does not have it."""
+    return frozenset(git(repo, "rev-list", tip, "--").stdout.split())
+
+
 def has(repo, commit, tip):
+    if len(commit) == 40:
+        return commit in history(repo, tip)
     return git(repo, "merge-base", "--is-ancestor", commit, tip).returncode == 0
 
 
 def ledger(base, since, store=None):
+    head.cache_clear()                                 # each ledger reads the disk as it stands
+    history.cache_clear()
     reqs, lanes = requests(store or base / "Heliograph-signals/messages", since), checkouts(base)
-    notes = {lane: mentions(repo) for lane, repo in lanes.items() if repo.is_dir()}
+    wanted = {r["id"] for r in reqs}
+    notes = {lane: mentions(repo, wanted) for lane, repo in lanes.items() if repo.is_dir()}
     for r in reqs:
         owner = lanes.get(r["to"])
         rows = notes.get(r["to"], {}).get(r["id"], [])
@@ -187,21 +211,26 @@ def ledger(base, since, store=None):
 
 
 def stale(reqs, now, view=inbox):
-    views = {}
+    def hours(stamp):
+        return (now - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds() / 3600
+
+    def unread(r):
+        return r["served"] and r["stage"] == "delivered" and hours(r["sent"]) > OPEN_H
+
+    # One helio start for each lane, a few beside each other: 35 in a row took most of the recorder's minute on a busy PC,
+    # and twice on 2026-12-27 the check ended with no answer.
+    lanes = sorted({r["to"] for r in reqs if unread(r)})
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        views = dict(zip(lanes, pool.map(view, lanes)))
 
     def hidden(r):
         """Whether the lane's own inbox leaves the request out: old notes fill the view, and its session never sees it."""
-        if r["to"] not in views:
-            views[r["to"]] = view(r["to"])
         return views[r["to"]] is not None and r["id"] not in views[r["to"]]
-
-    def hours(stamp):
-        return (now - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds() / 3600
     for r in reqs:
         what = f"{r['to']}: {r['subject'][:70]} ({r['id']})"
         if r["state"] in ("open", "taken") and not r["served"]:
             yield f"no repository has the lane it was sent to, so nobody will read it: {what}"
-        elif r["stage"] == "delivered" and hours(r["sent"]) > OPEN_H:
+        elif unread(r):
             yield f"unread {hours(r['sent']):.0f} h{', and its inbox does not show it behind old notes' if hidden(r) else ''}: {what}"
         elif r["stage"] == "shipped":
             yield f"its row shipped and it was never closed: {what}"
@@ -213,6 +242,61 @@ def stale(reqs, now, view=inbox):
             for lane, uses in r["consumers"].items():
                 if not uses:
                     yield f"published, {lane} still pins an older SDK: {what}"
+
+
+def unasked(base, store=None):
+    """One line for each SDK section that open sections of the programs wait for, that is not built and that nobody asked for.
+    A program names its waits on its Needs lines and ties them to SDK sections in tools/sdk_needs.json; the SDK puts a row
+    first only when it was asked for. On 2026-12-20 nine sections of three programs waited for menus and dialogs, Minesweeper
+    had nothing else left, and no request had ever been sent."""
+    sdk, waits = base / "SDK", {}
+    for conf in sorted(base.glob("*/tools/sdk_needs.json")):
+        repo, needs = conf.parents[1], json.loads(conf.read_text(encoding="utf-8"))
+        for path in sorted(repo.glob("todo/*/TODO-*.md")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for n, _, lines in todo_fence.section_blocks(text, unmasked=True):
+                said = next((m[1] for line in lines if (m := re.match(r"\*\*Needs:\*\* (.+)", line))), "")
+                if not said or not re.search(rf"^\|[^|\n]*\|\s*\u00a7{n}\s*\|[^\n]*\[ \]\s*\|\s*$", text, re.M):
+                    continue
+                for ref in {s for k in said.split(",") for s in needs.get(k.strip(), {}).get("sections", [])}:
+                    waits.setdefault(ref, {}).setdefault(repo.name, set()).add(f"{path.name[:7]} {n}")
+    asked = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in (store or base / "Heliograph-signals/messages").glob("*.post")
+                      if head(p).get("kind") == "request" and head(p).get("to") == "impossible/apps")
+    for ref, by in sorted(waits.items(), key=lambda w: (-sum(map(len, w[1].values())), w[0])):
+        m = re.fullmatch(r"D(\d\d) T(\d\d) \u00a7(\d+)", ref)
+        path = next(iter(sdk.glob(f"todo/{m[1]}-*/TODO-{m[2]}-*.md")), None) if m else None
+        if path is None:
+            yield f"never asked: {ref} is named by {', '.join(by)} and the SDK has no such section"
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        body = next(("\n".join(lines) for n, _, lines in todo_fence.section_blocks(text, unmasked=True) if n == int(m[3])), "")
+        if ticked(text, int(m[3])) or "**Requested-by:**" in body or re.search(
+                rf"D{m[1]} T{m[2]} (?:\u00a7|s|section ){m[3]}(?!\d)", asked):
+            continue
+        yield (f"never asked: {sum(map(len, by.values()))} open section(s) of {', '.join(sorted(by))} wait for SDK {ref}, "
+               "which is not built, and no request names it")
+
+
+def begun(base, now):
+    """One line for each requested section that was begun, is still open and not parked, and was left for newer ones. On 2026-12-19 the SDK
+    began new sections over four requested ones whose reviews had gaps, and the watcher reported those as waiting for a build."""
+    for lane, repo in checkouts(base).items():
+        started = []
+        for path in sorted(repo.glob("todo/*/TODO-*.md")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "**Started:**" not in text:
+                continue
+            for n, _, lines in todo_fence.section_blocks(text, unmasked=True):
+                body = "\n".join(lines)
+                at = re.search(r"^> \*\*Started:\*\* (\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z)", body, re.M)
+                if at:
+                    started.append((when(at[1]), f"{path.parent.name[:2]}/{path.name[:7]} section {n}",
+                                    "**Requested-by:**" in body and "**Parked " not in body and not ticked(text, n)))
+        for at, name, owed in started:
+            newer = sum(other > at for other, _, _ in started)
+            if owed and newer and (now - at).total_seconds() > BEGUN_H * 3600:
+                yield (f"requested, begun {(now - at).total_seconds() / 3600:.0f} h ago and not finished, with {newer} newer begun "
+                       f"since: {lane} {name}. Read its review before saying what it waits for")
 
 
 def main(argv=None):
@@ -228,6 +312,10 @@ def main(argv=None):
             print(f"ALERT request {line}")
         for line in unread_findings(BASE / "Heliograph-signals/messages", args.since, now):
             print(f"ALERT message {line}")
+        for line in unasked(BASE):
+            print(f"ALERT need {line}")
+        for line in begun(BASE, now):
+            print(f"ALERT section {line}")
     elif args.json:
         print(json.dumps(reqs, indent=1))
     else:

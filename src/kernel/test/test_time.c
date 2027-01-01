@@ -13,6 +13,13 @@
 #include "kernel/test/test.h"
 #include "kernel/test/klog_suppress.h"
 #include "kernel/time/mono_clock.h"
+#include "kernel/boot_timing.h"
+#include "kernel/boot_perf_budget.h"
+#include "kernel/boot_progress.h"
+#include "kernel/boot_health.h"
+#include "kernel/boot_trend.h"
+#include "kernel/boot_info.h"
+#include "kernel/util/json_builder.h"
 #include "kernel/time/timer_resolution.h"
 #include "kernel/sched/task.h"
 #include "kernel/sched/dpc.h"
@@ -24,6 +31,8 @@
 #include "kernel/time/ntp_adj.h"
 #include "kernel/nt/filetime.h"
 #include "kernel/drivers/rtc.h"
+#include "kernel/klog.h"
+#include "kernel/fs/vfs.h"
 #include "kernel/uefi_runtime.h"
 #include "libc/string.h"
 #include "registry.h"
@@ -570,6 +579,282 @@ static void test_mono_stopped_clock_is_replaced(void)
     TEST_ASSERT_EQ(mono_clock_source_id(), first, "and the test leaves the clock as it was");
 }
 
+/* The clock never goes back, so a counter that swings below where it has been
+ * stands still for every timer. */
+static void test_mono_swinging_clock_has_stopped(void)
+{
+    mono_stall_t st = { 0, MONO_SRC_NONE, 0 };
+    uint32_t i, found = 0, ran = 0;
+
+    for (i = 0; i < 100u; i++)
+        ran += (uint32_t)mono_stall_step(&st, MONO_SRC_TSC, 1000000u + i);
+    TEST_ASSERT_EQ(ran, 0u, "a clock that gets further runs");
+    for (i = 0; i < 6u && !found; i++)
+        found = (uint32_t)mono_stall_step(&st, MONO_SRC_TSC, 1000000u + (i & 1u) * 20000u);
+    TEST_ASSERT_EQ(found, 1u, "one that swings is replaced");
+    TEST_ASSERT_EQ(i, 4u, "at the second look that finds it no further");
+    TEST_ASSERT_EQ(mono_stall_step(&st, MONO_SRC_HPET, 5u), 0, "the next source starts afresh");
+}
+
+static uint32_t s_dead_reads;
+
+static uint32_t dead_counter(void)
+{
+    s_dead_reads++;
+    return 7u;
+}
+
+/* The tick refuses the TSC while the times of the boot are made. */
+static int refused_meanwhile(void)
+{
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 1);
+    return boot_perf_timed();
+}
+
+/* How many of the readers of a boot step's time found one: each returns the steps that it had. */
+static uint32_t boot_time_readers(void)
+{
+    static char out[2048];
+    boot_step_time_t t[BOOT_TIMING_MAX_STEPS];
+    struct json_builder jb;
+    uint32_t found = 0;
+
+    found += boot_perf_times(t, boot_perf_timed) != 0u;
+    found += boot_timing_print_steps() != 0u;
+    found += boot_timing_write_report() != 0u;
+    found += boot_postcode_write_log() != 0u;
+    found += boot_perf_dump() != 0u;
+    found += boot_perf_budget_check() != 0u;
+    found += boot_perf_total_check() != 0u;
+    found += boot_perf_compare() != 0u;
+    found += boot_perf_save() != 0u;
+    found += boot_timeline_dump_json() != 0u;
+    jb_init(&jb, out, sizeof(out));
+    found += boot_health_emit_breaches(&jb) != 0u;
+    jb_init(&jb, out, sizeof(out));
+    found += boot_trend_emit_current(&jb, 1u, 2u, boot_perf_timed) != 0;
+    return found;
+}
+
+/* The loader's stages with one reading set to `to`: every one of them must matter. */
+static uint32_t loader_times_found(uint64_t to)
+{
+    __typeof__(g_boot_info.timing) *t = &g_boot_info.timing, had = *t;
+    uint64_t *ends[] = { &t->gop_end, &t->conf_end, &t->kernel_load_end, &t->kernel_jump };
+    struct boot_loader_times lt;
+    uint32_t i, found = 0;
+
+    for (i = 0; i < 4u; i++) {
+        t->bl_entry = 1000u;
+        t->gop_start = t->conf_start = t->kernel_load_start = t->exit_bs = 2000u;
+        t->gop_end = t->conf_end = t->kernel_load_end = t->kernel_jump = 3000u;
+        *ends[i] = to;
+        found += boot_loader_times(&lt) != 0;
+    }
+    *t = had;
+    return found;
+}
+
+/* A TSC that went back, wrapped or was refused gives no reader a time. */
+static void test_boot_times_all_or_none(void)
+{
+    boot_step_time_t t[BOOT_TIMING_MAX_STEPS];
+    int had = mono_clock_source_stopped(MONO_SRC_TSC);
+    uint32_t n, some = 0, i, ms;
+    uint64_t last = boot_timing_test_last();
+
+    memset(t, 0xFF, sizeof(t));
+    n = boot_perf_times(t, refused_meanwhile);
+    TEST_ASSERT_EQ(boot_time_readers(), 0u, "no reader has a time of a refused TSC");
+    TEST_ASSERT_EQ(boot_get_elapsed_ms() + (uint32_t)boot_ms_between(1u, 2u, &ms), 0u, "nor the time since the entry");
+    TEST_ASSERT_EQ(loader_times_found(3000u), 0u, "nor the loader's stages");
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, had);
+    for (i = 0; i < BOOT_TIMING_MAX_STEPS; i++)
+        some |= t[i].at_ms | t[i].took_ms;
+    TEST_ASSERT_EQ(n, 0u, "a TSC refused while the times are made gives none to save");
+    TEST_ASSERT_EQ(some, 0u, "nor some of them");
+    if (!boot_perf_timed()) {
+        TEST_SKIP("no trusted TSC on this machine");
+        return;
+    }
+    TEST_ASSERT(boot_perf_times(t, boot_perf_timed) != 0u, "a trusted one gives them all");
+    i = boot_get_elapsed_ms();
+    TEST_ASSERT(i != 0u, "the time since the first step runs without a named stage");
+    /* By a hardware counter: the ticks of a sleep come in a row once a host was busy. */
+    n = timer_stall_us(5000u) == 0;
+    TEST_ASSERT(!n || (boot_ms_span(i, boot_get_elapsed_ms(), &ms) && ms >= 4u),
+                "so a driver that takes 5 ms shows it");
+    TEST_ASSERT_EQ(loader_times_found(3000u), 4u, "and those of the loader");
+    TEST_ASSERT_EQ(loader_times_found(1999u), 0u, "but not with a stage that went back");
+    TEST_ASSERT(boot_timing_test_step(last), "room for one more step");
+    n = boot_perf_times(t, boot_perf_timed);
+    boot_timing_test_unstep();
+    TEST_ASSERT(n != 0u, "a step at the time of the last is no step back");
+    TEST_ASSERT(boot_timing_test_step(last - 1u), "room for a step back");
+    some = boot_time_readers();
+    boot_timing_test_unstep();
+    TEST_ASSERT_EQ(some, 0u, "one tick back and no reader has a time");
+    TEST_ASSERT(boot_timing_test_step(5u), "room for a wrap");
+    some = boot_time_readers();
+    boot_timing_test_unstep();
+    TEST_ASSERT_EQ(some, 0u, "nor after a wrap");
+    TEST_ASSERT(boot_perf_times(t, boot_perf_timed) != 0u, "for those steps alone");
+}
+
+/* The clock is refused after the times were made and before they are saved: the last ones stay. */
+static void test_boot_times_refused_before_the_write(void)
+{
+    uint32_t saved, drawn, kept, whole;
+
+    if (!boot_perf_timed()) {
+        TEST_SKIP("no trusted TSC on this machine");
+        return;
+    }
+    boot_timing_test_refuse_from(2u);
+    saved = boot_perf_save();
+    boot_timing_test_refuse_from(2u);
+    drawn = boot_timeline_dump_json();
+    boot_timing_test_refuse_from(3u);
+    kept = boot_trend_publish_json();
+    boot_timing_test_refuse_from(3u);
+    whole = boot_perf_save();
+    boot_timing_test_refuse_from(0);
+    TEST_ASSERT_EQ(saved, 0u, "the times of the last boot stay the measure");
+    TEST_ASSERT_EQ(drawn, 0u, "its timeline stays");
+    TEST_ASSERT_EQ(kept, 0u, "and the trend file");
+    TEST_ASSERT(whole != 0u, "a refusal after the last look is too late");
+}
+
+/* The first `n` characters of the log that the boot just wrote; empty without a file. */
+static void postcode_log_start(char *to, uint32_t n)
+{
+    char path[64];
+    struct vfs_node *f;
+    int got = 0;
+
+    snprintf(path, sizeof(path), "%spostcode.log", klog_using_blackbox ? "X:\\Diag\\" : klog_dir);
+    f = vfs_open(path, VFS_O_READ);
+    if (f) {
+        got = vfs_read(f, 0, n, (uint8_t *)to);
+        vfs_close(f);
+    }
+    to[got > 0 ? got : 0] = '\0';
+}
+
+/* A step with no time says so: 0.000 would be a time. */
+static void test_postcode_line(void)
+{
+    char none[11], some[11];
+
+    boot_timing_step_t step;
+    boot_step_time_t at = { 12034u, 5u };
+    char line[80];
+    uint32_t n;
+
+    memset(&step, 0, sizeof(step));
+    step.step = "disk";
+    step.phase = 2;
+    step.postcode = 0xD012;
+    (void)boot_postcode_line(line, sizeof(line), &at, &step);
+    TEST_ASSERT(strcmp(line, "[  12.034] POST 0xD012  P2  disk\n") == 0, "a line has the time of its step");
+    (void)boot_postcode_line(line, sizeof(line), NULL, &step);
+    TEST_ASSERT(strcmp(line, "[ no time] POST 0xD012  P2  disk\n") == 0, "or says that there is none");
+
+    boot_timing_test_refuse_from(1u);
+    (void)boot_postcode_write_log();
+    boot_timing_test_refuse_from(0);
+    postcode_log_start(none, 10u);
+    n = boot_postcode_write_log();
+    postcode_log_start(some, 10u);
+    if (none[0] == '\0') {
+        TEST_SKIP("no volume for the log");
+        return;
+    }
+    TEST_ASSERT(strcmp(none, "[ no time]") == 0, "the log of a boot whose clock was refused has no times");
+    TEST_ASSERT_EQ(strcmp(some, "[ no time]") != 0, n != 0u, "and that of a trusted one has them");
+}
+
+/* The one function that makes a time of two readings, at its edges. */
+static void test_boot_ms_between(void)
+{
+    uint32_t ms = 9u;
+
+    TEST_ASSERT_EQ(boot_ms_at(1000000u, 5000u, 7999u, &ms), 1, "a later reading gives a time");
+    TEST_ASSERT_EQ(ms, 2u, "in whole ms");
+    TEST_ASSERT_EQ(boot_ms_at(1000000u, 5000u, 5000u, &ms), 1, "the same reading twice too");
+    TEST_ASSERT_EQ(ms, 0u, "of 0 ms");
+    ms = 9u;
+    TEST_ASSERT_EQ(boot_ms_at(1000000u, 5000u, 4999u, &ms), 0, "one tick back is no time");
+    TEST_ASSERT_EQ(ms, 0u, "and leaves none");
+    TEST_ASSERT_EQ(boot_ms_at(1000000u, ~0ull, 5u, &ms), 0, "nor is a wrap");
+    TEST_ASSERT_EQ(boot_ms_at(0u, 1u, 2u, &ms), 0, "nor one with no rate");
+    TEST_ASSERT_EQ(boot_ms_at(999u, 1u, 2u, &ms), 0, "or under 1 kHz");
+    TEST_ASSERT_EQ(boot_ms_at(1000u, 0u, 0xFFFFFFFFull, &ms), 1, "the longest that fits");
+    TEST_ASSERT_EQ(ms, 0xFFFFFFFFu, "is right");
+    TEST_ASSERT_EQ(boot_ms_at(1000u, 0u, 0x100000000ull, &ms), 0, "one more does not fit");
+    TEST_ASSERT_EQ(boot_ms_at(1000u, 0u, ~0ull, &ms), 0, "nor the longest of all");
+    TEST_ASSERT_EQ(boot_ms_span(30u, 40u, &ms), 1, "two times in ms");
+    TEST_ASSERT_EQ(ms, 10u, "have one between them");
+    TEST_ASSERT_EQ(boot_ms_span(40u, 30u, &ms) + (int)ms, 0, "unless the later is less");
+}
+
+/* A PM timer that stops during calibration is out of the waits at once, not
+ * only when the clock starts. */
+static void test_mono_dead_counter_not_waited_on(void)
+{
+    int had = mono_clock_source_stopped(MONO_SRC_PMTMR), found, synced;
+    uint32_t reads;
+    uint64_t rate;
+
+    mono_clock_test_mark_stopped(MONO_SRC_PMTMR, 0);
+    mono_clock_check_counter(MONO_SRC_PMTMR, dead_counter);
+    found = mono_clock_source_stopped(MONO_SRC_PMTMR);
+    reads = s_dead_reads;
+    mono_clock_check_counter(MONO_SRC_PMTMR, dead_counter);
+    TEST_ASSERT_EQ(s_dead_reads, reads, "a refused counter is not read again");
+    TEST_ASSERT(sleep_poll_counter_now() != SLEEP_POLL_PM, "no wait reads a dead PM timer");
+    mono_clock_test_mark_stopped(MONO_SRC_PMTMR, had);
+    TEST_ASSERT_EQ(found, 1, "a counter that stands still is marked");
+    had = mono_clock_source_stopped(MONO_SRC_HPET);
+    mono_clock_test_mark_stopped(MONO_SRC_HPET, 1);
+    synced = mono_clock_hpet_sync();
+    mono_clock_test_mark_stopped(MONO_SRC_HPET, had);
+    TEST_ASSERT_EQ(synced, 0, "the tick leaves a refused HPET alone");
+    had = mono_clock_source_stopped(MONO_SRC_TSC);
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 1);
+    rate = boot_timing_tsc_freq();
+    synced = boot_perf_timed() || boot_get_elapsed_ms() != 0u;
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, had);
+    TEST_ASSERT_EQ(rate, 0u, "a refused TSC has no rate, so no wait counts its cycles");
+    TEST_ASSERT_EQ(synced, 0, "and no boot step it stamped is shown or saved");
+    mono_clock_refuse(MONO_SRC_NONE);
+    TEST_ASSERT_EQ(mono_clock_source_stopped(MONO_SRC_NONE), 0, "a reference that is no clock refuses none");
+}
+
+/* A counter found dead before the clock starts is never picked, and with all of
+ * them dead the timer tick is the clock, also where that tick is the PIT's. */
+static void test_mono_pick_skips_dead_counters(void)
+{
+    uint32_t src, picked_dead = 0, last;
+    int had[MONO_SRC_PMTMR + 1];
+
+    TEST_ASSERT(mono_clock_pick() != MONO_SRC_NONE, "a running machine has a clock to pick");
+    for (src = MONO_SRC_NONE + 1u; src <= MONO_SRC_PMTMR; src++)
+        had[src] = mono_clock_source_stopped(src);
+    for (src = MONO_SRC_NONE + 1u; src <= MONO_SRC_PMTMR; src++) {
+        if (src == MONO_SRC_LAPIC)
+            continue;
+        mono_clock_test_mark_stopped(src, 1);
+        picked_dead += mono_clock_pick() == src;
+    }
+    last = mono_clock_pick();
+    for (src = MONO_SRC_NONE + 1u; src <= MONO_SRC_PMTMR; src++)
+        if (src != MONO_SRC_LAPIC)
+            mono_clock_test_mark_stopped(src, had[src]);
+    TEST_ASSERT_EQ(picked_dead, 0u, "a dead counter is not picked");
+    TEST_ASSERT_EQ(last, MONO_SRC_LAPIC, "with every counter dead the timer tick is the clock");
+}
+
 /* Clocksource watchdog drift classify: mono_drift_ppm() computes the absolute
  * ppm deviation between a reference-clock delta and the active-source delta over
  * the same window. The watchdog demotes when this exceeds MONO_DRIFT_UNSTABLE_PPM.
@@ -961,6 +1246,17 @@ void test_register_time(void)
                             test_set_system_time_invalidates_ntp, TEST_CAT_SCHED);
     test_suite_register_cat("time: a clock that stops is replaced",
                             test_mono_stopped_clock_is_replaced, TEST_CAT_SCHED);
+    test_suite_register_cat("time: a swinging clock has stopped",
+                            test_mono_swinging_clock_has_stopped, TEST_CAT_SCHED);
+    test_suite_register_cat("time: a dead counter is not waited on",
+                            test_mono_dead_counter_not_waited_on, TEST_CAT_SCHED);
+    test_suite_register_cat("time: ms between two readings, or none", test_boot_ms_between, TEST_CAT_SCHED);
+    test_suite_register_cat("time: boot times are all of a trusted TSC", test_boot_times_all_or_none, TEST_CAT_SCHED);
+    test_suite_register_cat("time: a refusal before the write saves nothing",
+                            test_boot_times_refused_before_the_write, TEST_CAT_SCHED);
+    test_suite_register_cat("time: a POST code without a time says so", test_postcode_line, TEST_CAT_SCHED);
+    test_suite_register_cat("time: a dead counter is not the clock",
+                            test_mono_pick_skips_dead_counters, TEST_CAT_SCHED);
     test_suite_register_cat("time: clocksource watchdog drift ppm classify",
                             test_mono_drift_ppm, TEST_CAT_SCHED);
     test_suite_register_cat("time: NTP wall-floor clamp + generation gate",

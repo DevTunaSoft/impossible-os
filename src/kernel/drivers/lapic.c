@@ -213,6 +213,12 @@ void lapic_eoi(void)
         lapic_write(LAPIC_REG_EOI, 0);
 }
 
+void lapic_accept_pic(void)
+{
+    if (lapic_base)
+        lapic_write(LAPIC_REG_LVT_LINT0, 0x700);    /* ExtINT, not masked */
+}
+
 uint32_t lapic_id(void)
 {
     if (!lapic_base)
@@ -403,8 +409,22 @@ static uint32_t cal_ticks_per_ms = 0;
  * tickless policy). ISR + arm path both touch it: atomic accesses. */
 static volatile uint32_t s_oneshot_armed;
 
-/* Calibration window in milliseconds -- shared by all tiers */
-#define CAL_MS  10
+/* The roadmap section "Accurate Timer Calibration" has the table of the faults
+ * this survives. A reading covers CAL_MS, and up to CAL_MOST_MS while its open
+ * ends are over one CAL_OPEN-th of it, which puts its rate within half of that,
+ * 0.8%. With any CAL_READINGS / 2 of the readings wrong the median still lies
+ * between two right ones. */
+#define CAL_MS          3u
+#define CAL_MOST_MS     25u
+#define CAL_VOID_MS     10000u
+#define CAL_READINGS    5u
+#define CAL_TRIES       16u
+#define CAL_OPEN        64u
+#define CAL_REF_HZ_MIN  1000000ull
+#define CAL_REF_HZ_MAX  4000000000ull   /* a 32-bit count times it fits 64 bits */
+/* The TSC runs somewhere between these. A loader rate outside them is refused. */
+#define CAL_TSC_HZ_MIN  100000000ull
+#define CAL_TSC_HZ_MAX  10000000000ull
 
 /* Plausibility bounds for a LAPIC timer rate, applied to EVERY tier
  * before it can mark calibration successful: firmware/hypervisor leaves
@@ -429,30 +449,6 @@ static inline uint64_t cal_rdtsc(void)
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
-}
-
-/* Wall-clock deadline for the measurement loops below. A bare iteration
- * cap (200M reads) maps to wildly different wall time per platform: with
- * interrupts off in timer_hal_init, a dead-but-advertised HPET could burn
- * tens of seconds before the cap fires. When the bootloader measured the
- * TSC, bound each tier at 4x the 10ms window instead; returns 0 (no
- * deadline, iteration cap only) when no TSC frequency is known. */
-static inline uint64_t cal_deadline(void)
-{
-    uint64_t f = g_boot_info.timing.tsc_freq;
-    /* Plausibility gate: the handoff value comes from a 1ms UEFI Stall
-     * measurement and is advisory. Outside 1 MHz through 10 GHz treat it
-     * as garbage and return 0 (iteration cap only) -- a tiny value would
-     * round the 40ms delta toward 0 and instantly time out healthy
-     * timers; the range also keeps the multiply far from u64 wrap. */
-    if (f < 1000000ULL || f > 10000000000ULL)
-        return 0;
-    return cal_rdtsc() + (f * (CAL_MS * 4) / 1000);
-}
-
-static inline int cal_deadline_hit(uint64_t deadline)
-{
-    return deadline != 0 && cal_rdtsc() > deadline;
 }
 
 static inline void cal_cpuid(uint32_t leaf,
@@ -544,11 +540,9 @@ static int cal_try_vmware_cpuid(void)
 /* Intel CPUID leaf 0x15: Time Stamp Counter / Core Crystal Clock
  *   EAX = denominator (TSC / crystal ratio)
  *   EBX = numerator   (TSC / crystal ratio)
- *   ECX = crystal frequency in Hz (0 on some CPUs -> use lookup table)
+ *   ECX = crystal frequency in Hz (0 on some CPUs -> no rate from here)
  *
- * TSC freq = ECX * EBX / EAX.
- * On most Intel CPUs, LAPIC bus freq ≈ TSC freq (the LAPIC timer is
- * clocked from the core crystal, same as TSC). */
+ * TSC freq = ECX * EBX / EAX; the LAPIC timer runs at the crystal's ECX. */
 static int cal_try_cpuid_15h(void)
 {
     uint32_t eax, ebx, ecx, edx;
@@ -557,6 +551,11 @@ static int cal_try_cpuid_15h(void)
     uint64_t tsc_freq;
 
     /* Check max CPUID leaf */
+    /* A hypervisor's LAPIC timer runs at a rate of its own (KVM: 1 GHz), not at
+     * the crystal rate it passes on. */
+    if (platform_get() != PLATFORM_BARE_METAL)
+        return 0;
+
     cal_cpuid(0x00, &max_leaf, &ebx, &ecx, &edx);
     if (max_leaf < 0x15)
         return 0;
@@ -567,24 +566,10 @@ static int cal_try_cpuid_15h(void)
 
     crystal_hz = ecx;
 
-    /* ECX == 0 on some CPUs: derive the crystal from CPUID 0x16 base
-     * frequency and the TSC/crystal ratio (crystal = TSC * EAX/EBX,
-     * with TSC approximated by the 0x16 base MHz). A static per-model
-     * lookup table is NOT used -- a stale entry would silently become
-     * an authoritative calibration; machines without 0x16 fall through
-     * to the measured HPET/PM/PIT tiers instead. */
-    if (crystal_hz == 0) {
-        uint32_t base_mhz, ebx16, ecx16, edx16;
-
-        if (max_leaf < 0x16)
-            return 0;
-        cal_cpuid(0x16, &base_mhz, &ebx16, &ecx16, &edx16);
-        if (base_mhz == 0)
-            return 0;
-        crystal_hz = (uint64_t)base_mhz * 1000000ULL * eax / ebx;
-        if (crystal_hz == 0)
-            return 0;
-    }
+    /* Some CPUs leave the crystal rate out. The base frequency of leaf 0x16 only
+     * comes near it, so the measured tiers take over. */
+    if (crystal_hz == 0)
+        return 0;
 
     /* SDM: the APIC timer is clocked at the CORE CRYSTAL frequency, not
      * the TSC frequency (TSC = crystal * EBX/EAX runs ~100x faster on
@@ -608,211 +593,224 @@ static int cal_try_cpuid_15h(void)
     return 1;
 }
 
-/* ---- Tier 2: Modern Hardware Timers (10ms Delay, No PIT) ---- */
+/* ---- Tier 2: Modern Hardware Timers (15 ms, No PIT) ---- */
 
 #include "kernel/acpi.h"
-#include "kernel/mm/vmm.h"
 #include "kernel/boot_init.h"
+#include "kernel/drivers/hpet.h"
 
-/* HPET register offsets (MMIO) */
-#define HPET_CAP_REG    0x000   /* General Capabilities -- bits 32-63: period (fs) */
-#define HPET_CFG_REG    0x010   /* General Configuration */
-#define HPET_COUNTER    0x0F0   /* Main Counter Value (64-bit) */
+/* The reference's last value and how many reads in a row gave it, through every
+ * reading of one calibration: slow registers would hide a dead one otherwise. */
+struct cal_seen {
+    uint64_t last;
+    uint32_t same;
+    int      dead;
+};
 
-/* Read a 32-bit HPET register via MMIO */
-static inline uint32_t hpet_read32(uint64_t base, uint32_t offset)
+static uint64_t cal_ref(const struct lapic_cal_source *src, struct cal_seen *seen)
 {
-    volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)(base + offset);
-    return *reg;
+    uint64_t now = src->ref(src->ctx);
+
+    seen->same = now == seen->last ? seen->same + 1u : 1u;
+    seen->last = now;
+    seen->dead |= seen->same >= COUNTER_STILL_READS;
+    return now;
 }
 
-/* Read a 64-bit HPET register via MMIO */
-static inline uint64_t hpet_read64(uint64_t base, uint32_t offset)
+/* One reading of the LAPIC timer against a reference counter. Every read of the
+ * LAPIC lies between two of the reference, so a pause of the host widens a
+ * reading and never falsifies it: dividing by the time asked for once gave a
+ * timer five times its rate (2026-12-26).
+ *
+ * The TSC only has to run within its bounds: at its slowest it still shows that
+ * the reference may have wrapped, and such a reading is void.
+ * Returns 0 for a void reading, -1 for a reference that stands still. */
+static int cal_read_once(const struct lapic_cal_source *src, struct cal_seen *seen, uint32_t *rate)
 {
-    volatile uint64_t *reg = (volatile uint64_t *)(uintptr_t)(base + offset);
-    return *reg;
-}
+    uint64_t mask = src->ref_mask, wrap_ms = mask / (src->ref_hz / 1000u);
+    uint64_t r0a, r0b, ra, rb, passed, gap0, gap, mid2, hz;
+    uint32_t c0, c;
 
-/* Write a 32-bit HPET register */
-static inline void hpet_write32(uint64_t base, uint32_t offset, uint32_t val)
-{
-    volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)(base + offset);
-    *reg = val;
-}
-
-/* HPET-based calibration: map HPET as UC, read counter, measure LAPIC ticks.
- * Requires vmm_map_mmio_uc() -- HPET MMIO through WB pages causes MCE. */
-static int cal_try_hpet(void)
-{
-    uint64_t hpet_phys;
-    void *hpet_uc;           /* UC-mapped HPET base */
-    uint64_t cap;
-    uint32_t period_fs;
-    uint64_t hpet_freq;
-    uint64_t start_hpet, target_hpet, cur_hpet;
-    uint32_t lapic_remaining, lapic_elapsed;
-
-    hpet_phys = acpi_get_hpet_base();
-    if (hpet_phys == 0)
-        return 0;
-
-    /* Reject bogus addresses (below 1 MiB or misaligned) */
-    if (hpet_phys < 0x100000 || (hpet_phys & 0xFFF) != 0)
-        return 0;
-
-    /* Map HPET MMIO as UC -- 4 KiB is enough for all HPET registers */
-    POST16(0xD102);
-    hpet_uc = vmm_map_mmio_uc(hpet_phys, VMM_PAGE_SIZE);
-    if (!hpet_uc) {
-        klog(LOG_WARN, "lapic", "Tier 2: HPET UC mapping failed");
-        return 0;
+    if (src->wrapped || wrap_ms > CAL_VOID_MS)
+        wrap_ms = CAL_VOID_MS;
+    r0a = cal_ref(src, seen);
+    c0  = src->count(src->ctx);
+    r0b = rb = cal_ref(src, seen);
+    gap0 = (r0b - r0a) & mask;
+    for (;;) {
+        ra = rb;
+        c  = src->count(src->ctx);
+        rb = cal_ref(src, seen);
+        if (seen->dead)
+            return -1;
+        if (src->cycles && src->cycles(src->ctx) / (CAL_TSC_HZ_MIN / 1000u) >= wrap_ms)
+            return 0;
+        passed = (ra - r0b) & mask;
+        gap    = (rb - ra) & mask;
+        /* Over half its range on is a step back. */
+        if (gap0 > mask / 2u || gap > mask / 2u || passed > mask / 2u)
+            return 0;
+        if (passed >= src->ref_hz * CAL_MS / 1000u && gap0 + gap <= passed / CAL_OPEN)
+            break;
+        if (passed >= src->ref_hz * CAL_MOST_MS / 1000u)
+            return 0;
     }
+    if (src->wrapped && src->wrapped(src->ctx))
+        return 0;
+    if (passed > ~0ull / 2000u || c == 0 || c >= c0)
+        return 0;                           /* the LAPIC count ran out */
+    /* From the middle of one gap to the middle of the other, twice. */
+    mid2 = ((ra - r0a) & mask) + ((rb - r0b) & mask);
+    hz = (uint64_t)(c0 - c) * src->ref_hz / (mid2 * 500u);
+    if (hz > CAL_TICKS_PER_MS_MAX || !cal_value_plausible((uint32_t)hz))
+        return 0;
+    *rate = (uint32_t)hz;
+    return 1;
+}
 
-    /* Probe with a 32-bit read -- reject if non-functional */
-    {
-        uint32_t probe = hpet_read32((uint64_t)(uintptr_t)hpet_uc, HPET_CAP_REG);
-        if (probe == 0xFFFFFFFF || probe == 0x00000000) {
-            vmm_unmap_mmio(hpet_uc, VMM_PAGE_SIZE);
+uint32_t lapic_cal_rate(struct lapic_cal_source *src)
+{
+    uint32_t sorted[CAL_READINGS], n = 0, try, i;
+    struct cal_seen seen = { 0, 0, 0 };
+
+    src->dead = 0;
+    if (src->ref_hz < CAL_REF_HZ_MIN || src->ref_hz > CAL_REF_HZ_MAX)
+        return 0;
+    for (try = 0; try < CAL_TRIES && n < CAL_READINGS; try++) {
+        uint32_t rate = 0;
+        int got = src->restart(src->ctx) ? cal_read_once(src, &seen, &rate) : -1;
+
+        if (got < 0) {
+            src->dead = 1;
             return 0;
         }
+        if (got == 0)
+            continue;
+        for (i = n++; i > 0 && sorted[i - 1u] > rate; i--)
+            sorted[i] = sorted[i - 1u];
+        sorted[i] = rate;
     }
-    POST16(0xD103);
+    return n == CAL_READINGS ? sorted[CAL_READINGS / 2u] : 0;
+}
 
-    /* Read capabilities -- upper 32 bits = period in femtoseconds */
-    cap = hpet_read64((uint64_t)(uintptr_t)hpet_uc, HPET_CAP_REG);
-    period_fs = (uint32_t)(cap >> 32);
-    if (period_fs == 0 || period_fs > 100000000) {
-        vmm_unmap_mmio(hpet_uc, VMM_PAGE_SIZE);
-        return 0;
-    }
+/* The TSC when the reading in progress began. Only the boot CPU calibrates,
+ * before the others start. */
+static uint64_t s_cal_start;
 
-    /* freq = 10^15 / period_fs */
-    hpet_freq = 1000000000000000ULL / period_fs;
+/* The loader's rate is advisory: outside the range it promises it is unknown. */
+static uint64_t cal_loader_tsc_hz(void)
+{
+    uint64_t f = g_boot_info.timing.tsc_freq;
 
-    /* Enable HPET counter if not already running */
-    hpet_write32((uint64_t)(uintptr_t)hpet_uc, HPET_CFG_REG,
-                 hpet_read32((uint64_t)(uintptr_t)hpet_uc, HPET_CFG_REG) | 0x01);
+    return f >= CAL_TSC_HZ_MIN && f <= CAL_TSC_HZ_MAX ? f : 0;
+}
 
-    /* Start LAPIC timer from max (one-shot, masked) */
+static uint64_t cal_lapic_cycles(void *ctx)
+{
+    (void)ctx;
+    return cal_rdtsc() - s_cal_start;
+}
+
+/* The real LAPIC timer: one-shot, masked, from the top. */
+static int cal_lapic_start(void *ctx)
+{
+    (void)ctx;
     lapic_write(LAPIC_REG_TIMER_DCR, TIMER_DIV_1);
     lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED | LVT_TIMER_ONESHOT | 0xFF);
     lapic_write(LAPIC_REG_TIMER_ICR, 0xFFFFFFFF);
+    return 1;
+}
 
-    /* Wait 10ms worth of HPET ticks (with spin timeout) */
-    start_hpet = hpet_read64((uint64_t)(uintptr_t)hpet_uc, HPET_COUNTER);
-    target_hpet = start_hpet + (hpet_freq * CAL_MS / 1000);
+static int cal_lapic_restart(void *ctx)
+{
+    s_cal_start = cal_rdtsc();
+    return cal_lapic_start(ctx);
+}
 
-    {
-        uint32_t spin = 200000000;
-        uint64_t deadline = cal_deadline();
-        do {
-            cur_hpet = hpet_read64((uint64_t)(uintptr_t)hpet_uc, HPET_COUNTER);
-        } while (cur_hpet < target_hpet && --spin > 0 &&
-                 !cal_deadline_hit(deadline));
+static uint32_t cal_lapic_count(void *ctx)
+{
+    (void)ctx;
+    return lapic_read(LAPIC_REG_TIMER_CCR);
+}
 
-        if (cur_hpet < target_hpet) {
-            lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
-            vmm_unmap_mmio(hpet_uc, VMM_PAGE_SIZE);
-            klog(LOG_WARN, "lapic", "Tier 2: HPET calibration timeout");
-            return 0;
-        }
-    }
+void lapic_cal_use_timer(struct lapic_cal_source *src, int ref_is_tsc)
+{
+    src->count = cal_lapic_count;
+    /* As the reference, the TSC is read by nothing else: a read that is not
+     * counted would hide how long it holds its value. */
+    src->cycles = ref_is_tsc ? (uint64_t (*)(void *))0 : cal_lapic_cycles;
+    if (!src->restart)
+        src->restart = ref_is_tsc ? cal_lapic_start : cal_lapic_restart;
+}
 
-    /* Read LAPIC remaining count */
-    lapic_remaining = lapic_read(LAPIC_REG_TIMER_CCR);
-    lapic_elapsed = 0xFFFFFFFF - lapic_remaining;
-    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
-
-    if (lapic_elapsed < 1000) {
-        vmm_unmap_mmio(hpet_uc, VMM_PAGE_SIZE);
+/* Measure with `src`, whose reference the caller filled in, and store the rate;
+ * 0 when there is none. `clock` is the clock the reference is, if it is one:
+ * one refused before is not read, and one that stands still is refused. */
+static int cal_measure(struct lapic_cal_source src, uint32_t clock)
+{
+    cal_ticks_per_ms = 0;
+    if (mono_clock_source_stopped(clock))
         return 0;
-    }
+    lapic_cal_use_timer(&src, clock == MONO_SRC_TSC);
+    cal_ticks_per_ms = lapic_cal_rate(&src);
+    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
+    if (src.dead)
+        mono_clock_refuse(clock);
+    return cal_ticks_per_ms != 0;
+}
 
-    cal_ticks_per_ms = lapic_elapsed / CAL_MS;
-    if (!cal_value_plausible(cal_ticks_per_ms)) {
-        cal_ticks_per_ms = 0;
+struct lapic_cal_source lapic_cal_hpet(void)
+{
+    struct lapic_cal_source src = {
+        .ref = hpet_device_count, .ref_hz = hpet_frequency_hz(), .ref_mask = hpet_counter_mask(),
+    };
+
+    return src;
+}
+
+static int cal_try_hpet(void)
+{
+    struct lapic_cal_source src = lapic_cal_hpet();
+
+    if (!hpet_available())
+        return 0;
+    if (!cal_measure(src, MONO_SRC_HPET)) {
+        klog(LOG_WARN, "lapic", "Tier 2: HPET gave no LAPIC rate");
         return 0;
     }
     klog(LOG_INFO, "lapic",
          "Tier 2: HPET calibration -> %u ticks/ms (%u MHz bus, HPET %u MHz)",
          (uint64_t)cal_ticks_per_ms,
          (uint64_t)(cal_ticks_per_ms / 1000),
-         (uint64_t)(hpet_freq / 1000000));
-    POST16(0xD104);
+         src.ref_hz / 1000000u);
     return 1;
 }
 
 /* ACPI PM Timer frequency + 24-bit mask are canonical in mono_clock.h
  * (PMTMR_FREQ_HZ / PMTMR_24BIT_MASK); do not redefine here. */
-/* 10ms worth of PM Timer ticks */
-#define PMTIMER_10MS     (PMTMR_FREQ_HZ / 100)   /* ~35795 */
 
-/* Raw single PM Timer read for the calibration spin loop (the loop measures
- * elapsed ticks over a 10 ms window and self-corrects a transient glitch). The
- * one-shot start/end reference reads instead go through the centralized
- * glitch-filtered acpi_pmtimer_read_value() so a single bad latch cannot skew
- * the LAPIC rate on this no-TSC/no-HPET path. */
-static inline uint32_t pmtimer_read(uint16_t port)
+/* The median of three reads drops a bad latch. */
+static uint64_t cal_pmtimer_read(void *ctx)
 {
-    uint32_t ret;
-    __asm__ volatile("inl %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
+    (void)ctx;
+    return acpi_pmtimer_read_value();
 }
 
-/* PM Timer-based calibration: pace a 10ms LAPIC window via the ACPI PM Timer.
- * The PM Timer is an I/O port, NOT PIT hardware -- it works even when
- * the 8254 PIT is absent (Hyper-V Gen 2, HW-reduced ACPI). */
+/* PM Timer-based calibration. The PM Timer is an I/O port, NOT PIT hardware --
+ * it works even when the 8254 PIT is absent (Hyper-V Gen 2, HW-reduced ACPI). */
 static int cal_try_pmtimer(void)
 {
-    uint16_t port;
-    int is_32bit;
-    uint32_t mask;
-    uint32_t start_pm, cur_pm, elapsed_pm;
-    uint32_t lapic_remaining, lapic_elapsed;
+    uint16_t port = acpi_get_pmtimer_port();
+    int is_32bit = acpi_pmtimer_is_32bit();
+    struct lapic_cal_source src = {
+        .ref = cal_pmtimer_read, .ref_hz = PMTMR_FREQ_HZ,
+        .ref_mask = is_32bit ? 0xFFFFFFFFull : PMTMR_24BIT_MASK,
+    };
 
-    port = acpi_get_pmtimer_port();
     if (port == 0)
         return 0;
-
-    is_32bit = acpi_pmtimer_is_32bit();
-    mask = is_32bit ? 0xFFFFFFFF : PMTMR_24BIT_MASK;
-
-    /* Start LAPIC timer from max (one-shot, masked) */
-    lapic_write(LAPIC_REG_TIMER_DCR, TIMER_DIV_1);
-    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED | LVT_TIMER_ONESHOT | 0xFF);
-    lapic_write(LAPIC_REG_TIMER_ICR, 0xFFFFFFFF);
-
-    /* Wait 10ms worth of PM Timer ticks (with spin timeout). The start
-     * reference goes through the glitch-filtered centralized read so a single
-     * bad latch cannot offset the whole calibration window. */
-    start_pm = acpi_pmtimer_read_value() & mask;
-    {
-        uint32_t spin = 200000000;
-        uint64_t deadline = cal_deadline();
-        do {
-            cur_pm = pmtimer_read(port) & mask;
-            elapsed_pm = (cur_pm - start_pm) & mask;
-        } while (elapsed_pm < PMTIMER_10MS && --spin > 0 &&
-                 !cal_deadline_hit(deadline));
-
-        if (elapsed_pm < PMTIMER_10MS) {
-            lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
-            klog(LOG_WARN, "lapic", "Tier 2: PM Timer calibration timeout");
-            return 0;
-        }
-    }
-
-    /* Read LAPIC remaining count */
-    lapic_remaining = lapic_read(LAPIC_REG_TIMER_CCR);
-    lapic_elapsed = 0xFFFFFFFF - lapic_remaining;
-    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
-
-    if (lapic_elapsed < 1000)
-        return 0;  /* Too few ticks -- unreliable */
-
-    cal_ticks_per_ms = lapic_elapsed / CAL_MS;
-    if (!cal_value_plausible(cal_ticks_per_ms)) {
-        cal_ticks_per_ms = 0;
+    if (!cal_measure(src, MONO_SRC_PMTMR)) {
+        klog(LOG_WARN, "lapic", "Tier 2: PM Timer gave no LAPIC rate");
         return 0;
     }
     klog(LOG_INFO, "lapic",
@@ -824,19 +822,34 @@ static int cal_try_pmtimer(void)
     return 1;
 }
 
+static uint32_t cal_lapic_read(void)
+{
+    return lapic_read(LAPIC_REG_TIMER_CCR);
+}
+
+static int cal_lapic_counts(void)
+{
+    int ok;
+
+    (void)cal_lapic_restart((void *)0);
+    ok = counter_advances(cal_lapic_read);
+    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
+    if (!ok)
+        klog(LOG_WARN, "lapic", "Tier 1: the LAPIC timer stands still, its rate is not used");
+    return ok;
+}
+
 /* Forward declaration -- defined below after PIT I/O helpers */
 static int cal_try_pit(void);
 
 /* ---- Calibration Waterfall ----
  * THE single calibration entry point.  Cascades through 3 tiers:
  *   Tier 1: MSR/CPUID  (instant, no PIT)
- *   Tier 2: HPET / PM Timer (~10ms, no PIT)
- *   Tier 3: PIT channel 2 (~10ms, legacy only)
- * Falls back to hardcoded estimate if ALL tiers fail.
+ *   Tier 2: HPET / PM Timer (~15ms, no PIT)
+ *   Tier 3: PIT channel 2 (~15ms, legacy only)
+ * With no rate from any, timer_hal_init() decides.
  */
-/* 1 = a real calibration tier measured the frequency; 0 = uncalibrated or
- * running on the hardcoded estimate. Consumed by timer_hal_init() so the
- * estimate can never silently become the system tick source. */
+/* 1 = the frequency was measured or declared. */
 static int cal_succeeded = 0;
 
 int lapic_timer_calibrated(void)
@@ -851,18 +864,13 @@ void lapic_timer_calibrate(void)
     if (!lapic_base)
         return;
 
-    /* Tier 1: Instant frequency from MSR/CPUID */
-    if (cal_try_hyperv_msr() || cal_try_vmware_cpuid() || cal_try_cpuid_15h()) {
+    /* Tier 1: Instant frequency from MSR/CPUID, for a timer that is seen to run */
+    if ((cal_try_hyperv_msr() || cal_try_vmware_cpuid() || cal_try_cpuid_15h()) && cal_lapic_counts()) {
         klog(LOG_INFO, "lapic",
              "Calibration: Tier 1 succeeded -- no PIT/HPET needed");
         cal_succeeded = 1;
         return;
     }
-
-    /* Tier 1b: TSC-referenced calibration -- DISABLED.
-     * TSC frequency != LAPIC timer frequency on many platforms (VMs, AMD,
-     * turbo boost). Linux and Windows don't use TSC for LAPIC calibration.
-     * PM Timer and HPET give reliable results on all hardware. */
 
     /* Tier 2: Modern hardware timers (HPET -> PM Timer) */
     if (cal_try_hpet()) {
@@ -897,7 +905,6 @@ void lapic_timer_calibrate(void)
 
 /* PIT base frequency (Hz) -- the 8254 oscillator runs at this exact rate */
 #define PIT_OSC_FREQ  1193182
-#define CAL_PIT_COUNT (PIT_OSC_FREQ * CAL_MS / 1000)  /* ~11932 */
 
 /* Inline port I/O for calibration code */
 static inline void cal_outb(uint16_t port, uint8_t val)
@@ -917,88 +924,100 @@ static inline uint8_t cal_inb(uint16_t port)
  *   1. acpi_pcat_compat() == 1  (MADT says PIC/PIT/RTC exist)
  *   2. acpi_hw_reduced() == 0   (FADT does NOT set HW_REDUCED_ACPI)
  *
- * How it works:
- *   1. Program PIT channel 2 in one-shot mode for CAL_MS milliseconds.
- *   2. Start the LAPIC timer counting down from 0xFFFFFFFF.
- *   3. Busy-wait for PIT output bit (port 0x61, bit 5) to go high.
- *   4. Read remaining LAPIC count -> elapsed = 0xFFFFFFFF - remaining.
- *   5. ticks_per_ms = elapsed / CAL_MS.
- *
- * If PIT polling hangs (VBox NEM, some Hyper-V configs), a spin-counter
- * timeout fires and we return 0 (failure). */
+ * Each reading starts channel 2 on a full 16-bit count (mode 0) and reads it by
+ * latching. Its output, bit 5 of port 0x61, goes high at the first wrap after
+ * 54.9 ms and stays there, so a pause that hid one shows with no other clock.
+ * A port that never counts (VBox NEM, some Hyper-V configs) gives no rate. */
+static uint64_t cal_pit_read(void *ctx)
+{
+    uint32_t lo, hi;
+
+    (void)ctx;
+    cal_outb(0x43, 0x80);                   /* latch channel 2 */
+    lo = cal_inb(0x42);
+    hi = cal_inb(0x42);
+    return 0x10000u - ((hi << 8) | lo);     /* it counts down */
+}
+
+static int cal_pit_wrapped(void *ctx)
+{
+    (void)ctx;
+    return (cal_inb(0x61) & 0x20) != 0;
+}
+
+static uint8_t cal_pit_status(void)
+{
+    cal_outb(0x43, 0xE8);                   /* read back the status of channel 2 */
+    return cal_inb(0x42);
+}
+
+int lapic_cal_pit_loaded(uint8_t (*status)(void))
+{
+    uint32_t i;
+
+    for (i = 0; i < COUNTER_STILL_READS; i++)
+        if (!(status() & 0x40))             /* NULL COUNT */
+            return 1;
+    return 0;
+}
+
+static int cal_pit_restart(void *ctx)
+{
+    cal_outb(0x43, 0xB0);  /* 10110000: ch2, lobyte/hibyte, mode 0, binary */
+    cal_outb(0x42, 0);     /* 0 = 65536 counts */
+    cal_outb(0x42, 0);
+    /* The count loads on the next clock; until then a latch gives the old one. */
+    return lapic_cal_pit_loaded(cal_pit_status) && cal_lapic_restart(ctx);
+}
+
 static int cal_try_pit(void)
 {
+    struct lapic_cal_source src = {
+        .restart = cal_pit_restart, .ref = cal_pit_read, .wrapped = cal_pit_wrapped,
+        .ref_hz = PIT_OSC_FREQ, .ref_mask = 0xFFFFu,
+    };
     uint8_t gate;
-    uint32_t lapic_remaining, lapic_elapsed;
-    uint32_t timeout;
+    int ok;
 
     /* Safety guard: never touch PIT ports on PIT-less platforms */
     if (!acpi_pcat_compat() || acpi_hw_reduced())
         return 0;
 
-    if (!lapic_base)
-        return 0;
-
-    /* ---- 1. Prepare PIT channel 2 (speaker) ---- */
-
-    /* Read current gate state; disable speaker output (bit 1), enable gate (bit 0) */
-    gate = cal_inb(0x61);
-    gate = (gate & 0xFC) | 0x01;     /* bit 0 = gate ON, bit 1 = speaker OFF */
+    /* Speaker output off (bit 1), gate on (bit 0) */
+    gate = (uint8_t)((cal_inb(0x61) & 0xFC) | 0x01);
     cal_outb(0x61, gate);
-
-    /* Program PIT channel 2: mode 0 (one-shot), lobyte/hibyte, binary */
-    cal_outb(0x43, 0xB0);  /* 10110000: ch2, lobyte/hibyte, mode 0, binary */
-    cal_outb(0x42, (uint8_t)(CAL_PIT_COUNT & 0xFF));
-    cal_outb(0x42, (uint8_t)((CAL_PIT_COUNT >> 8) & 0xFF));
-
-    /* Re-arm gate: OFF then ON starts the countdown */
-    gate = cal_inb(0x61);
-    cal_outb(0x61, gate & ~0x01);  /* gate OFF */
-    cal_outb(0x61, gate | 0x01);   /* gate ON -> PIT starts counting */
-
-    /* ---- 2. Start LAPIC timer from max value (one-shot, masked) ---- */
-    lapic_write(LAPIC_REG_TIMER_DCR, TIMER_DIV_1);
-    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED | LVT_TIMER_ONESHOT | 0xFF);
-    lapic_write(LAPIC_REG_TIMER_ICR, 0xFFFFFFFF);
-
-    /* ---- 3. Wait for PIT output (bit 5 of port 0x61) ---- */
-    timeout = 200000000;  /* iteration cap (no-TSC fallback) */
-    {
-        uint64_t deadline = cal_deadline();
-        while (!(cal_inb(0x61) & 0x20) && --timeout > 0 &&
-               !cal_deadline_hit(deadline))
-            ;
-        if (cal_deadline_hit(deadline))
-            timeout = 0;   /* report as timeout below */
-    }
-
-    /* ---- 4. Read LAPIC timer current count ---- */
-    lapic_remaining = lapic_read(LAPIC_REG_TIMER_CCR);
-    lapic_elapsed = 0xFFFFFFFF - lapic_remaining;
-
-    /* Stop LAPIC timer */
-    lapic_write(LAPIC_REG_LVT_TIMER, LVT_MASKED);
-
-    /* Disable PIT channel 2 gate */
-    cal_outb(0x61, cal_inb(0x61) & ~0x01);
-
-    /* ---- 5. Calculate ticks per ms ---- */
-    if (timeout == 0 || lapic_elapsed < 1000) {
-        /* Calibration failed -- timeout or too few ticks */
-        klog(LOG_WARN, "lapic",
-             "Tier 3: PIT calibration timeout or too few ticks");
-        return 0;
-    }
-
-    cal_ticks_per_ms = lapic_elapsed / CAL_MS;
-    if (!cal_value_plausible(cal_ticks_per_ms)) {
-        cal_ticks_per_ms = 0;
+    ok = cal_measure(src, MONO_SRC_NONE);
+    cal_outb(0x61, gate & (uint8_t)~0x01);
+    if (!ok) {
+        klog(LOG_WARN, "lapic", "Tier 3: PIT gave no LAPIC rate");
         return 0;
     }
     klog(LOG_INFO, "lapic",
          "Tier 3: PIT ch2 calibration -> %u ticks/ms (%u MHz bus)",
          (uint64_t)cal_ticks_per_ms,
          (uint64_t)(cal_ticks_per_ms / 1000));
+    return 1;
+}
+
+/* A quarter of the TSC, so that a 10 GHz one is within CAL_REF_HZ_MAX. */
+static uint64_t cal_tsc_read(void *ctx)
+{
+    (void)ctx;
+    return cal_rdtsc() >> 2;
+}
+
+int lapic_timer_calibrate_tsc(void)
+{
+    struct lapic_cal_source src = {
+        .ref = cal_tsc_read, .ref_hz = cal_loader_tsc_hz() / 4u, .ref_mask = ~0ull >> 2,
+    };
+
+    if (!lapic_base || !cal_measure(src, MONO_SRC_TSC))
+        return 0;
+    cal_succeeded = 1;
+    klog(LOG_WARN, "lapic",
+         "Last resort: %u ticks/ms by the TSC at the loader's %u MHz; the tick may run slow",
+         (uint64_t)cal_ticks_per_ms, src.ref_hz * 4u / 1000000u);
     return 1;
 }
 

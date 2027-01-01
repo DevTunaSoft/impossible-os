@@ -11,9 +11,13 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tokenize
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+import clean_tmp  # noqa: E402  (scripts/clean_tmp.py)
 
 _GIT_ENV_KEYS = frozenset("GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_AUTHOR_DATE GIT_COMMITTER_DATE GIT_EDITOR".split())
 _OPT_OUT_RE = re.compile(r"^(SKIP_|ATTENDED_REPAIR_OVERRIDE$|CODEX_FLAG_OVERRIDE$)")
@@ -23,7 +27,7 @@ _OPT_OUT_RE = re.compile(r"^(SKIP_|ATTENDED_REPAIR_OVERRIDE$|CODEX_FLAG_OVERRIDE
 # own, so a test that holds its own lock never makes it wait (the autostart test failed so on 2026-12-05).
 SESSION_ENV_KEYS = frozenset(
     "OVERNIGHT_SEQUENCER_RUN TMUX TMUX_PANE RUN_ENGINE RUN_MAIN_LOCK"
-    " CODEX_REVIEWER_DISPATCH".split())
+    " CODEX_REVIEWER_DISPATCH IMPOSSIBLE_OS_PUSH_WAIT_DIR".split())
 
 
 def is_session_key(key: str) -> bool:
@@ -49,7 +53,6 @@ def private_state_home() -> str:
     records and push lock under ~/.local/state."""
     import atexit
     import shutil
-    import tempfile
     path = tempfile.mkdtemp(prefix="overnight-tests-state-")
     atexit.register(shutil.rmtree, path, True)
     return path
@@ -130,9 +133,22 @@ def _cache_unusable(repo: pathlib.Path) -> str | None:
     return None
 
 
+def second_run_files(failed: list[pathlib.Path], results: dict) -> list[pathlib.Path]:
+    """The failed files that get one more run, alone. Only on an overloaded host (the 1-minute load above twice its
+    CPUs), only when at most three failed, and never one that timed out: on 2026-12-20, at loads of 19 to 41 on 6 CPUs,
+    three pushes in a row were each refused by a different timing check. A real defect fails both runs; one that fails
+    only under load is printed as RERUN, never hidden."""
+    if os.getloadavg()[0] <= 2 * (os.cpu_count() or 1) or len(failed) > 3:
+        return []
+    return [p for p in failed if "\nrun-all: timed out after " not in results[p][3]]
+
+
 def main() -> int:
     here, repo = pathlib.Path(__file__).resolve().parent, pathlib.Path(__file__).resolve().parents[3]
     env = {**_scrub_env(), "CLAUDE_PROJECT_DIR": str(repo)}
+    # The receipts are this run's alone: a test that starts a suite of its own over scratch files neither reads
+    # nor writes them.
+    receipts_file = env.pop("RUN_ALL_RECEIPTS", "")
     os.chdir(repo)
     why = _cache_unusable(repo)
     if why:
@@ -165,8 +181,9 @@ def main() -> int:
             if cancel_sig[0]:
                 return 128 + cancel_sig[0], ""
             tag = f"{os.getpid()}-{next(seq)}"
+            own_tmp = pathlib.Path(tempfile.mkdtemp(prefix="suite-"))   # what the file leaves in it fails the file
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                                    env={**env, "RUN_ALL_CHILD": ":".join(filter(None, (env.get("RUN_ALL_CHILD"), tag)))})
+                                    env={**env, "TMPDIR": str(own_tmp), "RUN_ALL_CHILD": ":".join(filter(None, (env.get("RUN_ALL_CHILD"), tag)))})
             active_pgids.add(proc.pid)
         assert proc.stdout is not None
         fd, buf, truncated, pipe_open = proc.stdout.fileno(), bytearray(), [False], True
@@ -201,70 +218,137 @@ def main() -> int:
             _kill_pg(proc.pid, signal.SIGKILL)
             _kill_tagged(tag.encode())
             proc.stdout.close()
+            left = clean_tmp.leftovers(own_tmp)
+            clean_tmp.remove(own_tmp)
             with lock:
                 active_pgids.discard(proc.pid)
         out = ("[run-all: output truncated]\n" if truncated[0] else "") + buf.decode("utf-8", errors="replace")
-        return (124, f"{out}\nrun-all: timed out after {timeout}s\n") if timed_out else (rc or 0, out)
-
-    def _run_file(path: pathlib.Path) -> tuple[str, bool, str, str]:
-        try:
-            extra = uncalled_tests(path)
-        except (OSError, SyntaxError) as exc:
-            return path.name, False, "", f"uncalled_tests failed: {exc}\n"
-        if not extra:
-            rc, out = _run_child(["python3", str(path)])
-            return path.name, rc == 0, "", "" if rc == 0 else out
-        if not has_pytest:
-            return f"{path.name} (holds tests only pytest runs; pytest is not installed)", False, "", ""
-        rc1, out1 = _run_child(["python3", str(path)])
-        if rc1 != 0:
-            return path.name, False, "", out1
-        counts: dict[str, int] = {}
-        fails: list[str] = []
-        for i in range(0, len(extra), chunk):   # every batch runs, so a failure early hides none later
-            rc2, out2 = _run_child(["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                                    *[f"{path}::{n}" for n in extra[i:i + chunk]]])
-            if rc2 != 0:
-                fails.append(out2)
-                continue
-            for num, word in batch_counts(out2):
-                counts[word] = counts.get(word, 0) + num
-        if fails:
-            return path.name, False, "", "".join([out1, *fails]) if out1 else "".join(fails)
-        singular = {v: k for k, v in _PYTEST_PLURAL.items()}
-        summary = ", ".join(f"{n} {singular.get(w, w) if n == 1 else w}" for w, n in counts.items())
-        return path.name, True, summary, ""
+        if timed_out:
+            return 124, f"{out}\nrun-all: timed out after {timeout}s\n"
+        return (1, f"{out}\nrun-all: {left}\n") if left and not rc else (rc or 0, out)
 
     results: dict[pathlib.Path, tuple[str, bool, str, str]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        fmap = {pool.submit(_run_file, p): p for p in files}
-        pending = set(fmap)
-        while pending:
-            done, pending = concurrent.futures.wait(pending, timeout=0.05)
-            for fut in done:
-                results[fmap[fut]] = fut.result()
-            if cancel_sig[0]:
-                _ = [fut.cancel() for fut in pending]
-                with lock:
-                    to_kill = [pg for pg in active_pgids if pg not in killed_pgids]
-                    killed_pgids.update(to_kill)
-                for pg in to_kill:
-                    _kill_pg(pg, signal.SIGTERM)
-                grace_end = time.monotonic() + 2.0
-                while active_pgids and time.monotonic() < grace_end:
-                    time.sleep(0.05)
-                return 128 + cancel_sig[0]   # leaving the pool waits for every thread's group and tag kill
+
+    def _finish(path: pathlib.Path, script_out: str, batches: list[tuple[int, str]]) -> None:
+        """Record PATH's result from its script run and its pytest batches."""
+        fails = [out for rc, out in batches if rc != 0]
+        if fails:
+            results[path] = (path.name, False, "", "".join([script_out, *fails]))
+            return
+        counts: dict[str, int] = {}
+        for _rc, out in batches:
+            for num, word in batch_counts(out):
+                counts[word] = counts.get(word, 0) + num
+        singular = {v: k for k, v in _PYTEST_PLURAL.items()}
+        summary = ", ".join(f"{n} {singular.get(w, w) if n == 1 else w}" for w, n in counts.items())
+        results[path] = (path.name, True, summary, "")
+
+    def _run_files(paths: list[pathlib.Path], workers: int) -> int:
+        """Run PATHS into results; 0, or the exit code of a cancelled suite.
+
+        A file's script runs first, then its pytest batches as separate jobs of the same pool. One file's batches in a
+        row held a push for over 40 minutes on 2026-12-23 (224 tests), while the other workers stood idle.
+        """
+        extras: dict[pathlib.Path, list[str]] = {}
+        script_out: dict[pathlib.Path, str] = {}
+        got: dict[pathlib.Path, dict[int, tuple[int, str]]] = {}
+        want: dict[pathlib.Path, int] = {}
+        t0, total, finished = time.monotonic(), len(paths), 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs_of: dict[concurrent.futures.Future, tuple[pathlib.Path, int]] = {}   # the batch number, -1 = the script
+            for p in paths:
+                try:
+                    extras[p] = uncalled_tests(p)
+                except (OSError, SyntaxError) as exc:
+                    results[p] = (p.name, False, "", f"uncalled_tests failed: {exc}\n")
+                    continue
+                if extras[p] and not has_pytest:
+                    results[p] = (f"{p.name} (holds tests only pytest runs; pytest is not installed)", False, "", "")
+                    continue
+                jobs_of[pool.submit(_run_child, ["python3", str(p)])] = (p, -1)
+            pending = set(jobs_of)
+            while pending:
+                done, pending = concurrent.futures.wait(pending, timeout=0.05)
+                for fut in done:
+                    p, n = jobs_of[fut]
+                    rc, out = fut.result()
+                    if n < 0:
+                        if rc != 0 or not extras[p]:
+                            results[p] = (p.name, rc == 0, "", "" if rc == 0 else out)
+                        else:
+                            script_out[p], got[p] = out, {}
+                            starts = range(0, len(extras[p]), chunk)   # every batch runs: an early failure hides none later
+                            want[p] = len(starts)
+                            for k, i in enumerate(starts):
+                                f = pool.submit(_run_child, ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                                             *[f"{p}::{name}" for name in extras[p][i:i + chunk]]])
+                                jobs_of[f] = (p, k)
+                                pending.add(f)
+                    else:
+                        got[p][n] = (rc, out)
+                        if len(got[p]) == want[p]:
+                            _finish(p, script_out[p], [got[p][k] for k in range(want[p])])
+                    if p in results:
+                        finished += 1
+                        if results[p][1]:
+                            passed_now(p)
+                        print(f"run-all: [{finished}/{total}] {time.monotonic() - t0:.0f} s "
+                              f"{'ok' if results[p][1] else 'FAILED'} {p.name}", file=sys.stderr, flush=True)
+                if cancel_sig[0]:
+                    _ = [fut.cancel() for fut in pending]
+                    with lock:
+                        to_kill = [pg for pg in active_pgids if pg not in killed_pgids]
+                        killed_pgids.update(to_kill)
+                    for pg in to_kill:
+                        _kill_pg(pg, signal.SIGTERM)
+                    grace_end = time.monotonic() + 2.0
+                    while active_pgids and time.monotonic() < grace_end:
+                        time.sleep(0.05)
+                    return 128 + cancel_sig[0]   # leaving the pool waits for every thread's group and tag kill
+        return 0
+
+    # RUN_ALL_RECEIPTS names the file of receipts: a test file that passed on the same content of all it can reach
+    # (reach.py) is not run again. Only the push sets it; a run by hand, or with no readable receipts, runs everything.
+    stands: list[pathlib.Path] = []
+    if receipts_file:
+        sys.path.insert(0, str(here))
+        import reach
+        receipts, reached = reach.Receipts(pathlib.Path(receipts_file)), reach.Reach(repo)
+        keys = {p: reached.key(p.relative_to(repo).as_posix()) for p in files}
+        stands = [p for p in files if receipts.stands(p.name, keys[p])]
+        files = [p for p in files if p not in stands]
+        print(f"run-all: {len(files)} files to run, {len(stands)} passed on the same content", file=sys.stderr, flush=True)
+
+        def passed_now(p: pathlib.Path) -> None:
+            receipts.add(p.name, keys[p])
+    else:
+        def passed_now(p: pathlib.Path) -> None:
+            pass
+
+    if rc_cancel := _run_files(files, jobs):
+        return rc_cancel
+    again = second_run_files([p for p in files if not results[p][1]], results)
+    first = {p: results[p][3] for p in again}
+    if again and (rc_cancel := _run_files(again, 1)):    # one at a time, with nothing else of this suite running
+        return rc_cancel
 
     print("== overnight-runner test suite ==")
     passed = failed = 0
     for p in files:
         label, ok, summary, out = results[p]
+        if p in first:
+            was = "\n".join(f"       | {ln}" for ln in first[p].rstrip("\n").splitlines())
+            print(f"  RERUN {label}: failed beside the others on an overloaded host, "
+                  f"{'passed' if ok else 'failed again'} alone. First failure:\n{was}")
         passed, failed = passed + int(ok), failed + int(not ok)
         body = "\n".join(f"       | {ln}" for ln in out.rstrip("\n").splitlines())
         ok_line = f"  ok   {label} (pytest: {summary})" if summary else f"  ok   {label}"
         print(ok_line if ok else (f"  FAIL {label}\n{body}" if body else f"  FAIL {label}"))
-    print(f"== {passed} passed, {failed} failed ==")
-    return 0 if failed == 0 and passed > 0 else 1
+    for p in stands:
+        print(f"  same {p.name}: passed before on the same content, not run")
+    also = f", {len(stands)} not run (passed on the same content)" if stands else ""
+    print(f"== {passed} passed, {failed} failed{also} ==")
+    return 0 if failed == 0 and passed + len(stands) > 0 else 1
 
 
 if __name__ == "__main__":

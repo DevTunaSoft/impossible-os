@@ -60,8 +60,8 @@ title: "TODO-11 -- Lanes and Integration"
 | ⭐  |  38   |   §38   | Temporary lanes 11 to 13 for focus-plan work, with strict pins                                                                             | §16                                       |  [x]   |
 | ⭐  |  39   |   §39   | Every lane, 1 to 16, is known to the integrator and the watcher                                                                            | §38                                       |  [x]   |
 | ⭐  |  40   |   §40   | Lane 14 joins the lane system: a Codex writer reviewed by Astra, with the Neon plan look                                                   | §38                                       |  [x]   |
-| ⭐  |  41   |   §41   | Review follow-up: Temporary lanes 11 to 13 for focus-plan work, with strict pins -- 10 left after its review chain stopped                 | §38                                       |  [ ]   |
-| ⭐  |  42   |   §42   | Review follow-up: Every lane, 1 to 16, is known to the integrator and the watcher -- 4 left when its review chain stopped                  | §39                                       |  [ ]   |
+| ⭐  |  41   |   §41   | Review follow-up: Temporary lanes 11 to 13 for focus-plan work, with strict pins -- 10 left after its review chain stopped                 | §38                                       |  [/]   |
+| ⭐  |  42   |   §42   | Review follow-up: Every lane, 1 to 16, is known to the integrator and the watcher -- 4 left when its review chain stopped                  | §38, §39                                  |  [ ]   |
 | ⭐  |  43   |   §43   | New SDK needs never block a commit                                                                                                         | --                                        |  [x]   |
 | ⭐  |  44   |   §44   | Every imported source updates itself                                                                                                       | §43                                       |  [ ]   |
 | ⭐  |  45   |   §45   | Lane 5's engine is one line of the map: Codex while it has quota, Gemini otherwise                                                         | §40                                       |  [x]   |
@@ -78,7 +78,7 @@ title: "TODO-11 -- Lanes and Integration"
 | ⭐  |  56   |   §56   | Plan tracks are hand-written: a merge or a commit never loses their rows                                                                   | --                                        |  [ ]   |
 | ⭐  |  57   |   §57   | Activate the integrator culprit judge replay (`anthropic/claude-opus-5-5` with the `integrator` key)                                       | §25                                       |  [/]   |
 | ⭐  |  58   |   §58   | Review follow-up: Receipt binding and worker handoff: transcript, lock and manifest fixes -- 3 left at the review cap                      | §22                                       |  [/]   |
-| ⭐  |  59   |   §59   | Review follow-up: Integration check scope: path equivalence, stalled checks and guest locks -- 3 left when its review chain stopped        | §23                                       |  [ ]   |
+| ⭐  |  59   |   §59   | Review follow-up: Integration check scope: path equivalence, stalled checks and guest locks -- 3 left when its review chain stopped        | §38, §23                                  |  [ ]   |
 | ⭐  |  60   |   §60   | Review follow-up: Shadow report: bounded line alignment -- 3 left when its review chain stopped                                            | §31                                       |  [/]   |
 | ⭐  |  61   |   §61   | The lane system is removed: main builds everything                                                                                         | none                                      |  [ ]   |
 
@@ -2616,10 +2616,6 @@ Lane 14 ran as a standalone Codex session (`scripts/lane14/lane14.sh`, now retir
 
 Section 38 (Temporary lanes 11 to 13 for focus-plan work, with strict pins) stopped its review chain (the spiral detector) with findings open after its last passes. Five of them have fixes that landed after the passes ran (each says where); the owed round and performance pass confirms them. The rest: the deleted-section assignment and three test-depth items from the completion pass.
 
-- [ ] Failed HEAD resolution still permits sync to certify a truncated track
-  - P2, round pass at `4e56c0ff7`, `scripts/todo-plan.py:858-859`
-  - Recommendation: Confirm that HEAD names an unborn branch before allowing initialization. Refuse indeterminate HEAD resolution and add a regression for a fatal HEAD probe against a truncated committed track.
-  - Fix landed in section 38 (`72579c319`): only a repository with no ref is unborn; unreviewed until the owed pass below reads it
 - [/] A Markdown row without its optional leading pipe silently loses its pin (ended with the lane system, section 61: the code it names is gone)
   - P2, round pass at `4e56c0ff7`, `scripts/lane_bus.py:1607-1613`
   - Recommendation: Parse focus table rows consistently with the track writer, or reject unrecognized nonblank lines within a focus table. Add a regression for a row missing its leading pipe.
@@ -2640,10 +2636,6 @@ Section 38 (Temporary lanes 11 to 13 for focus-plan work, with strict pins) stop
 - [/] A round and a performance pass are owed on section 38's completion fixes (`b088914a6`: the retire shortcut exit on WSL, the reserved lane names) (ended with the lane system, section 61: the code it names is gone)
   - Section 38 spent its pass cap and closing passes; review these two changes here before anything else in this section
 
-- [ ] Repeated bare TODO prefixes still monopolize the bus lock
-  - P2, performance pass at `4e56c0ff7`, `scripts/todo_fence.py:177-178`
-  - Recommendation: Bound filename matching in both successor alternatives or tokenize declarations in a single linear scan. Add a regression covering repeated bare TODO prefixes without a .md suffix.
-  - Fix landed in section 38 (`72579c319`), unreviewed until the owed pass below reads it: every repeat in the successor pattern is bounded (test_a_successor_line_of_unclosed_brackets_is_read_in_linear_time)
 - [/] [plan-delivery] Retirement can report success while leaving a desktop shortcut installed (ended with the lane system, section 61: the code it names is gone)
   - P2, completion pass at `72579c319`, `scripts/lanes.py:3134-3145`
   - Recommendation: Distinguish a host with no Windows desktop from an unavailable desktop dependency. Keep retirement retryable when removal cannot be verified, and test PowerShell becoming unavailable after installation.
@@ -2653,13 +2645,19 @@ Section 38 (Temporary lanes 11 to 13 for focus-plan work, with strict pins) stop
   - Recommendation: Reject lane-9 and lane-10 in map validation and add negative tests for both reserved names. This does not require implementing the section 39 registry.
   - Fix landed in `b088914a6`, unreviewed until the owed pass below reads it: parse_map refuses lane-9 and lane-10 (test_lanes_9_and_10_are_reserved_and_never_in_the_map)
 - [/] Lane 10 and lane 14 restarts keep unpushed commits: a clean detached HEAD moves to origin/main only when origin/main contains it (XREF: 02-kernel-core/TODO-12 section 43) (ended with the lane system, section 61: the code it names is gone)
-- [ ] `steer.sh` logs a delivery only on a confirmed submit: a failed pane capture or inspector error is indeterminate (XREF: 02-kernel-core/TODO-12 section 43)
+
+Folded 2026-12-24: the one item about `steer.sh` is in section 42 and the other two are in section 59, both word for word. What stays here ended with the lane system.
+
+> **Deferred:** Removed with the lane system (operator 2026-12-16, Q160): main builds everything and the code these items name is gone; revivable from git history -> XREF: 00-infrastructure/TODO-11-lanes-and-integration.md §61 (item: "The lane code goes: `lanes.py`, `lane_bus.py`, `lane.sh`, `lane-desktop.sh`, `lane_registry.py`, `lane5/`, `mechanics/`, the lane map and registry, their hooks, tests, prompts and docs")
 
 ---
 
 ## 42. Review follow-up: Every lane, 1 to 16, is known to the integrator and the watcher
 
+**Release:** later
+
 > **Spawned-by:** section 39 (review)
+> **Spawned-by:** section 38 (review)
 
 > **User impact:** Campaign heartbeat nudges bypass the steering lock, and the other findings below, stay in the shipped code until this section lands.
 
@@ -2686,6 +2684,8 @@ Section 39 (Every lane, 1 to 16, is known to the integrator and the watcher) sto
   - Recommendation: Mark submission in flight after the deadline check and immediately before dispatch. Preserve uncertainty once an earlier Enter was attempted. Add a regression for deadline exhaustion immediately before the first Enter.
 - [ ] Review the steering-log fix made after the caps were spent
   - `1d6d1b41a`: `steer.sh` opens `steering.log` once without blocking and writes only to a regular file; it has a regression but no Astra pass
+
+- [ ] `steer.sh` logs a delivery only on a confirmed submit: a failed pane capture or inspector error is indeterminate (XREF: 02-kernel-core/TODO-12 section 43)
 
 ---
 
@@ -2747,22 +2747,34 @@ Section 39 (Every lane, 1 to 16, is known to the integrator and the watcher) sto
 
 ## 44. Every imported source updates itself
 
+**Release:** later
+
 > **Spawned-by:** root
 
 > **User impact:** today an SDK or Brand release reaches the OS only when a person runs the import, checks it and pushes it, so the OS falls behind its sources unseen (operator, 2026-12-12, `todo/answers.md` Q144 and Q145).
 
-Every source in `todo/imports.json` is covered, not only the SDK (Q145): Impossible Brand comes in through the `brand` import kind, which the [graphics asset foundation](../08-graphics-ui/TODO-01-graphics-asset-foundation.md) sections 11 to 15 build.
+**Requested-by:** the operator, 2026-12-12 (Q144, Q145) and 2026-12-22: imports "in full (source code also)", with drift "managed through implemented mechanisms"
 
-- [ ] A new release tag of any imported source, or its Heliograph release message (`impossible/apps` for the SDK, Brand's own for the asset pack, or new assets in the pack), starts an import of that tag in a throwaway worktree
-- [ ] The import runs the full build, the boot matrix and the source's own checks (the SDK tests, the brand asset checks); all green lands it on main under the push lock, with no person
+Every source in `todo/imports.json` is covered, not only the SDK (Q145): the art comes in through the `art` import kind, which the [graphics asset foundation](../08-graphics-ui/TODO-01-graphics-asset-foundation.md) sections 11 to 15 and 23 build, from five sources with a pin each: Impossible Icons, Cursors, Wallpapers, Sounds and Brand (operator, 2026-12-23).
+
+- [ ] A new release tag of any imported source, or its Heliograph release message (`impossible/apps` for the SDK, each art source's own lane, or new assets on its main), starts an import of that tag in a throwaway worktree
+- [ ] The import runs the full build, the boot matrix and the source's own checks (the SDK tests, the art checks of §12 and §14 there); all green lands it on main under the push lock, with no person
 - [ ] A red import files a section naming what broke, and the pin stays where it was
+  - The owning project gets one Heliograph request with the first failing test; the same commit is never tried or reported twice
+- [ ] A source with no release is not forgotten: `python3 scripts/imports.py --behind` prints each pin, the newest commit with green CI, and the days and releases between, and exits 1 past 7 days or one release
+  - A source that cannot be read is unknown, never in step. The run calls it between sections; a daily GitHub workflow only reports, so nothing races the run
+- [ ] `python3 scripts/imports.py --update <source>` is the one import command behind both triggers: it runs `--alone` (`11-apps/TODO-15` §24) first and refuses a copy changed by hand
+- [ ] An update is reviewed as every import is: the commit names the source's own review receipts, and the reviewer here reads the seam and every change without one
+- [ ] Each source's state is a row in the SDK's family map (`00-infrastructure/TODO-10` §34)
 - [ ] Every import commit carries the ABI manifest diff between the old and the new pin
-- [ ] The watcher digest shows one drift line per imported source: pinned versus latest release, commits and days behind, ABI change pending; for Brand, the new icons, wallpapers and cursor sets waiting
+- [ ] The watcher digest shows one drift line per imported source: pinned versus latest release, commits and days behind, ABI change pending; for the five art sources, the new icons, cursors, wallpapers and sounds waiting
 - [ ] Every `--propose` pull request is tracked until merged, with an alert after a few days open
 - [ ] Heliograph handshake: the SDK announces a release, the OS answers with the pin it took
+- [ ] Fixture tests in `scripts/tests/test_imports.py`: a source 8 days ahead is over the limit, and one with red CI offers its last green commit
+  - A failing test keeps the old pin and sends one request, not two; a hand-edited copy is refused
 - [ ] Commit: `"imports: every imported source updates itself, end to end"`
 
-**Test checkpoint:** a fixture SDK tag and a fixture Brand release are each imported in a throwaway worktree, a green run lands it (with its ABI diff, or its asset list), a red run files a section and leaves the pin, and the watcher digest shows each source's drift line.
+**Test checkpoint:** a fixture SDK tag and a fixture art release are each imported in a throwaway worktree, a green run lands it (with its ABI diff, or its asset list), a red run files a section and leaves the pin, and the watcher digest shows each source's drift line.
 
 ## 45. Lane 5's engine is one line of the map: Codex while it has quota, Gemini otherwise
 
@@ -2990,6 +3002,8 @@ Section 45 (Lane 5's engine is one line of the map: Codex while it has quota, Ge
 
 ## 51. Manual lanes 17 (Claude), 18 (Codex), and 19 (Gemini) for hands-on operator work
 
+**Release:** later
+
 > **Spawned-by:** root
 
 > **User impact:** an unregistered Codex terminal in `../impossible-os-codex` caused lane 5 to assume another lane 5 was active (2026-12-13, 08:04 to 08:36 idle). Dedicated manual lanes 17 (Claude), 18 (Codex), and 19 (Gemini) give the operator's hands-on work (weekend plan worker hosts and moving lanes to their homes) registered worktrees, badges, and row announcements without watcher interference.
@@ -3067,6 +3081,8 @@ Quality reviewed: 2026-12-13, Astra four-pass chain (`plan`, `round`, `performan
 ---
 
 ## 52. Review follow-up: A worker builds a row that touches an orchestrator-only file; main lands that file
+
+**Release:** later
 
 > **Spawned-by:** section 46 (review)
 
@@ -3173,6 +3189,8 @@ The worker brief says to "wait cleanly and re-poll later" (`docs/infrastructure/
 
 ## 56. Plan tracks are hand-written: a merge or a commit never loses their rows
 
+**Release:** later
+
 > **Spawned-by:** root
 
 > **User impact:** operator-pinned focus-plan rows vanished twice. A plan regeneration after a rebase (b5d241e5e, 2026-12-12) took the older `todo/focus-plan.md` and dropped the Brand import rows the operator had pinned that day (Q145), and a section commit (72764a8bd, 2026-12-11) dropped the scheduler's lost-wakeup row (D03 T06 section 15). Both were restored by hand on 2026-12-13 (9b578284d, 3cd814256).
@@ -3238,7 +3256,10 @@ Section 22 (Receipt binding and worker handoff: transcript, lock and manifest fi
 
 ## 59. Review follow-up: Integration check scope: path equivalence, stalled checks and guest locks
 
+**Release:** later
+
 > **Spawned-by:** section 23 (review)
+> **Spawned-by:** section 38 (review)
 
 > **User impact:** Indirect target-dependent Make flags still collide, and the other findings below, stay in the shipped code until this section lands.
 
@@ -3253,6 +3274,15 @@ Section 23 (Integration check scope: path equivalence, stalled checks and guest 
 - [ ] Historical index lookup failure skips completion publication
   - P2, round pass at `194cc3cfb`, `scripts/codex-dispatch.sh:1009-1010`
   - Recommendation: Compute and validate the historical index digest before launching the reviewer, or route a failed lookup through the incomplete-pass finalization path without issuing a credited receipt. Assert that a failed lookup cannot leave a completed review without its terminal notification.
+
+- [ ] Failed HEAD resolution still permits sync to certify a truncated track
+  - P2, round pass at `4e56c0ff7`, `scripts/todo-plan.py:858-859`
+  - Recommendation: Confirm that HEAD names an unborn branch before allowing initialization. Refuse indeterminate HEAD resolution and add a regression for a fatal HEAD probe against a truncated committed track.
+  - Fix landed in section 38 (`72579c319`): only a repository with no ref is unborn; unreviewed until the owed pass below reads it
+- [ ] Repeated bare TODO prefixes still monopolize the bus lock
+  - P2, performance pass at `4e56c0ff7`, `scripts/todo_fence.py:177-178`
+  - Recommendation: Bound filename matching in both successor alternatives or tokenize declarations in a single linear scan. Add a regression covering repeated bare TODO prefixes without a .md suffix.
+  - Fix landed in section 38 (`72579c319`), unreviewed until the owed pass below reads it: every repeat in the successor pattern is bounded (test_a_successor_line_of_unclosed_brackets_is_read_in_linear_time)
 
 ---
 ## 60. Review follow-up: Shadow report: bounded line alignment
@@ -3279,6 +3309,8 @@ Section 31 (Shadow report: bounded line alignment) stopped its review chain (the
 
 ## 61. The lane system is removed: main builds everything
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** main builds faster with nothing interrupting it, and the lane machinery stops costing sessions, reviews and landings.
 
@@ -3298,7 +3330,7 @@ Operator decision 2026-12-16 (`todo/answers.md` Q160), superseding the three int
   - Closed Deferred citing this section, here and in TODO-14; sections 41, 42, 44, 52, 56 and 59 stay open for findings in code that stays. The worker-hosts plan keeps only what runs suites.
 - [ ] Main finishes the review: a round over the fixes after `d7ae37c64` (`run-common.sh`, `run.sh`, `heartbeat.sh`, `run-desktop.sh`, `watcher.sh`), then performance and completion
   - Six rounds ran on 2026-12-16; the sixth one's three findings are fixed and tested, not yet read by Astra. Leave `REVIEW_BASE` unset.
-- [ ] Main drops the last lane stash and removes `../impossible-os-lane-17`
+- [x] Main drops the last lane stash and removes `../impossible-os-lane-17` (2026-12-22; its review records are in `~/backups/impossible-os-lane-17-records-20261222`)
   - The stash is `lane5 D08 T12 section 6 tested timer fixes` (`97e3f2baa`), kept in `~/backups/impossible-os-lane-branches-20261216.bundle`.
   - The worktree goes when no session is open in it and it holds nothing that is not on main.
 

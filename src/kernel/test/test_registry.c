@@ -1608,7 +1608,9 @@ static void test_registry_string_ends(void)
             __builtin_memset(got, 'x', 6);
             wrong += RegGetValue(k, NULL, "V", RRF_RT_REG_SZ, &type, room ? got : NULL, &size) !=
                          (room == 0 || room >= 4u ? ERROR_SUCCESS : ERROR_MORE_DATA) ||
-                     type != REG_SZ || size != 4u || __builtin_memcmp(got, room >= 4u ? "ABC\0xx" : "xxxxxx", 6) != 0;
+                     type != REG_SZ || size != 4u || got[4] != 'x' || got[5] != 'x' ||
+                     (room == 0 ? got[0] != 'x' : room >= 4u ? __builtin_memcmp(got, "ABC", 4) != 0 : got[0] != 0) ||
+                     (room < 4u && got[room] != 'x');
         }
         TEST_ASSERT_EQ(wrong, 0u, "expanded it has one type and one size");
     }
@@ -1718,7 +1720,7 @@ static void test_registry_whole_strings(void)
                    "a buffer of no size is refused");
     size = sizeof(big);
     TEST_ASSERT_EQ(RegGetValue(k, NULL, "Grows", RRF_RT_REG_SZ | RRF_NOEXPAND, &type, NULL, &size),
-                   ERROR_FILE_NOT_FOUND, "but is no plain string unless it is expanded");
+                   ERROR_UNSUPPORTED_TYPE, "but is no plain string unless it is expanded");
     (void)RegDeleteValue(e, "RsFull");
     TEST_ASSERT_EQ(reg_expand_sz("%RsSixty%", big, 60u), 0u, "an expansion that does not fit is none");
     TEST_ASSERT_EQ(reg_expand_sz("%RsSixty%", big, 61u), 61u, "and one that does is its length");
@@ -1875,6 +1877,36 @@ static uint32_t hive_test_deep_payload(uint8_t *buf, uint32_t child_keys)
     }
 
     return pos;
+}
+
+/* The names of a hive file are sorted to find doubles: no order of them is a slow one. */
+static void test_registry_hive_hash_sort(void)
+{
+    static uint64_t hash[1024];
+    uint64_t steps;
+    uint32_t order, i, wrong;
+
+    for (order = 0; order < 4u; order++) {
+        for (i = 0; i < 1024u; i++)
+            hash[i] = order == 0 ? i : order == 1u ? 1023u - i : order == 2u ? i % 7u : i * 0x9E3779B97F4A7C15ULL;
+        steps = hive_sort_hashes(hash, 1024u);
+        for (i = 1, wrong = 0; i < 1024u; i++)
+            wrong += hash[i] < hash[i - 1u];
+        TEST_ASSERT_EQ(wrong, 0u, "sorted, smallest first");
+        TEST_ASSERT(steps <= 1024u * 11u, "in at most the depth of the heap for each");
+    }
+    TEST_ASSERT_EQ(hive_sort_hashes(hash, 0), 0u, "nothing to sort");
+    TEST_ASSERT_EQ(hive_sort_hashes(hash, 1u), 0u, "nor in one");
+}
+
+/* Only a boot that can run the kernel tests keeps its settings in memory. */
+static void test_registry_boot_in_memory(void)
+{
+    TEST_ASSERT_EQ(registry_boot_in_memory(1, 1, 0), 1, "an image with the tests, test=1");
+    TEST_ASSERT_EQ(registry_boot_in_memory(1, 0, 1), 1, "debug=1 runs them too");
+    TEST_ASSERT_EQ(registry_boot_in_memory(1, 0, 0), 0, "an ordinary boot keeps settings");
+    TEST_ASSERT_EQ(registry_boot_in_memory(0, 0, 1), 0, "so does debug=1 in an image without tests");
+    TEST_ASSERT_EQ(registry_boot_in_memory(0, 1, 0), 0, "and test=1");
 }
 
 static void test_registry_hive_payload_validation(void)
@@ -2162,8 +2194,327 @@ static void test_registry_delete_marks_hive_dirty(void)
         (void)registry_test_hive_wire(0);
 }
 
+/* Filling in the defaults leaves what is there alone, a value of another type
+ * too, and stores no heap limit nobody asked for. */
+static void test_registry_defaults_fill_gaps(void)
+{
+    HKEY theme = (HKEY)0, mem = (HKEY)0;
+    uint32_t dark = 0, was = 0, size;
+    int limit;
+
+    (void)RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Theme", 0, (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
+                         &theme, (uint32_t *)0);
+    (void)RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Memory", 0, (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
+                         &mem, (uint32_t *)0);
+    TEST_ASSERT_EQ(RegGetDword(theme, "DarkMode", &was), ERROR_SUCCESS, "the theme has a default");
+    limit = RegQueryValueEx(mem, "HeapMaxMiB", (uint32_t *)0, (uint32_t *)0, (uint8_t *)0, &size) == ERROR_SUCCESS;
+    TEST_ASSERT_EQ(RegSetDword(theme, "DarkMode", was ^ 1u), ERROR_SUCCESS, "which is changed");
+    TEST_ASSERT_EQ(RegSetDword(theme, "Font", 7u), ERROR_SUCCESS, "as is one to another type");
+    TEST_ASSERT_EQ(RegDeleteValue(theme, "FontSize"), ERROR_SUCCESS, "and one is gone");
+    registry_populate_defaults();
+    TEST_ASSERT(RegGetDword(theme, "DarkMode", &dark) == ERROR_SUCCESS && dark == (was ^ 1u), "the change stays");
+    TEST_ASSERT(RegGetDword(theme, "Font", &dark) == ERROR_SUCCESS && dark == 7u, "of whatever type");
+    TEST_ASSERT(RegGetDword(theme, "FontSize", &dark) == ERROR_SUCCESS && dark == 12u, "what is missing comes back");
+    TEST_ASSERT(limit || RegQueryValueEx(mem, "HeapMaxMiB", (uint32_t *)0, (uint32_t *)0, (uint8_t *)0, &size) ==
+                             ERROR_FILE_NOT_FOUND, "and no heap limit is stored");
+    (void)RegSetDword(theme, "DarkMode", was);
+    (void)RegSetString(theme, "Font", "Selawik");
+    RegCloseKey(theme);
+    RegCloseKey(mem);
+}
+
+/* Each boot has the number after the last one; and with no C: to save to, a
+ * flush says so. */
+static void test_registry_boot_number(void)
+{
+    uint32_t first = registry_count_boot();
+    HKEY key = (HKEY)0;
+    int was;
+
+    TEST_ASSERT(first != 0u && registry_count_boot() == first + 1u, "the next boot's number is one more");
+    TEST_ASSERT_EQ(RegOpenKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM", 0, KEY_READ, &key), ERROR_SUCCESS, "a saved key");
+    was = registry_test_hives_unavailable_swap(1);
+    TEST_ASSERT_EQ(RegFlushKey(key), ERROR_NOT_READY, "is not reported saved with no volume");
+    TEST_ASSERT_EQ(ssdt_dispatch(SSDT_NtFlushKey, (uint64_t)(uintptr_t)key, 0, 0, 0, 0, 0), STATUS_DEVICE_NOT_READY,
+                   "nor by the system call");
+    (void)registry_test_hives_unavailable_swap(was);
+    RegCloseKey(key);
+}
+
+/* ---- Values that belong together ---- */
+
+#define TG_KEY "Software\\Together"
+
+static uint32_t s_tg_names, s_tg_sets, s_tg_named;
+
+static void tg_heard(const char *key_path, uint32_t change_type, const char *value_name, void *ctx)
+{
+    (void)key_path; (void)ctx;
+    s_tg_names += change_type == REG_NOTIFY_CHANGE_NAME;
+    s_tg_sets += change_type == REG_NOTIFY_CHANGE_LAST_SET;
+    s_tg_named += value_name != NULL;
+}
+
+/* How many of the values A and B of `at` are there. */
+static uint32_t tg_count(const char *at)
+{
+    reg_get_t got[2] = { { .name = "A", .flags = RRF_RT_ANY }, { .name = "B", .flags = RRF_RT_ANY } };
+
+    if (reg_get_values(HKEY_LOCAL_MACHINE, at, got, 2u) != ERROR_SUCCESS)
+        return 0;
+    return (uint32_t)(got[0].rc == ERROR_SUCCESS) + (uint32_t)(got[1].rc == ERROR_SUCCESS);
+}
+
+/* Refused for want of room, a batch leaves the slots, the values and its watchers alone. */
+static long tg_put_in(HKEY k, const char *subkey, const reg_put_t *put, uint32_t n, uint32_t keys, uint32_t values)
+{
+    uint32_t had_keys = registry_test_key_pool_swap(REG_KEY_POOL_SIZE - keys);
+    uint32_t had_values = registry_test_value_pool_swap(REG_VALUE_POOL_SIZE - values);
+    uint32_t heard = s_tg_names + s_tg_sets;
+    long rc = reg_put_values(k, subkey, put, n);
+
+    values -= REG_VALUE_POOL_SIZE - registry_test_value_pool_swap(had_values);
+    keys -= REG_KEY_POOL_SIZE - registry_test_key_pool_swap(had_keys);
+    if (rc != ERROR_SUCCESS)
+        TEST_ASSERT(!keys && !values && s_tg_names + s_tg_sets == heard, "refused, it takes no slot and tells nobody");
+    return rc;
+}
+
+static void test_registry_put_values(void)
+{
+    uint32_t seven = 7;
+    reg_put_t put[3] = { reg_put_string("A", "one"), reg_put_dword("B", &seven), reg_put_string("C", NULL) };
+    static char big[REG_MAX_VALUE_SIZE + 1u];
+    static reg_get_t many[REG_GET_MAX + 1u];
+    char text[8] = "";
+    reg_get_t got[3] = { { .name = "a", .flags = RRF_RT_REG_SZ, .data = text, .size = sizeof(text) },
+                         { .name = "B", .flags = RRF_RT_REG_SZ },
+                         { .name = "C", .flags = RRF_RT_ANY } };
+    uint32_t number = 0;
+    reg_get_t mixed[3] = { { .name = "C", .rc = -1, .flags = RRF_RT_ANY },
+                           { .name = "A", .rc = -1, .flags = RRF_RT_REG_EXPAND_SZ },
+                           { .name = "B", .rc = -1, .flags = RRF_RT_ANY, .data = &number, .size = sizeof(number) } };
+    HKEY k = (HKEY)0;
+    uint64_t id;
+
+    (void)RegDeleteTree(HKEY_LOCAL_MACHINE, TG_KEY);
+    (void)RegCreateKeyEx(HKEY_LOCAL_MACHINE, TG_KEY, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    id = reg_notify_register(k, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, 1, tg_heard, NULL, 0);
+    s_tg_names = s_tg_sets = s_tg_named = 0;
+
+    /* What is refused leaves no key, no value and nothing to hear. */
+    put[2] = reg_put_string("a", "two");
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 3u), ERROR_INVALID_PARAMETER, "one name twice, in any case");
+    put[2] = (reg_put_t){ .name = "C", .type = REG_BINARY, .data = big, .size = REG_MAX_VALUE_SIZE + 1u };
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 3u), ERROR_INVALID_PARAMETER, "a last value that is too large");
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 0u), ERROR_INVALID_PARAMETER, "none at all");
+    TEST_ASSERT_EQ(tg_put_in(k, "New", put, 2u, 4u, 1u), ERROR_OUTOFMEMORY, "room for one value of two");
+    TEST_ASSERT_EQ(tg_put_in(k, "New", put, 2u, 0, 4u), ERROR_OUTOFMEMORY, "no room for the key");
+    TEST_ASSERT(RegOpenKeyEx(k, "New", 0, KEY_READ, &(HKEY){ 0 }) != ERROR_SUCCESS, "and the key was not made");
+    TEST_ASSERT_EQ(s_tg_names + s_tg_sets, 0u, "nobody heard of it");
+
+    put[2] = reg_put_string("C", NULL);
+    TEST_ASSERT_EQ(reg_put_values(k, "Gone", &put[2], 1u), ERROR_SUCCESS, "a value taken out of no key");
+    TEST_ASSERT(RegOpenKeyEx(k, "Gone", 0, KEY_READ, &(HKEY){ 0 }) != ERROR_SUCCESS, "which makes none");
+
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 3u), ERROR_SUCCESS, "a key made with its values");
+    TEST_ASSERT_EQ(tg_count(TG_KEY "\\New"), 2u, "both are there");
+    TEST_ASSERT(s_tg_names == 1u && s_tg_sets == 1u && s_tg_named == 0, "heard of once a kind, no value named");
+    TEST_ASSERT_EQ(reg_get_values(k, "New", got, 3u), ERROR_SUCCESS, "read in one step");
+    TEST_ASSERT_EQ(reg_get_values(k, "New", many, REG_GET_MAX), ERROR_SUCCESS, "as many as there may be");
+    TEST_ASSERT_EQ(reg_get_values(k, "New", many, REG_GET_MAX + 1u), ERROR_INVALID_PARAMETER, "and no more");
+    TEST_ASSERT(got[0].rc == ERROR_SUCCESS && got[0].size == 4u && strcmp(text, "one") == 0, "the first is given");
+    TEST_ASSERT(got[1].rc == ERROR_UNSUPPORTED_TYPE && got[2].rc == ERROR_FILE_NOT_FOUND,
+                "one of another type and one that is not there each say so");
+    TEST_ASSERT(reg_get_values(k, "New", mixed, 3u) == ERROR_SUCCESS && mixed[0].rc == ERROR_FILE_NOT_FOUND &&
+                    mixed[1].rc == ERROR_INVALID_PARAMETER, "and so does one asked for wrongly");
+    TEST_ASSERT(mixed[2].rc == ERROR_SUCCESS && mixed[2].type == REG_DWORD && mixed[2].size == 4u && number == 7u,
+                "the one after it is given");
+
+    /* Values there already take no room, and one of them goes. */
+    put[0] = reg_put_string("A", "six");
+    put[1] = reg_put_string("b", NULL);
+    put[2] = reg_put_string("D", "new");
+    TEST_ASSERT_EQ(tg_put_in(k, "New", put, 3u, 0, 0), ERROR_OUTOFMEMORY, "one that is new has no room");
+    got[0].size = sizeof(text);
+    TEST_ASSERT(tg_count(TG_KEY "\\New") == 2u && reg_get_values(k, "New", got, 1u) == ERROR_SUCCESS &&
+                    strcmp(text, "one") == 0, "and the two before it are as they were");
+    TEST_ASSERT_EQ(tg_put_in(k, "New", put, 2u, 0, 0), ERROR_SUCCESS, "one written over and one taken out");
+    got[0].size = sizeof(text);
+    TEST_ASSERT(tg_count(TG_KEY "\\New") == 1u && reg_get_values(k, "New", got, 1u) == ERROR_SUCCESS &&
+                    strcmp(text, "six") == 0, "as asked");
+    TEST_ASSERT(s_tg_names == 1u && s_tg_sets == 2u, "heard of as one change");
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 1u), ERROR_SUCCESS, "a single one");
+    TEST_ASSERT_EQ(s_tg_named, 1u, "is named");
+
+    (void)RegUnregisterNotify(id);
+    (void)RegCloseKey(k);
+    (void)RegOpenKeyEx(HKEY_LOCAL_MACHINE, TG_KEY, 0, KEY_READ, &k);
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 1u), ERROR_ACCESS_DENIED, "a handle that may only read");
+    (void)RegCloseKey(k);
+    (void)RegOpenKeyEx(HKEY_LOCAL_MACHINE, TG_KEY, 0, KEY_SET_VALUE, &k);
+    TEST_ASSERT_EQ(reg_put_values(k, "Other", put, 1u), ERROR_ACCESS_DENIED, "one that may make no keys");
+    TEST_ASSERT_EQ(reg_put_values(k, "New", put, 1u), ERROR_SUCCESS, "it may write where there is a key");
+    (void)RegCloseKey(k);
+    (void)RegDeleteTree(HKEY_LOCAL_MACHINE, TG_KEY);
+}
+
+static void test_registry_snapshot_values(void)
+{
+    static _Alignas(8) uint8_t buf[256];
+    const reg_source_t from[3] = { { HKEY_LOCAL_MACHINE, TG_KEY }, { HKEY_LOCAL_MACHINE, TG_KEY "\\None" },
+                                   { HKEY_LOCAL_MACHINE, TG_KEY "\\Sub" } };
+    const reg_put_t one[1] = { { .name = "A", .type = REG_SZ, .data = "xy", .size = 2u } };
+    reg_source_t many[REG_SNAPSHOT_MAX + 1u];
+    uint32_t seven = 7, need = 0, again = 0, room, i, wrong = 0;
+    const reg_put_t two[1] = { reg_put_dword("Bee", &seven) };
+    const reg_record_t *r = (const reg_record_t *)buf;
+
+    (void)reg_put_values(HKEY_LOCAL_MACHINE, TG_KEY, one, 1u);
+    (void)reg_put_values(HKEY_LOCAL_MACHINE, TG_KEY "\\Sub", two, 1u);
+    TEST_ASSERT_EQ(reg_snapshot_values(from, 3u, NULL, 0, &need), ERROR_MORE_DATA, "no room");
+    TEST_ASSERT_EQ(need, 32u + 40u, "tells the size: 24 for a record, name and data with an end each, by eights");
+    for (room = 0; room < 72u; room++) {
+        __builtin_memset(buf, 'z', sizeof(buf));
+        wrong += reg_snapshot_values(from, 3u, buf, room, &again) != ERROR_MORE_DATA || again != 72u;
+        for (i = room < 32u ? 0 : 32u; i < sizeof(buf); i++)
+            wrong += buf[i] != 'z';
+    }
+    TEST_ASSERT_EQ(wrong, 0u, "with less it tells the same, and a record that does not fit whole is not begun");
+    for (i = 0; i <= REG_SNAPSHOT_MAX; i++)
+        many[i] = from[1];
+    TEST_ASSERT_EQ(reg_snapshot_values(many, REG_SNAPSHOT_MAX + 1u, buf, 0, &again), ERROR_INVALID_PARAMETER,
+                   "more keys than one call takes");
+    TEST_ASSERT_EQ(reg_snapshot_values(from, 3u, buf, need, &again), ERROR_SUCCESS, "and that much is enough");
+    TEST_ASSERT(r->source == 0 && r->type == REG_SZ && r->name_len == 1u && r->size == 2u &&
+                    strcmp(reg_record_name(r), "A") == 0 && strcmp((const char *)reg_record_data(r), "xy") == 0,
+                "a string stored with no end has one after it");
+    r = (const reg_record_t *)(buf + r->length);
+    TEST_ASSERT(r->source == 2u && r->type == REG_DWORD && r->size == 4u && strcmp(reg_record_name(r), "Bee") == 0 &&
+                    __builtin_memcmp(reg_record_data(r), &seven, 4) == 0 &&
+                    (const uint8_t *)r + r->length == buf + need,
+                "a key that is not there has none, and the next one's follow");
+    (void)RegDeleteTree(HKEY_LOCAL_MACHINE, TG_KEY);
+}
+
+/* Frames for the pools, from an allocator that has `left` runs. */
+static uint32_t s_frames_left, s_frames_given, s_frames_back;
+
+static void *frames_alloc(uint64_t bytes, uintptr_t *phys, uint64_t *pages)
+{
+    if (s_frames_left == 0)
+        return NULL;
+    s_frames_left--;
+    s_frames_given++;
+    *phys = 0x1000u * s_frames_given;
+    *pages = bytes;
+    return &s_frames_given;
+}
+
+static uint64_t frames_back(uintptr_t phys, uint64_t pages)
+{
+    s_frames_back += phys == 0x1000u && pages == 10u;
+    return pages;
+}
+
+static void test_registry_make_pools(void)
+{
+    reg_pools_t pools;
+    uint32_t left;
+
+    for (left = 0; left < 2u; left++) {
+        s_frames_left = left;
+        s_frames_given = s_frames_back = 0;
+        pools.keys = pools.values = &pools;
+        TEST_ASSERT_EQ(registry_make_pools(&pools, 10u, 20u, frames_alloc, frames_back), 0, "not both: neither");
+        TEST_ASSERT_EQ(s_frames_back, left, "the first one's frames are given back");
+        TEST_ASSERT(!pools.keys && !pools.values && !pools.keys_phys && !pools.keys_pages, "and nothing is told");
+    }
+    s_frames_left = 2;
+    s_frames_given = s_frames_back = 0;
+    TEST_ASSERT_EQ(registry_make_pools(&pools, 10u, 20u, frames_alloc, frames_back), 1, "both");
+    TEST_ASSERT(pools.keys_phys == 0x1000u && pools.keys_pages == 10u && pools.values_phys == 0x2000u &&
+                    pools.values_pages == 20u && s_frames_back == 0, "each with its own frames");
+}
+
+/* One value's record in one room: 1 when it is what the caller was promised. `size` is
+ * that of the whole record. */
+static int record_is(HKEY k, int enumerate, uint32_t info, const char *name, const uint8_t *data, uint32_t n,
+                     uint32_t room)
+{
+    static uint8_t buf[20u + REG_MAX_VALUE_NAME + REG_MAX_VALUE_SIZE + 8u];
+    const KEY_VALUE_BASIC_INFORMATION *basic = (const KEY_VALUE_BASIC_INFORMATION *)buf;
+    const KEY_VALUE_FULL_INFORMATION *full = (const KEY_VALUE_FULL_INFORMATION *)buf;
+    const KEY_VALUE_PARTIAL_INFORMATION *part = (const KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    uint32_t len = (uint32_t)strlen(name), told = 0;
+    uint32_t size = info == KeyValueBasicInformation ? 12u + len : info == KeyValueFullInformation ? 20u + len + n
+                                                                                                     : 12u + n;
+    UNICODE_STRING us = { .Length = (uint16_t)len, .MaximumLength = (uint16_t)(len + 1u),
+                          .Buffer = (uint16_t *)(uintptr_t)name };
+    NTSTATUS st;
+
+    if (room >= 10000u)
+        room = size + room - 10001u;        /* 10000: one short; 10001: exact; 10002: one more */
+    __builtin_memset(buf, 'z', sizeof(buf));
+    st = ssdt_dispatch(enumerate ? SSDT_NtEnumerateValueKey : SSDT_NtQueryValueKey, (uint64_t)(uintptr_t)k,
+                       enumerate ? 0 : (uint64_t)(uintptr_t)&us, info, room ? (uint64_t)(uintptr_t)buf : 0, room,
+                       (uint64_t)(uintptr_t)&told);
+    if (told != size)
+        return 0;
+    if (room < size)
+        return st == STATUS_BUFFER_TOO_SMALL && buf[0] == 'z';
+    if (st != STATUS_SUCCESS || buf[size] != 'z' || basic->TitleIndex != 0 || basic->Type != REG_BINARY)
+        return 0;
+    if (info == KeyValueBasicInformation)
+        return basic->NameLength == len && __builtin_memcmp(basic->Name, name, len) == 0;
+    if (info == KeyValuePartialInformation)
+        return part->DataLength == n && __builtin_memcmp(part->Data, data, n) == 0;
+    return full->NameLength == len && __builtin_memcmp(full->Name, name, len) == 0 && full->DataLength == n &&
+           full->DataOffset == 20u + len && __builtin_memcmp(buf + full->DataOffset, data, n) == 0;
+}
+
+/* A value's record, for both calls, in every class and many rooms: the length told is
+ * that of the whole record, and it is given when it fits. */
+static void test_nt_value_record_rooms(void)
+{
+    static char name[REG_MAX_VALUE_NAME + 1u];
+    static uint8_t data[REG_MAX_VALUE_SIZE];
+    static const uint32_t names[3] = { 0, 4u, REG_MAX_VALUE_NAME }, sizes[3] = { 0, 6u, REG_MAX_VALUE_SIZE };
+    static const uint32_t rooms[] = { 0, 1u, 11u, 12u, 13u, 19u, 20u, 21u, 10000u, 10001u, 10002u };
+    uint32_t at, info, room, i, wrong[3] = { 0 };
+    HKEY k = (HKEY)0;
+
+    for (i = 0; i < sizeof(data); i++)
+        data[i] = (uint8_t)(i * 7u + i / 256u);
+    (void)RegCreateKeyEx(HKEY_LOCAL_MACHINE, TG_KEY, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    for (at = 0; at < 9u; at++) {
+        uint32_t n = sizes[at % 3u];
+
+        __builtin_memset(name, 'n', names[at / 3u]);
+        name[names[at / 3u]] = '\0';
+        TEST_ASSERT_EQ(RegSetValueEx(k, name, 0, REG_BINARY, data, n), ERROR_SUCCESS, "a value");
+        for (info = 0; info < 3u; info++)
+            for (room = 0; room < sizeof(rooms) / sizeof(rooms[0]); room++)
+                for (i = 0; i < 2u; i++)
+                    wrong[info] += !record_is(k, (int)i, info, name, data, n, rooms[room]);
+        if (at % 3u == 2u)
+            (void)RegDeleteValue(k, name);
+    }
+    TEST_ASSERT_EQ(wrong[KeyValueBasicInformation], 0u, "its name");
+    TEST_ASSERT_EQ(wrong[KeyValueFullInformation], 0u, "its name and data");
+    TEST_ASSERT_EQ(wrong[KeyValuePartialInformation], 0u, "its data");
+    (void)RegCloseKey(k);
+    (void)RegDeleteTree(HKEY_LOCAL_MACHINE, TG_KEY);
+}
+
 void test_register_registry(void)
 {
+    test_suite_register_cat("Registry: values put in one step", test_registry_put_values, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: a snapshot of several keys", test_registry_snapshot_values, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: both pools or neither", test_registry_make_pools, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: a value's record in every room", test_nt_value_record_rooms, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: defaults fill gaps", test_registry_defaults_fill_gaps, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: boot number", test_registry_boot_number, TEST_CAT_ABI);
     test_suite_register_cat("Registry: hive visitor failure stops the load",
                             test_registry_hive_visitor_failure, TEST_CAT_ABI);
     test_suite_register_cat("Registry: CopyTree", test_registry_copytree, TEST_CAT_ABI);
@@ -2211,6 +2562,8 @@ void test_register_registry(void)
     test_suite_register_cat("Registry: NtNotifyChangeKey pending", test_nt_notify_change_key_pending, TEST_CAT_ABI);
     test_suite_register_cat("Registry: NtUnloadKey invalid", test_nt_unload_key_invalid, TEST_CAT_ABI);
     test_suite_register_cat("Registry: advanced SSDT registered", test_nt_registry_advanced_registered, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: the names of a hive sort", test_registry_hive_hash_sort, TEST_CAT_ABI);
+    test_suite_register_cat("Registry: which boots keep settings", test_registry_boot_in_memory, TEST_CAT_ABI);
     test_suite_register_cat("Registry: hive payload validation", test_registry_hive_payload_validation, TEST_CAT_ABI);
     test_suite_register_cat("Registry: hive oversized value rejected",
                             test_registry_hive_payload_oversized_value,

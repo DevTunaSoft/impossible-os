@@ -11,6 +11,7 @@
 #include "kernel/boot_timing.h"
 #include "kernel/drivers/lapic.h"
 #include "kernel/drivers/hpet.h"
+#include "kernel/timer.h"
 #include "kernel/acpi.h"
 #include "kernel/smp.h"
 #include "kernel/klog.h"
@@ -37,6 +38,7 @@ struct mono_desc {
 };
 static struct mono_desc s_desc[MONO_SRC_PMTMR + 1];
 static uint8_t  s_src_avail[MONO_SRC_PMTMR + 1];   /* 1 if entry initialized */
+static uint8_t  s_src_stopped[MONO_SRC_PMTMR + 1]; /* 1 once it was seen to stand still */
 static uint32_t s_active_src = MONO_SRC_NONE;      /* atomic active index */
 
 /* PMTMR 64-bit epoch (wrap extension); see mono_clock_pmtmr_advance() below.
@@ -68,18 +70,31 @@ static spinlock_t s_pmtmr_wlock = SPINLOCK_INIT;
  * mono_floor only writes when the candidate advances. Cacheline-isolated: hit by
  * every read while the ISR writes the PMTMR epoch above, so no false-sharing. */
 static uint64_t  s_mono_floor __attribute__((aligned(64)));
-/* HPET re-anchor: added to hpet_ns() so a demotion TO HPET continues from the
- * old source's value instead of HPET's native absolute counter. 0 until/unless
- * HPET becomes a demotion target (PMTMR/LAPIC re-anchor via their own epochs;
+/* HPET re-anchor: added to hpet_ns() so the clock, started on HPET or demoted to
+ * it, continues from the value before instead of HPET's native absolute counter.
+ * 0 until then (PMTMR/LAPIC re-anchor via their own epochs;
  * TSC is never a demotion target). Read coherently inside the HPET case, which a
  * reader only enters after acquire-loading s_active_src==HPET (published last in
- * mono_clock_demote, after this store). */
+ * mono_clock_init and mono_clock_demote, after this store). */
 static int64_t   s_hpet_offset_ns;
 /* Serializes concurrent demotions AND makes the anchor-sample -> re-anchor ->
  * publish transition nonpreemptible (taken irqsave): otherwise a PASSIVE demoter
  * preempted between re-anchor and publish would let the target advance, so the
  * first post-publish reader leaps forward by the delay. */
 static spinlock_t s_demote_lock = SPINLOCK_INIT;
+
+static uint64_t mono_raw_ns(uint32_t s);
+static void mono_source_reanchor(uint32_t to_src, uint64_t anchor_ns);
+
+#ifdef KERNEL_TESTS
+/* How far the clock stood behind its floor when it started: it would have
+ * stood still for that long. */
+static uint64_t s_test_start_gap;
+uint64_t mono_clock_test_start_gap(void)
+{
+    return s_test_start_gap;
+}
+#endif
 
 static uint64_t mono_floor(uint64_t cand)
 {
@@ -185,26 +200,75 @@ uint64_t mono_tsc_hz(void)
      * alike. Same gate rdtsc_ns() uses, for the same reason. */
     if (__atomic_load_n(&s_active_src, __ATOMIC_ACQUIRE) != MONO_SRC_TSC)
         return 0;
-    if (!mono_source_qualify(MONO_SRC_TSC))
+    /* Refused, and not replaced yet: the clock looks for another source first. */
+    if (mono_clock_source_stopped(MONO_SRC_TSC) || !mono_source_qualify(MONO_SRC_TSC))
         return 0;
     return s_desc[MONO_SRC_TSC].freq_hz;
 }
 
-void mono_clock_init(void)
+static int mono_source_usable(uint32_t src);
+
+uint32_t mono_clock_pick(void)
 {
     static const uint32_t k_priority[] = {
         MONO_SRC_TSC, MONO_SRC_HPET, MONO_SRC_PMTMR, MONO_SRC_LAPIC
     };
-    uint32_t chosen = MONO_SRC_NONE;
     uint32_t i;
+
+    for (i = 0; i < sizeof(k_priority) / sizeof(k_priority[0]); i++)
+        if (mono_source_usable(k_priority[i]))
+            return k_priority[i];
+    return MONO_SRC_NONE;
+}
+
+static uint32_t mono_tsc_low(void)
+{
+    return (uint32_t)mono_tsc_raw();
+}
+
+int mono_clock_hpet_sync(void)
+{
+    if (mono_clock_source_stopped(MONO_SRC_HPET))
+        return 0;
+    hpet_sync();
+    return 1;
+}
+
+static uint32_t mono_hpet_low(void)
+{
+    return (uint32_t)hpet_device_count(0);
+}
+
+void mono_clock_check_counter(uint32_t src, uint32_t (*read)(void))
+{
+    if (!mono_clock_source_stopped(src) && !counter_advances(read))
+        mono_clock_refuse(src);
+}
+
+void mono_clock_check_counters(void)
+{
+    mono_clock_check_counter(MONO_SRC_TSC, mono_tsc_low);
+    if (hpet_available())
+        mono_clock_check_counter(MONO_SRC_HPET, mono_hpet_low);
+    if (acpi_get_pmtimer_port() != 0)
+        mono_clock_check_counter(MONO_SRC_PMTMR, acpi_pmtimer_read_value);
+}
+
+void mono_clock_init(void)
+{
+    extern uint32_t system_get_freq(void);
+    extern uint64_t uptime_ns(void);
+    uint32_t tick_hz = system_get_freq();
+    /* Before the tick epoch starts, which begins at 0 on a PIT tick. */
+    uint64_t elapsed = mono_floor(uptime_ns());
+    uint32_t chosen;
 
     /* Seed the tick-fallback epoch with the live tick frequency: the
      * fallback reader uses ONLY snapshot state (an epoch paired with a
      * live frequency sample would race a resolution change) */
-    {
-        extern uint32_t system_get_freq(void);
-        mono_clock_tick_rebase(system_get_freq());
-    }
+    mono_clock_tick_rebase(tick_hz);
+
+    mono_clock_check_counters();
 
     /* Probe EVERY source and record its immutable descriptor, so the watchdog
      * has a ready-qualified demotion target -- the active source is selected by
@@ -231,16 +295,13 @@ void mono_clock_init(void)
      * fully initialize the epoch snapshot under the seqlock + a release fence
      * BEFORE s_active_src is published below, so a concurrent ISR/AP reader
      * never observes a BSS-zero epoch. */
-    if (acpi_get_pmtimer_port() != 0) {
-        extern uint64_t uptime_ns(void);
-        uint64_t base_ns = uptime_ns();
+    if (acpi_get_pmtimer_port() != 0 && !mono_clock_source_stopped(MONO_SRC_PMTMR)) {
         uint32_t mask = acpi_pmtimer_is_32bit() ? 0xFFFFFFFFu : PMTMR_24BIT_MASK;
         seqlock_write_lock(&s_pmtmr_lock);
         s_pmtmr_mask     = mask;
-        s_pmtmr_epoch_ns = base_ns;
+        s_pmtmr_epoch_ns = elapsed;
         s_pmtmr_last_raw = acpi_pmtimer_read_value() & mask;
         seqlock_write_unlock(&s_pmtmr_lock);
-        __atomic_store_n(&s_mono_floor, base_ns, __ATOMIC_RELAXED);
         mono_desc_set(MONO_SRC_PMTMR, PMTMR_FREQ_HZ, 1000000000ULL, PMTMR_FREQ_HZ);
     }
 
@@ -252,18 +313,24 @@ void mono_clock_init(void)
                           1000000ULL, (uint64_t)ticks_per_ms);
     }
 
-    /* Select the highest-priority source that qualifies. */
-    for (i = 0; i < sizeof(k_priority) / sizeof(k_priority[0]); i++) {
-        if (mono_source_qualify(k_priority[i])) {
-            chosen = k_priority[i];
-            break;
-        }
-    }
-
+    chosen = mono_clock_pick();
     if (chosen == MONO_SRC_NONE) {
         klog(LOG_WARN, "time", "Monotonic clock: no source available");
         return;
     }
+
+    /* The HPET counts from when it was enabled and the tick epoch starts here, so
+     * they too go on from the time already elapsed: behind the floor the clock
+     * would stand still until they caught up, and every wait on it would end early. */
+    if (chosen == MONO_SRC_HPET || chosen == MONO_SRC_LAPIC)
+        mono_source_reanchor(chosen, elapsed);
+#ifdef KERNEL_TESTS
+    {
+        uint64_t raw = mono_raw_ns(chosen), at = __atomic_load_n(&s_mono_floor, __ATOMIC_RELAXED);
+
+        s_test_start_gap = raw < at ? at - raw : 0;
+    }
+#endif
 
     /* A release fence pairs the fully-seeded descriptors + PMTMR epoch with the
      * acquire-load of s_active_src in mono_ns(): a reader that sees the chosen
@@ -285,8 +352,8 @@ void mono_clock_init(void)
              s_pmtmr_mask == 0xFFFFFFFFu ? "32-bit" : "24-bit");
         break;
     case MONO_SRC_LAPIC:
-        klog(LOG_INFO, "time", "Monotonic clock: LAPIC (%u ticks/ms)",
-             (uint64_t)s_desc[MONO_SRC_LAPIC].den);
+        klog(LOG_INFO, "time", "Monotonic clock: the timer tick (%u Hz)",
+             (uint64_t)tick_hz);
         break;
     default:
         break;
@@ -438,7 +505,12 @@ void mono_clock_tick_rebase(uint32_t new_freq_hz)
  * Boot qualification judges a source once, by its rate. A source found
  * standing still later is marked here and not used again this boot, by the
  * clock or by a wait that reads the counter itself. */
-static uint8_t s_src_stopped[MONO_SRC_PMTMR + 1];
+
+void mono_clock_refuse(uint32_t src)
+{
+    if (src != MONO_SRC_NONE && src <= MONO_SRC_PMTMR)
+        __atomic_store_n(&s_src_stopped[src], 1u, __ATOMIC_RELEASE);
+}
 
 int mono_clock_source_stopped(uint32_t src)
 {
@@ -515,12 +587,15 @@ static void mono_pmtmr_bank(void)
 void mono_clock_pmtmr_advance(void)
 {
     static uint32_t s_skip;
+    int src = __atomic_load_n(&s_active_src, __ATOMIC_ACQUIRE);
 
-    if (__atomic_load_n(&s_active_src, __ATOMIC_ACQUIRE) != MONO_SRC_PMTMR)
-        return;
-    if (++s_skip < PMTMR_ADVANCE_TICKS)
+    /* The tick reads an HPET that is the clock itself, which keeps its wraps counted. */
+    if (src == MONO_SRC_HPET || ++s_skip < PMTMR_ADVANCE_TICKS)
         return;
     s_skip = 0;
+    (void)mono_clock_hpet_sync();
+    if (src != MONO_SRC_PMTMR)
+        return;
     mono_pmtmr_bank();
 }
 
@@ -531,7 +606,9 @@ void mono_clock_pmtmr_sync(void)
      * quiesce, so bank right before masking and right after unmasking. A
      * sub-wrap (<~4.7 s 24-bit) quiesce window is then captured in one masked
      * delta and loses no wraps; the mono-wide floor blocks any backward step for
-     * a pathological longer quiesce. No-op unless PMTMR is the active source. */
+     * a pathological longer quiesce. No-op unless PMTMR is the active source or
+     * the HPET counts 32 bits. */
+    (void)mono_clock_hpet_sync();
     if (__atomic_load_n(&s_active_src, __ATOMIC_ACQUIRE) != MONO_SRC_PMTMR)
         return;
     mono_pmtmr_bank();
@@ -568,8 +645,8 @@ static uint64_t mono_raw_ns(uint32_t s)
     }
 
     case MONO_SRC_HPET:
-        /* hpet_ns() is HPET's native absolute counter; the offset (0 unless HPET
-         * is a demotion target) re-bases it onto the old source's value. */
+        /* hpet_ns() is HPET's native absolute counter; the offset re-bases
+         * it onto the time before it was the source, at init or a demotion. */
         return hpet_ns() +
                (uint64_t)__atomic_load_n(&s_hpet_offset_ns, __ATOMIC_ACQUIRE);
 
@@ -800,7 +877,7 @@ void mono_clock_demote(uint32_t from_src, uint32_t to_src, uint32_t drift_ppm)
  * interrupt does not depend on the source, so it is what notices. Only the BSP
  * ticks, so the state below has one writer. */
 #define MONO_STALL_CHECK_TICKS PMTMR_ADVANCE_TICKS
-#define MONO_STALL_STRIKES     2u   /* checks in a row that found it where it was */
+#define MONO_STALL_STRIKES     2u   /* checks in a row that found it no further */
 
 /* What replaced a stopped source, for the watchdog job to log: the serial
  * port is too slow for the timer interrupt. */
@@ -814,7 +891,7 @@ static int mono_source_moves(uint32_t src)
     if (src == MONO_SRC_LAPIC)
         return 1;                   /* the tick this is called from */
     for (i = 0; i < 64u; i++)
-        if (mono_raw_ns(src) != first)
+        if (mono_raw_ns(src) > first)
             return 1;
     return 0;
 }
@@ -824,13 +901,13 @@ static void mono_source_replace(uint32_t src)
     static const uint32_t k_fallback[] = { MONO_SRC_HPET, MONO_SRC_PMTMR, MONO_SRC_LAPIC };
     uint32_t i, to;
 
-    __atomic_store_n(&s_src_stopped[src], 1u, __ATOMIC_RELEASE);
+    mono_clock_refuse(src);
     for (i = 0; i < sizeof(k_fallback) / sizeof(k_fallback[0]); i++) {
         to = k_fallback[i];
         if (!mono_source_usable(to))
             continue;
         if (!mono_source_moves(to)) {
-            __atomic_store_n(&s_src_stopped[to], 1u, __ATOMIC_RELEASE);
+            mono_clock_refuse(to);
             continue;
         }
         if (mono_clock_switch(src, to))
@@ -839,10 +916,26 @@ static void mono_source_replace(uint32_t src)
     }
 }
 
+/* Only a clock that gets further runs: mono_ns() never goes back, so one that
+ * swings between two values stands still for everyone who reads it. */
+int mono_stall_step(mono_stall_t *st, uint32_t src, uint64_t now)
+{
+    if (src != st->src || now > st->furthest) {
+        st->src = src;
+        st->furthest = now;
+        st->strikes = 0;
+        return 0;
+    }
+    if (++st->strikes < MONO_STALL_STRIKES)
+        return 0;
+    st->strikes = 0;
+    return 1;
+}
+
 void mono_clock_stall_check(void)
 {
-    static uint32_t s_ticks, s_strikes, s_src = MONO_SRC_NONE;
-    static uint64_t s_last;
+    static mono_stall_t s_stall;
+    static uint32_t s_ticks;
     uint32_t src;
     uint64_t now;
 
@@ -856,16 +949,8 @@ void mono_clock_stall_check(void)
      * check, on this CPU: what it banked says whether the counter moved,
      * without another slow read. */
     now = src == MONO_SRC_PMTMR ? __atomic_load_n(&s_pmtmr_epoch_ns, __ATOMIC_RELAXED) : mono_raw_ns(src);
-    if (src != s_src || now != s_last) {
-        s_src = src;
-        s_last = now;
-        s_strikes = 0;
-        return;
-    }
-    if (++s_strikes < MONO_STALL_STRIKES)
-        return;
-    s_strikes = 0;
-    mono_source_replace(src);
+    if (mono_stall_step(&s_stall, src, now))
+        mono_source_replace(src);
 }
 
 static void mono_log_stopped(void)
@@ -993,7 +1078,8 @@ void mono_clock_watchdog_init(void)
     if (__atomic_load_n(&s_active_src, __ATOMIC_ACQUIRE) == MONO_SRC_TSC &&
         mono_source_usable(MONO_SRC_HPET))
         klog(LOG_INFO, "time",
-             "clocksource watchdog: monitoring TSC against HPET reference");
+             "clocksource watchdog: %s TSC against HPET reference",
+             kworker_is_started() ? "monitoring" : "waits for the system worker to check");
 }
 
 #ifdef KERNEL_TESTS
@@ -1001,8 +1087,16 @@ uint32_t mono_clock_test_freeze(void)
 {
     uint32_t src = __atomic_load_n(&s_active_src, __ATOMIC_ACQUIRE);
 
-    s_test_frozen_at[src] = src == MONO_SRC_PMTMR ? mono_pmtmr_count() : mono_raw_ns(src);
+    uint64_t irqf;
+
+    /* No tick may bank a newer count than the one frozen: the next reader would see a full wrap. */
+    if (src != MONO_SRC_PMTMR)
+        s_test_frozen_at[src] = mono_raw_ns(src);
+    spin_lock_irqsave(&s_pmtmr_wlock, &irqf);
+    if (src == MONO_SRC_PMTMR)
+        s_test_frozen_at[src] = mono_pmtmr_count();
     (void)__atomic_fetch_or(&s_test_frozen, 1u << src, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&s_pmtmr_wlock, irqf);
     return src;
 }
 

@@ -22,6 +22,23 @@
  * measurement, and LAPIC calibration are complete (Phase 1). */
 void mono_clock_init(void);
 
+/* The best source that works now: TSC, HPET, PM timer, then the timer tick,
+ * whichever timer that is. */
+uint32_t mono_clock_pick(void);
+
+/* The one place that takes a clock out of use: the clock, its fallbacks, the
+ * calibration and every wait ask mono_clock_source_stopped(). */
+void mono_clock_refuse(uint32_t src);
+
+/* Mark the HPET and the PM timer stopped if they stand still, for the clock and
+ * for the waits that read them. Boot looks after the calibration, before any
+ * driver waits, and again when the clock starts. */
+void mono_clock_check_counters(void);
+void mono_clock_check_counter(uint32_t src, uint32_t (*read)(void));
+
+/* Keep the wraps of a 32-bit HPET counted. A refused one is not read: 0 then. */
+int mono_clock_hpet_sync(void);
+
 /* Read current monotonic time in nanoseconds since boot.
  * Never wraps for ~584 years. */
 uint64_t mono_ns(void);
@@ -64,9 +81,9 @@ void mono_clock_tick_rebase_partial(uint32_t new_freq_hz, uint64_t partial_ns,
  * counter mask, return the ns to add for the masked delta. */
 uint64_t mono_pmtmr_delta_ns(uint32_t last_raw, uint32_t now_raw, uint32_t mask);
 
-/* Advance the PMTMR 64-bit epoch from the latest raw counter sample. Call from
- * the timer ISR when the active source is PMTMR (cheap; one port read). No-op
- * for other sources. ISR-safe (seqlock writer, interrupts already off). */
+/* Count the wraps of the counters that have them: the PMTMR's while it is the
+ * active source (one port read), and a 32-bit HPET's always. Call from the
+ * timer ISR. ISR-safe (seqlock writer, interrupts already off). */
 void mono_clock_pmtmr_advance(void);
 
 /* Unconditionally bank the PMTMR epoch (no skip counter), for the tick-quiesce
@@ -176,6 +193,12 @@ uint32_t mono_drift_ppm(uint64_t ref_ns, uint64_t src_ns);
 /* Called by the timer interrupt: notices an active source that has stopped and
  * moves the clock to the next one that runs, from where it stood. */
 void mono_clock_stall_check(void);
+/* One look of it at `src`, which reads `now`: 1 = it no longer runs. Pure. */
+typedef struct mono_stall {
+    uint64_t furthest;
+    uint32_t src, strikes;          /* src 0 is MONO_SRC_NONE */
+} mono_stall_t;
+int mono_stall_step(mono_stall_t *st, uint32_t src, uint64_t now);
 
 /* Whether the clock found this source standing still: what a wait that reads
  * the counter itself asks first. */
@@ -186,6 +209,7 @@ int mono_clock_source_stopped(uint32_t src);
 uint32_t mono_clock_test_freeze(void);
 void mono_clock_test_mark_stopped(uint32_t src, int stopped);
 void mono_clock_test_thaw(uint32_t src);
+uint64_t mono_clock_test_start_gap(void);
 #endif
 
 /* Demote the active monotonic source from from_src to to_src at runtime (the

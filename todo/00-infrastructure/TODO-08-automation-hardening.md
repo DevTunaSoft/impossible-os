@@ -1248,6 +1248,8 @@ The gate's step-8 rule binds a staged source file to a test named for its basena
 
 ## 35. Cross-section review of a closed TODO file
 
+**Release:** later
+
 > **Spawned-by:** root
 
 Every review reads one section. Nothing reads a finished file as a whole, so a defect that only shows across sections (two sections each correct, wrong together) has no reviewer. `codex-review-todo` exists and is never scheduled.
@@ -1448,6 +1450,8 @@ Every CI job installs its toolchain with apt on each run. On 2026-11-11 nine Bui
 
 ## 42. The graph jobs run in a small pinned image
 
+**Release:** later
+
 > **Spawned-by:** §41 (review)
 > **User impact:** every push that touches `todo/` pulls the 4.5 GB build image twice for jobs that need only git, gh and Python; the `validate` job has a five-minute timeout, so a slow pull can turn a clean push red.
 
@@ -1634,6 +1638,8 @@ Section 32 made the guards read the command behind reserved words, case arms, su
 
 ## 60. Review receipts are written atomically
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** a torn receipt line can lose or misattribute a review pass; today the reader tolerates them instead of the writer preventing them.
 
@@ -1650,6 +1656,8 @@ Measured 2026-11-20: 0 of 6,422 manifest lines fail to parse, so the tolerant re
 
 ## 61. A P2 comes with a failing test
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** review chains run long on findings that are never reproduced (median 22 passes a section against 4 for a clean one; 224 of 746 round passes ended on P2).
 
@@ -1660,6 +1668,8 @@ Measured 2026-11-20: 0 of 6,422 manifest lines fail to parse, so the tolerant re
 **Test checkpoint:** the round prompt asks for Repro, Expect and Actual; a P2 without one still blocks the stamp.
 
 ## 62. Review depth per path
+
+**Release:** later
 
 > **Spawned-by:** root
 > **User impact:** the boot, kernel, userland and link paths are where a missed bug costs the most, and nothing in the pin says they always get the deepest review.
@@ -1676,6 +1686,8 @@ Operator decision 2026-11-21: every level blocks on every path, so this section 
 
 ## 64. Re-dispatched passes name the repair
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** a re-dispatched pass is not told what changed since the last one, so a defect in the repair is found only if the reviewer happens to look there.
 
@@ -1690,6 +1702,8 @@ Changed 2026-11-21 (operator): this section was "Re-dispatched passes review onl
 
 ## 65. Tools run in front of the review lenses
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** the reviewer spends passes on findings a linter, fuzzer or mutation test would report for free.
 
@@ -1699,6 +1713,8 @@ Changed 2026-11-21 (operator): this section was "Re-dispatched passes review onl
 **Test checkpoint:** a seeded lint finding appears in the round prompt.
 
 ## 66. Lens yield is measured
+
+**Release:** later
 
 > **Spawned-by:** root
 > **User impact:** lenses that never find a real defect still cost a pass each.
@@ -1712,6 +1728,8 @@ Changed 2026-11-21 (operator): this section was "Re-dispatched passes review onl
 **Test checkpoint:** `lens-yield.py` scores a fixture manifest correctly.
 
 ## 67. The push wait overlaps the next plan review
+
+**Release:** later
 
 **Needs:** attended
 
@@ -1728,6 +1746,8 @@ Changed 2026-11-21 (operator): this section was "Re-dispatched passes review onl
 
 ## 68. Coverage lint passes inside a worktree commit
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** every TODO or docs commit made from a linked worktree was refused by Checks 40 and 41, and the pre-commit hook clears `SKIP_LINT_*`, so no attended session beside the run could commit.
 
@@ -1740,6 +1760,8 @@ Built and Astra-reviewed 2026-11-21 in the GitHub session; the review-todo-secti
 
 
 ## 69. Review attempts are bound end to end
+
+**Release:** later
 
 > **Spawned-by:** section 35 (review)
 > **User impact:** the recorder now credits only a dispatcher's receipt (§35), but the steps around it still key on the newest row of a kind, on live files read at hook time, or on text in a transcript, so a review can still be credited to the wrong attempt or code.
@@ -1847,6 +1869,8 @@ Measured on commit `ac558184` (q35, OVMF 4M): 512 MB, 768 MB and 1 GiB halt with
 
 ## 73. The line tally counts the commit
 
+**Release:** later
+
 > **Spawned-by:** TODO-11 section 2 (review)
 > **User impact:** the line count in `COUNT.md` and on the README badge can include code nobody has committed.
 
@@ -1922,6 +1946,8 @@ Found by [TODO-11 §15](TODO-11-lanes-and-integration.md#15-single-transaction-l
 
 ## 83. A later commit stales only the passes whose files it changes
 
+**Release:** later
+
 > **Spawned-by:** section 77 (review)
 > **User impact:** two sections in flight on one tree cannot stamp independently: any code commit after a section's passes (another section's, in another file) counts as unread by them, so a clean round goes stale and its next round reviews the other section's code under this section's name.
 
@@ -1941,6 +1967,8 @@ Found while stamping [§77](#77-convergent-review-the-scope-shrinks-and-p3-no-lo
 
 ## 87. Every heartbeat probe is bounded by the tick
 
+**Release:** later
+
 > **Spawned-by:** TODO-12 section 6 (review)
 > **User impact:** a tmux server or git process that stops answering, or a slow supervisor, holds the heartbeat's tick, so the run is not checked, nudged or restarted until it answers.
 
@@ -1954,6 +1982,8 @@ Found while stamping [§77](#77-convergent-review-the-scope-shrinks-and-p3-no-lo
 **Test checkpoint:** with a tmux server that stops answering, and with a supervisor that hangs, a tick ends by its deadline, restarts nothing and logs the probe as unknown; `test_one_session_run.py` passes in both modes.
 
 ## 88. Runner start: agy session binding and deadline propagation
+
+**Release:** later
 
 > **Spawned-by:** section 82 (review)
 > **User impact:** a fresh Antigravity start whose session-start hook writes its conversation after the start commits can lose that conversation to a host crash, so boot opens a new one; and a lane command whose runner call ran out of time inside a session probe reads it as a failure, not a timeout.
@@ -1978,6 +2008,8 @@ Found while stamping [§77](#77-convergent-review-the-scope-shrinks-and-p3-no-lo
 **Test checkpoint:** an agy start with its hook delayed past both sessions commits only after the binding is on disk; a start on a stalled tmux server exits 124 and frees the lock; `test_one_session_run.py` passes in both modes.
 
 ## 89. The control-plane suites pass when run from inside the run
+
+**Release:** later
 
 > **Spawned-by:** root
 > **User impact:** a push from the Claude runner runs the runner suite from inside the run, where 76 lane and runner tests fail because `lanes.py` refuses "a running lane session cannot stop lanes": the run cannot push its own sections.
@@ -2042,6 +2074,8 @@ The first performance pass on [§47](#47-the-bash-safety-guards-read-commands-wi
 
 ## 96. A batched round reviews each section's own changes only
 
+**Release:** later
+
 > **Spawned-by:** root (watcher, 2026-12-03)
 > **User impact:** a section never closes because its review keeps finding and fixing defects in another section's code: on 2026-12-03 TODO-33 §18 and TODO-01 §23 spent their last rounds on the same IXFS truncate, shrink and snapshot findings, in code neither section owns.
 
@@ -2057,18 +2091,28 @@ The runner batches several sections' fixes into one commit per round, so every s
 
 ## 99. The push runs only the runner suites a change can reach
 
+**Release:** later
+
 > **Spawned-by:** root
 > **User impact:** with the worker lanes live, the whole runner suite runs past its 2400 s deadline (four of four main commits on 2026-12-08, no test failing); since `b7e7ea94d` (Q119) it runs at push instead of commit, so every control-plane push still waits about 40 minutes for suites the change cannot reach.
 
 `.githooks/pre-push` runs all of `scripts/overnight/tests/run-all.sh` for any change in `scripts/overnight/control-plane-manifest.txt` (`RUNNER_SUITE_AT_COMMIT=1` also runs it at commit). The tooling pack already runs only the nested suites a changed path can reach (`TEST_TOOLING_CHANGED_PATHS`); the runner suite has no such scope.
 
-- [ ] `run-all.sh` takes the pushed paths and runs only the suites whose imports or named files reach one of them, naming every skipped suite in its summary
-  - With the path list absent, empty or unreadable every suite runs, as now; CI passes none and keeps full coverage
-- [ ] A change to `run-all.sh`, `run_all.py`, `conftest.py` or the reach map itself runs every suite
-- [ ] Regression: a push touching only `scripts/mechanics.py` runs the mechanics, review-gate and review-spawn suites and skips the lane lifecycle suites; a push touching the reach map runs all
-- [ ] The push suite judges the pushed commit, not the working tree: it runs over an export of the pushed head, as the commit-time copy runs over the staged tree (`.githooks/lib/staged-tree.sh`)
+- [x] The push runs only the test files whose reach changed since they last passed, and names every other one in its summary
+  - `scripts/overnight/tests/reach.py` derives the reach from what a test names and imports; `RUN_ALL_RECEIPTS` names the receipts, and without them, or with an unreadable file, every test file runs
+  - A name put together at run time is not seen, so a receipt counts for 7 days only
+- [x] A change to `run-all.sh`, `run_all.py`, `conftest.py` or `reach.py` itself runs every test file
+- [x] Regression (`test_suite_receipts.py`): a change runs the files that reach it and no other, a change to the reach map runs all, and a failure, an old receipt and an unreadable one skip nothing
+- [x] The push suite judges the pushed commit, not the working tree: `scripts/hooks/run-at-commit.sh` runs it over an export of the pushed head
   - On 2026-12-08 and 12-09 three main pushes failed `test_stub_lint_coverage.py` on a symbol reference in uncommitted TODO text, and the lane lifecycle suites ran uncommitted `lanes.py`; each retry cost about 40 minutes
-  - The commit-time lint Check 7 has the same flaw for a partly staged TODO: it excludes files outside the commit but reads a staged file from the working tree, so uncommitted text in it moves the population (2026-12-09, TODO-11 section 37)
+- [x] The commit-time lint Check 7 judges a partly staged TODO by its staged text
+  - Text on disk that the commit did not hold moved the population (2026-12-09, TODO-11 section 37). The index is now exported and judged with its own cache; test `test_a_partly_staged_todo_is_judged_by_its_staged_text`
+- [x] The wait for CI watches every workflow a push to main starts: GitHub Pages was red on 2026-12-23 on a commit it called green
+- [x] The suites that do run go side by side, three at a time within one bosun slot, and one that passed on the same inputs is skipped by its receipt
+  - On 2026-12-22 a push of 62 commits took 33 minutes to be refused, and the next was past 45 minutes in this suite with a load of 41 on 6 processors
+  - Part of it is done: since 2026-12-23 the batches of one file run side by side and the suite prints each file as it ends
+  - A push that was cut short does not start over: the receipt of a file that passed stands for the same content
+  - A suite that fails only under load is repaired at its own time limit, never retried until it passes
 - [ ] Commit: `"hooks: the push runs only the runner suites a change can reach"`
 
 **Test checkpoint:** the regression passes, and a mechanics-only push with the lanes live finishes its runner gate inside the deadline.

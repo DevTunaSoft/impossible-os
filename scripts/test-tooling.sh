@@ -168,6 +168,24 @@ _TT_TRIG_TODO_GRAPH='^(scripts/todo-graph/|scripts/lint/|scripts/lint\.sh$|scrip
 # test_bridge.sh: the bridge and its tests, plus this file.
 _TT_TRIG_LSP_MCP='^(scripts/lsp-mcp/|scripts/machines/|scripts/test-tooling\.sh$)'
 
+# The scanners that lint.sh calls from Check 45 on, copied into a scratch repo $1. Each is a hard
+# ERROR where it is missing, so the names are read from lint.sh: a list kept by hand here missed
+# the one of Check 48 and turned six tests red in CI (2026-12-25).
+tt_copy_late_scanners() {
+    local f
+    mkdir -p "$1/scripts/lint"
+    for f in $(sed -n '/^# Check 45: /,$p' "$REPO_ROOT/scripts/lint.sh" \
+               | grep -oE 'scripts/lint/[A-Za-z0-9_]+\.(py|sh)' | sort -u); do
+        cp "$REPO_ROOT/$f" "$1/$f"
+    done
+    # An inert source in each tree they scan: a checkout without one is a hard ERROR too.
+    mkdir -p "$1/src/kernel/drivers" "$1/src/kernel/fs/fat32" "$1/include/kernel"
+    printf '/* lint fixture */\n' > "$1/src/kernel/lint_fixture.c"
+    printf '/* lint fixture */\n' > "$1/src/kernel/drivers/lint_fixture.c"
+    printf '/* lint fixture */\n' > "$1/src/kernel/fs/fat32/lint_fixture.c"
+    printf '#pragma once\n/* lint fixture */\n' > "$1/include/kernel/lint_fixture.h"
+}
+
 # LINT.SH DOES NOT STAND ALONE. Its Check 10/11 block loads
 # `scripts/todo_fence.py`, which loads `scripts/todo-graph/cache_schema.py`, so a
 # fixture repo that copies ONLY lint.sh gets a hard refusal from the loader.
@@ -195,19 +213,8 @@ tt_install_lint() {                     # $1 = scratch repo root
     # REAL checkout too. Copying it here is what lets the missing-file branch
     # in lint.sh stay a hard ERROR.
     cp "$REPO_ROOT/scripts/lint/check_alias_staleness.py" "$1/scripts/lint/check_alias_staleness.py"
-    # Check 45 the same way: the scanner itself, and an inert src/kernel and
-    # include/kernel for it to scan, since a checkout missing either tree is a
-    # hard ERROR there and lint.sh no longer skips a repo without them.
-    cp "$REPO_ROOT/scripts/lint/check_pt_cast.py" "$1/scripts/lint/check_pt_cast.py"
-    mkdir -p "$1/src/kernel" "$1/include/kernel"
-    printf '/* lint fixture: a tree for Check 45 to scan */\n' > "$1/src/kernel/lint_fixture.c"
-    printf '#pragma once\n/* lint fixture: a tree for Check 45 to scan */\n' \
-        > "$1/include/kernel/lint_fixture.h"
-    # Check 46 the same way: its scanner and an inert driver tree, which a
-    # checkout without is a hard ERROR there.
-    cp "$REPO_ROOT/scripts/lint/check_dma_cast.py" "$1/scripts/lint/check_dma_cast.py"
-    mkdir -p "$1/src/kernel/drivers"
-    printf '/* lint fixture: a tree for Check 46 to scan */\n' > "$1/src/kernel/drivers/lint_fixture.c"
+    # Checks 45 on the same way: their scanners, and a source tree for each to scan.
+    tt_copy_late_scanners "$1"
     chmod +x "$1/scripts/lint.sh"
 }
 
@@ -722,6 +729,7 @@ fi
 # heavy.sh: a heavy hook job goes through bosun when it is installed and runs
 # directly when it is not, with the command's own exit status either way.
 HV="$REPO_ROOT/scripts/hooks/heavy.sh"
+unset IMPOSSIBLE_OS_PUSH_WAIT_DIR          # set when a push runs this pack: the fixture below is not the push's job
 HV_DIR="$(mktemp -d -t heavy-test.XXXXXX)"
 cat > "$HV_DIR/bosun" <<'HVEOF'
 #!/usr/bin/env bash
@@ -754,15 +762,16 @@ else
     t_fail "heavy.sh runs the job directly when bosun is not installed (rc=$HV_RC)"
 fi
 HV_SITES=0
+grep -qF 'heavy.sh" bash "$REPO_ROOT/scripts/hooks/run-at-commit.sh"' "$REPO_ROOT/.githooks/pre-push" && HV_SITES=$((HV_SITES + 1))
 grep -qF 'heavy.sh" bash "$REPO_ROOT/scripts/test-tooling.sh"' "$REPO_ROOT/.githooks/pre-push" && HV_SITES=$((HV_SITES + 1))
 grep -qF 'heavy.sh "${CI_PARITY_LOCKED[@]}"' "$REPO_ROOT/.githooks/pre-push" && HV_SITES=$((HV_SITES + 1))
 grep -qF 'heavy.sh bash scripts/build.sh' "$REPO_ROOT/scripts/hooks/pre-push" && HV_SITES=$((HV_SITES + 1))
 grep -qF 'heavy.sh bash scripts/test.sh' "$REPO_ROOT/scripts/hooks/pre-push" && HV_SITES=$((HV_SITES + 1))
 grep -qF 'heavy.sh" bash "$REPO_ROOT/scripts/static-analysis.sh"' "$REPO_ROOT/scripts/hooks/static-analysis-gate.sh" && HV_SITES=$((HV_SITES + 1))
-if [ "$HV_SITES" = "5" ]; then
+if [ "$HV_SITES" = "6" ]; then
     t_pass "every heavy pre-push step runs through heavy.sh"
 else
-    t_fail "every heavy pre-push step runs through heavy.sh ($HV_SITES of 5)"
+    t_fail "every heavy pre-push step runs through heavy.sh ($HV_SITES of 6)"
 fi
 # The parity lock is taken inside the queued job: a push waiting in the queue
 # holds no lock, and a lock that times out reads 75 (skip), never a pass.
@@ -1351,8 +1360,9 @@ _tt_nested_fail_detail() {
     # The lines that name the defect. Bounded so a cascade cannot flood the push
     # log; the file above carries everything.
     # A traceback's `File` lines are kept too: on 2026-12-04 a CI-only IndexError in the site suite was reported
-    # with no location, and the full log stayed in the runner's container.
-    printf '%s\n' "$out" | grep -E '^[[:space:]]*\[FAIL\]|(^|[[:space:]])FAIL[: ]|rc=13[0-9]|Traceback|Error:|^[[:space:]]*File "' \
+    # with no location, and the full log stayed in the runner's container. So is what a suite left behind
+    # (scripts/clean_tmp.py): on 2026-12-24 a clean fuzz run failed there with no reason shown.
+    printf '%s\n' "$out" | grep -E '^[[:space:]]*\[FAIL\]|(^|[[:space:]])FAIL[: ]|rc=13[0-9]|Traceback|Error:|^clean-tmp: |^[[:space:]]*File "' \
         | grep -vE '^\[test_build(:[a-z_]+)?\] |\[PASS\]' | head -20 | sed 's/^/    | /'
 }
 
@@ -1390,7 +1400,8 @@ _tt_nested_start() {
     # can stop the whole tree (clangd, python children) and not only the shell
     # that started it. A child never outlives its test.
     _TT_N_OUT="$_TT_NESTED_TMP/$name.out" _TT_N_RC="$_TT_NESTED_TMP/$name.rc" \
-        setsid bash -c '"$@" > "$_TT_N_OUT" 2>&1; echo "$?" > "$_TT_N_RC.tmp"; mv "$_TT_N_RC.tmp" "$_TT_N_RC"' _ "$@" &
+        setsid bash -c '"$@" > "$_TT_N_OUT" 2>&1; echo "$?" > "$_TT_N_RC.tmp"; mv "$_TT_N_RC.tmp" "$_TT_N_RC"' _ \
+        python3 "$REPO_ROOT/scripts/clean_tmp.py" "$@" &   # a folder of its own: what it leaves there fails it
     echo "$!" > "$_TT_NESTED_TMP/$name.pid"
 }
 _tt_nested_kill() {
@@ -1409,7 +1420,7 @@ trap '_tt_nested_kill; exit 130' INT TERM
 _tt_nested_collect() {
     local name="$1" pid; shift
     if [ -z "$_TT_NESTED_TMP" ] || [ ! -f "$_TT_NESTED_TMP/$name.pid" ]; then
-        "$@" 2>&1
+        python3 "$REPO_ROOT/scripts/clean_tmp.py" "$@" 2>&1
         return $?
     fi
     pid="$(cat "$_TT_NESTED_TMP/$name.pid")"
@@ -1456,7 +1467,9 @@ _tt_nested_py "$REPO_ROOT/scripts/inventory/tests/test_baselines.py" inventory_b
 _tt_nested_py "$REPO_ROOT/scripts/inventory/tests/test_report.py" inventory_report
 _tt_nested_py "$REPO_ROOT/scripts/tests/test_release_image_binding.py" image_binding
 _tt_nested_py "$REPO_ROOT/scripts/tests/test_demo_gate.py" demo_gate
+_tt_nested_py "$REPO_ROOT/scripts/tests/test_ixfs_host_tools.py" ixfs_host_tools
 _tt_nested_py "$REPO_ROOT/scripts/tests/test_todo_fence.py" todo_fence
+_tt_nested_py "$REPO_ROOT/scripts/tests/test_clean_tmp.py" clean_tmp
 _tt_nested_py "$REPO_ROOT/scripts/tests/test_todo_graph_auto_rewrite.py" todo_auto_rewrite
 _tt_nested_py "$REPO_ROOT/scripts/tests/test_todo_format_check.py" todo_format_check
 _tt_nested_py "$REPO_ROOT/scripts/site/tests/test_build.py" site_build
@@ -1647,6 +1660,27 @@ if [ -f "$DEMO_GATE_TEST" ]; then
     fi
 else
     t_fail "scripts/tests/test_demo_gate.py not found"
+fi
+
+# The host IXFS reader (tools/ixfs-mount) on an image mkfs-ixfs made: format
+# version 3 read-only, with the last transaction read from the journal.
+IXFS_HOST_OUT=$(_tt_nested_collect ixfs_host_tools python3 "$REPO_ROOT/scripts/tests/test_ixfs_host_tools.py")
+if [ "$?" = "0" ]; then
+    t_pass "scripts/tests/test_ixfs_host_tools.py PASS ($(printf '%s\n' "$IXFS_HOST_OUT" | tail -1))"
+else
+    t_fail "scripts/tests/test_ixfs_host_tools.py FAIL ($(printf '%s\n' "$IXFS_HOST_OUT" | tail -2 | tr '\n' ' '))"
+    _tt_nested_fail_detail "test_ixfs_host_tools" "$IXFS_HOST_OUT"
+fi
+
+# The folder of its own every nested suite runs in (scripts/clean_tmp.py): removed always, a suite that leaves
+# something there fails.
+CLEAN_TMP_TEST="$REPO_ROOT/scripts/tests/test_clean_tmp.py"
+CLEAN_TMP_OUT=$(_tt_nested_collect clean_tmp python3 "$CLEAN_TMP_TEST")
+if [ "$?" = "0" ]; then
+    t_pass "scripts/tests/test_clean_tmp.py PASS"
+else
+    t_fail "scripts/tests/test_clean_tmp.py FAIL ($(printf '%s\n' "$CLEAN_TMP_OUT" | tail -2 | tr '\n' ' '))"
+    _tt_nested_fail_detail "test_clean_tmp" "$CLEAN_TMP_OUT"
 fi
 
 # Fence-awareness of the four TODO GATE parsers (scripts/tests/test_todo_fence.py).
@@ -5134,14 +5168,15 @@ for _sm_st in SMOKE_ES_SELFTEST SMOKE_UKI_SELFTEST SMOKE_SHUTDOWN_SELFTEST; do
         t_fail "smoke_oracle_selftest  $_sm_st has a case with the wrong verdict"
     fi
 done
-# Two boots of one machine (the second-boot smoke leg): each engine's 2-CPU leg is
-# the first boot, a kept-disk boot follows it, and a leg refuses a count it cannot check.
+# Three boots of one machine (the kept-disk smoke legs): each engine's 2-CPU leg is
+# the first boot, two kept-disk boots follow it, and a leg refuses a count it cannot check.
 if <<<"$_sm_legs" grep -q 'kvm:2' && <<<"$_sm_legs" grep -q 'tcg:2' \
    && grep -q 'trend=""; sd=0; \[ "\$cpus" = "2" \] && { trend=1; sd=1; }' "$REPO_ROOT/scripts/test-smoke-matrix.sh" 2>/dev/null \
-   && grep -q 'settings="SMOKE_TREND_BOOTS=2 SMOKE_KEEP_DISK=1 SMOKE_SMP=2"' "$REPO_ROOT/scripts/test-smoke-matrix.sh" 2>/dev/null; then
-    t_pass "smoke_matrix_two_boots  the matrix boots one disk twice on kvm and tcg"
+   && grep -q 'for boot in 2 3; do' "$REPO_ROOT/scripts/test-smoke-matrix.sh" 2>/dev/null \
+   && grep -q 'settings="SMOKE_TREND_BOOTS=$boot SMOKE_BOOT_NUMBER=$boot SMOKE_KEEP_DISK=1 SMOKE_SMP=2 SMOKE_SHUTDOWN=0"' "$REPO_ROOT/scripts/test-smoke-matrix.sh" 2>/dev/null; then
+    t_pass "smoke_matrix_two_boots  the matrix boots one disk three times on kvm and tcg"
 else
-    t_fail "smoke_matrix_two_boots  the matrix has no two-boot leg on both engines"
+    t_fail "smoke_matrix_two_boots  the matrix does not boot one disk three times on both engines"
 fi
 # A second boot refused before QEMU starts (here: a copy saved from another build)
 # leaves the kept disk as it was and no copy of the variable store behind.
@@ -5164,19 +5199,20 @@ fi
 # record their settings: _sm_want counts the test-smoke.sh boots of the default run (the
 # crashptr runtime, buffer and bitmap legs fail without booting, as the stub
 # writes no serial log for them to read an address from), and each engine's clean-
-# shutdown 2-CPU boot is followed at once by a kept-disk boot that counts 2.
-# The control removes the second boot and must fail the same assertion.
+# shutdown 2-CPU boot is followed at once by two kept-disk boots that count 2 and 3
+# and end in a power cut, whatever SMOKE_SHUTDOWN the caller has set. One control
+# removes both boots, the other only the third; each must fail the same assertion.
 _sm_orch() {  # $1 = matrix script to run, $2 = legs (default all), $3 = SMOKE_FORCE_TCG, $4 = KVM device; prints "<invocations> <pairs> <boots that may use KVM> <each memory size or wrong-map boot, sorted>"
     local d; d="$(mktemp -d "${TMPDIR:-/tmp}/tt-smoke-orch.XXXXXX")"
     mkdir -p "$d/scripts/lib"; : > "$d/calls"
     cp "$1" "$d/scripts/test-smoke-matrix.sh"
     cp "$REPO_ROOT/scripts/lib/boot-conf-lock.sh" "$d/scripts/lib/"
     printf '%s\n' 'mkdir -p build; echo "=== BUILD OK ===" > build/build.log; : > build/system-disk.img; echo "{}" > build/build-receipt.json' > "$d/scripts/build.sh"
-    printf '%s\n' 'echo "smp=${SMOKE_SMP:-} tcg=${SMOKE_FORCE_TCG:-} trend=${SMOKE_TREND_BOOTS:-} sd=${SMOKE_SHUTDOWN:-} keep=${SMOKE_KEEP_DISK:-} mem=${SMOKE_MEM:-} wrong=${SMOKE_HHDM_WRONG:-} place=${SMOKE_PLACE_RETRY:-} engine=${SMOKE_ENGINE:-}" >> "$ORCH_LOG"' > "$d/scripts/test-smoke.sh"
-    env -u SMOKE_MATRIX_LEGS -u SMOKE_FORCE_TCG SMOKE_KVM_DEVICE="${4:-/dev/null}" ORCH_LOG="$d/calls" TMPDIR="$d" ${2:+SMOKE_MATRIX_LEGS="$2"} ${3:+SMOKE_FORCE_TCG="$3"} timeout 60 bash "$d/scripts/test-smoke-matrix.sh" >/dev/null 2>&1
+    printf '%s\n' 'echo "smp=${SMOKE_SMP:-} tcg=${SMOKE_FORCE_TCG:-} trend=${SMOKE_TREND_BOOTS:-} num=${SMOKE_BOOT_NUMBER:-} sd=${SMOKE_SHUTDOWN:-} keep=${SMOKE_KEEP_DISK:-} mem=${SMOKE_MEM:-} wrong=${SMOKE_HHDM_WRONG:-} place=${SMOKE_PLACE_RETRY:-} engine=${SMOKE_ENGINE:-}" >> "$ORCH_LOG"' > "$d/scripts/test-smoke.sh"
+    env -u SMOKE_MATRIX_LEGS -u SMOKE_FORCE_TCG SMOKE_KVM_DEVICE="${4:-/dev/null}" ORCH_LOG="$d/calls" TMPDIR="$d" ${2:+SMOKE_MATRIX_LEGS="$2"} ${3:+SMOKE_FORCE_TCG="$3"} SMOKE_SHUTDOWN=1 timeout 60 bash "$d/scripts/test-smoke-matrix.sh" >/dev/null 2>&1
     local n pairs
     n=$(wc -l < "$d/calls" 2>/dev/null || echo 0)
-    pairs=$(awk '/smp=2 .*trend=1 sd=1 keep= / {want=1; next} want && /trend=2 .*keep=1 / {p++} {want=0} END {print p+0}' "$d/calls" 2>/dev/null)
+    pairs=$(awk '/smp=2 .*trend=1 num=1 sd=1 keep= / {want=2; next} want && $0 ~ ("smp=2 .*trend=" want " num=" want " sd=0 keep=1 ") {if (want++ == 3) {p++; want=0}; next} {want=0} END {print p+0}' "$d/calls" 2>/dev/null)
     local kvm; kvm=$(grep -cE 'engine=kvm$|tcg= .*engine=$' "$d/calls" 2>/dev/null)
     local maps; maps=$(sed -nE 's/.* mem=(.+) wrong= place= engine=(.*)$/\1:\2/p; s/.* wrong=1 place= engine=.*/wrong/p; s/.* wrong= place=1 engine=.*/place-retry/p' "$d/calls" 2>/dev/null | sort | paste -sd' ')
     rm -rf "$d"
@@ -5185,19 +5221,21 @@ _sm_orch() {  # $1 = matrix script to run, $2 = legs (default all), $3 = SMOKE_F
 _sm_got=$(_sm_orch "$REPO_ROOT/scripts/test-smoke-matrix.sh")
 _sm_ctl_src="$(mktemp "${TMPDIR:-/tmp}/tt-smoke-ctl.XXXXXX")"
 grep -v 'env $settings bash scripts/test-smoke.sh > "$bcap"' "$REPO_ROOT/scripts/test-smoke-matrix.sh" > "$_sm_ctl_src"
-_sm_ctl=$(_sm_orch "$_sm_ctl_src"); rm -f "$_sm_ctl_src"
-# 47/41: the EBS-exhaustion pair (ebs-fail, ebs-fail-noreset: the firmware and
+_sm_ctl=$(_sm_orch "$_sm_ctl_src")
+sed 's/for boot in 2 3; do/for boot in 2; do/' "$REPO_ROOT/scripts/test-smoke-matrix.sh" > "$_sm_ctl_src"
+_sm_ctl3=$(_sm_orch "$_sm_ctl_src"); rm -f "$_sm_ctl_src"
+# 49/42: each engine's third boot, after a power cut, is one each. The EBS-exhaustion pair (ebs-fail, ebs-fail-noreset: the firmware and
 # the x86 reset after a failed ExitBootServices) is two boots since 8b383733d, and
 # the placement-retry map leg (SMOKE_PLACE_RETRY=1) one more since 2086857db. The
 # stack-guard crash leg and the envelope-taken, abandon-ap and late-ap map legs are four, and the
 # no-rate legs (kvm, tcg, silent) three.
-_sm_want="47 2 41 512M:kvm 512M:tcg 96M:tcg place-retry wrong"; _sm_want_tcg="41 1 0 512M:tcg 96M:tcg place-retry wrong"
+_sm_want="50 2 43 512M:kvm 512M:tcg 96M:tcg place-retry wrong"; _sm_want_tcg="43 1 0 512M:tcg 96M:tcg place-retry wrong"
 _sm_tcg=$(_sm_orch "$REPO_ROOT/scripts/test-smoke-matrix.sh" tcg:2 1 /nonexistent)
 _sm_nokvm=$(_sm_orch "$REPO_ROOT/scripts/test-smoke-matrix.sh" "" "" /nonexistent)
-if [ "$_sm_got" = "$_sm_want" ] && [ "$_sm_ctl" != "$_sm_want" ] && [ "$_sm_tcg" = "$_sm_want_tcg" ] && [ "$_sm_nokvm" = "0 0 0 " ]; then
-    t_pass "smoke_matrix_orchestration  ${_sm_want%% *} boots, each engine's clean-shutdown boot followed by a kept-disk boot (control without it: $_sm_ctl)"
+if [ "$_sm_got" = "$_sm_want" ] && [ "$_sm_ctl" != "$_sm_want" ] && [ "${_sm_ctl3#* }" = "0 42 ${_sm_want#* * * }" ] && [ "$_sm_tcg" = "$_sm_want_tcg" ] && [ "$_sm_nokvm" = "0 0 0 " ]; then
+    t_pass "smoke_matrix_orchestration  ${_sm_want%% *} boots, each engine's clean-shutdown boot followed by two kept-disk boots (controls: $_sm_ctl; $_sm_ctl3)"
 else
-    t_fail "smoke_matrix_orchestration  matrix legs or two-boot order wrong" "got '$_sm_got' (want '$_sm_want', and '$_sm_want_tcg' with SMOKE_FORCE_TCG=1 and tcg:2), control '$_sm_ctl', tcg:2 '$_sm_tcg', without KVM '$_sm_nokvm' (want no boot)"
+    t_fail "smoke_matrix_orchestration  matrix legs or two-boot order wrong" "got '$_sm_got' (want '$_sm_want', and '$_sm_want_tcg' with SMOKE_FORCE_TCG=1 and tcg:2), controls '$_sm_ctl' and '$_sm_ctl3', tcg:2 '$_sm_tcg', without KVM '$_sm_nokvm' (want no boot)"
 fi
 # Make duplicate recipes (lint Check 38). The real Makefile parses with no
 # override warning, a dry `make all` prints none, and a fixture with one target
@@ -14205,13 +14243,8 @@ else
     cp "$REPO_ROOT/scripts/todo-graph/cache_schema.py" "$LINT23_TMP/scripts/todo-graph/cache_schema.py"
     cp "$REPO_ROOT/scripts/lint/check_alias_staleness.py" \
         "$LINT23_TMP/scripts/lint/check_alias_staleness.py"
-    # Check 45 is in the span too: its scanner and an inert tree to scan.
-    cp "$REPO_ROOT/scripts/lint/check_pt_cast.py" "$LINT23_TMP/scripts/lint/check_pt_cast.py"
-    cp "$REPO_ROOT/scripts/lint/check_dma_cast.py" "$LINT23_TMP/scripts/lint/check_dma_cast.py"
-    mkdir -p "$LINT23_TMP/src/kernel/drivers" "$LINT23_TMP/include/kernel"
-    printf '/* fixture */\n' > "$LINT23_TMP/src/kernel/fixture.c"
-    printf '/* fixture */\n' > "$LINT23_TMP/src/kernel/drivers/fixture.c"
-    printf '#pragma once\n' > "$LINT23_TMP/include/kernel/fixture.h"
+    # Checks 45 on are in the span too.
+    tt_copy_late_scanners "$LINT23_TMP"
     ( cd "$LINT23_TMP" && git init -q . && git config user.email x@x \
         && git config user.name x && git add -A && git commit -q -m x )
     LINT23_OUT="$(bash -c '
@@ -14238,7 +14271,9 @@ fi
 [ "$QUIET" = "0" ] && echo "" && echo -e "${DIM}[lint_pt_cast_scope]${NC}"
 PTC_TMP="$(mktemp -d)"
 PTC_REPO="$PTC_TMP/repo"
-mkdir -p "$PTC_REPO/src/kernel/drivers" "$PTC_REPO/include/kernel"
+# The span below runs on to the last check, so the repo carries every scanner from there on,
+# before its first commit: under the commit gate they read the index.
+tt_copy_late_scanners "$PTC_REPO"
 printf 'int a;\n' > "$PTC_REPO/src/kernel/a.c"
 printf 'int d;\n' > "$PTC_REPO/src/kernel/drivers/d.c"
 printf '#pragma once\n' > "$PTC_REPO/include/kernel/a.h"
@@ -14248,9 +14283,6 @@ printf '#pragma once\n' > "$PTC_REPO/include/kernel/a.h"
 # flag's forwarding is what is tested, not only the scanner's option.
 PTC_C45="$(sed -n '/^# Check 45: no pointer cast applied straight/,/^# Summary$/p' \
            "$REPO_ROOT/scripts/lint.sh" | sed '$d' | sed '$d')"
-mkdir -p "$PTC_REPO/scripts/lint"
-# The span runs on to Check 46, so the repo carries its scanner too.
-cp "$REPO_ROOT/scripts/lint/check_pt_cast.py" "$REPO_ROOT/scripts/lint/check_dma_cast.py" "$PTC_REPO/scripts/lint/"
 ptc_gate() {  # $1 = LINT_GATE_SCOPE_STAGED value; prints the block's error count
     LINT_GATE_SCOPE_STAGED="$1" bash -c '
 RED=""; YELLOW=""; NC=""; REPO_ROOT="'"$PTC_REPO"'"; ERRORS=0; WARNINGS=0

@@ -50,8 +50,10 @@
 #define ERROR_ACCESS_DENIED     5
 #define ERROR_INVALID_HANDLE    6
 #define ERROR_OUTOFMEMORY      14
+#define ERROR_SHUTDOWN_IN_PROGRESS 1115   /* power off has begun the last save: nothing more is changed */
 #define ERROR_NOT_READY        21   /* the volume the hives are on is not mounted */
 #define ERROR_INVALID_PARAMETER 87
+#define ERROR_UNSUPPORTED_TYPE 1630  /* RegGetValue: the value is there, of a type not asked for */
 #define ERROR_MORE_DATA        234
 #define ERROR_NO_MORE_ITEMS    259
 #define ERROR_IO_PENDING       997   /* RegUnregisterNotify: off, but a call is still running */
@@ -131,8 +133,10 @@ typedef struct reg_key {
     struct reg_key    *parent;       /* Parent key (NULL for roots)  */
     struct reg_key    *children[REG_CHILD_BUCKETS]; /* FNV-1a hash buckets */
     struct reg_key    *hash_next;    /* Collision chain within bucket */
+    uint32_t           name_hash;    /* Of the folded name; set where the key is linked */
     uint32_t           child_count;  /* Number of child keys         */
     reg_value_t       *values;       /* Linked list of values        */
+    reg_value_t       *last_value;   /* Its end; NULL: not known     */
     uint32_t           value_count;  /* Number of values             */
     /* monotonic uptime_ns() at last mutation; converted to FILETIME at query time */
     uint64_t           last_write_time;
@@ -195,8 +199,22 @@ typedef reg_handle_t *HKEY;
 
 /* ---- Pool configuration ---- */
 
-#define REG_KEY_POOL_SIZE     512
-#define REG_VALUE_POOL_SIZE  1024
+/* Slots are never used twice in a boot, and all that is saved is loaded again at the
+ * next start, beside what that start makes itself. So while settings are saved, each
+ * hive has room of its own (REG_KEYS_HIVE), with more for the defaults a start adds,
+ * and what no hive saves has the rest: whichever copy of a hive a start loads, it fits
+ * whatever the others hold and whatever the machine has. A hive's room fits in one
+ * file (HIVE_MAX_DATA_SIZE). What the largest machine reports: 16 CPUs of 11 values,
+ * 16 memory modules of 8, 16 updatable devices of 8 and 12, 64 firmware tables of 5. */
+#define REG_HIVE_COUNT          3    /* SYSTEM, SOFTWARE, DEFAULT; HARDWARE is made anew each boot */
+#define REG_KEYS_HIVE         512
+#define REG_KEYS_DEFAULTS      32
+#define REG_KEYS_UNSAVED      320
+#define REG_VALUES_HIVE      1024
+#define REG_VALUES_DEFAULTS   128
+#define REG_VALUES_UNSAVED   1536
+#define REG_KEY_POOL_SIZE    (REG_HIVE_COUNT * (REG_KEYS_HIVE + REG_KEYS_DEFAULTS) + REG_KEYS_UNSAVED)
+#define REG_VALUE_POOL_SIZE  (REG_HIVE_COUNT * (REG_VALUES_HIVE + REG_VALUES_DEFAULTS) + REG_VALUES_UNSAVED)
 
 /* ---- Lifecycle API ---- */
 
@@ -393,13 +411,86 @@ long RegQueryValueEx(HKEY hKey, const char *lpValueName, uint32_t *lpReserved,
 /* Convenience: open subKey + query value + optional REG_EXPAND_SZ expansion.
  * dwFlags: RRF_RT_* for type filtering, RRF_NOEXPAND to skip expansion. An expanded
  * value is a REG_SZ, so RRF_RT_REG_EXPAND_SZ needs RRF_NOEXPAND. A string is given with
- * its NUL and a REG_MULTI_SZ with both, also when the value was stored without. */
+ * its NUL and a REG_MULTI_SZ with both, also when the value was stored without.
+ * ERROR_MORE_DATA leaves nothing to use in pvData: an expanded value is then empty. */
 long RegGetValue(HKEY hKey, const char *lpSubKey, const char *lpValue,
                  uint32_t dwFlags, uint32_t *pdwType,
                  void *pvData, uint32_t *pcbData);
 
 /* Delete a named value from hKey. */
 long RegDeleteValue(HKEY hKey, const char *lpValueName);
+
+/* ---- Values that belong together ----
+ *
+ * Each call is one hold of the registry: no other CPU sees, or makes, half of it.
+ * The key is the one `subkey` names below hKey, or hKey itself when it is NULL. */
+
+#define REG_SNAPSHOT_MAX 16u        /* keys in one reg_snapshot_values */
+#define REG_PUT_MAX 16u             /* values in one reg_put_values */
+#define REG_GET_MAX 16u             /* values in one reg_get_values */
+
+typedef struct {
+    const char *name;               /* NULL or empty: the unnamed value */
+    uint32_t    type;
+    const void *data;
+    uint32_t    size;
+    int         remove;             /* take the value out; none of that name is no error */
+} reg_put_t;
+
+/* Set and take out values of one key, which is made when it is missing and one is set:
+ * all of them, or nothing when one is not valid or there is no room for all. One name twice is
+ * ERROR_INVALID_PARAMETER. Watchers hear of it once per kind of change. */
+long reg_put_values(HKEY hKey, const char *subkey, const reg_put_t *values, uint32_t n);
+
+/* A REG_SZ, taken out where TEXT is NULL; and a REG_DWORD. Both point at what they are given. */
+reg_put_t reg_put_string(const char *name, const char *text);
+reg_put_t reg_put_dword(const char *name, const uint32_t *value);
+
+typedef struct {
+    const char *name;
+    uint32_t    flags;              /* RRF_*, as for RegGetValue */
+    void       *data;               /* NULL: only its type and size */
+    uint32_t    size;               /* in: the room; out: what the value takes */
+    uint32_t    type;               /* out */
+    long        rc;                 /* out: what RegGetValue would have returned */
+} reg_get_t;
+
+/* Get values of one key. Fails, with no value looked at, only when the key cannot be
+ * read or there are more than REG_GET_MAX; what is wrong with one request is that
+ * one's result. */
+long reg_get_values(HKEY hKey, const char *subkey, reg_get_t *values, uint32_t n);
+
+typedef struct {
+    HKEY        root;
+    const char *path;
+} reg_source_t;
+
+/* One value in a snapshot. Its name follows, then its data, each with a NUL after it
+ * that is in neither length. */
+typedef struct {
+    uint32_t length;                /* from this record to the next */
+    uint32_t source;                /* index of its key */
+    uint32_t type;
+    uint32_t name_len;
+    uint32_t size;
+    uint32_t reserved;
+} reg_record_t;
+
+static inline const char *reg_record_name(const reg_record_t *r)
+{
+    return (const char *)(r + 1);
+}
+
+static inline const uint8_t *reg_record_data(const reg_record_t *r)
+{
+    return (const uint8_t *)(r + 1) + r->name_len + 1u;
+}
+
+/* Copy every value of several keys into BUF, which is aligned to 8. A key that is not
+ * there, or cannot be read, has none. *needed is what they take; ERROR_MORE_DATA when
+ * that is more than SIZE, and then BUF holds nothing to use. More than REG_SNAPSHOT_MAX
+ * keys are ERROR_INVALID_PARAMETER. */
+long reg_snapshot_values(const reg_source_t *sources, uint32_t n, void *buf, uint32_t size, uint32_t *needed);
 
 /* A key as it stood at one moment. */
 typedef struct {
@@ -471,6 +562,9 @@ long RegQueryInfoKey(HKEY hKey, char *lpClass, uint32_t *lpcchClass,
 
 /* Read/write REG_DWORD (uint32_t) */
 long RegGetDword(HKEY hKey, const char *lpValueName, uint32_t *pValue);
+/* Set a value only where the key has none of that name, of whatever type. */
+void reg_default_dword(HKEY hKey, const char *name, uint32_t value);
+void reg_default_string(HKEY hKey, const char *name, const char *value);
 long RegSetDword(HKEY hKey, const char *lpValueName, uint32_t dwValue);
 
 /* Read/write REG_SZ (null-terminated string) */
@@ -507,15 +601,54 @@ typedef struct __attribute__((packed)) {
     uint32_t total_values;                   /* Number of values in file */
     uint32_t data_offset;                    /* Offset to first key record */
     uint32_t data_size;                      /* Total size of key+value data */
-    uint8_t  padding[HIVE_HEADER_SIZE - 104]; /* Pad to 4096 bytes */
+    uint64_t sequence;                       /* one more at each save; 0 in a file from before it */
+    uint8_t  padding[HIVE_HEADER_SIZE - 112]; /* Pad to 4096 bytes */
 } hive_header_t;
 _Static_assert(sizeof(hive_header_t) == HIVE_HEADER_SIZE, "the hive header is one page");
 _Static_assert(__builtin_offsetof(hive_header_t, data_crc) == 12 &&
-                   __builtin_offsetof(hive_header_t, data_size) == 100,
+                   __builtin_offsetof(hive_header_t, data_size) == 100 &&
+                   __builtin_offsetof(hive_header_t, sequence) == 104,
                "the fields stay where they are on disk");
 
 /* Largest payload a hive may declare (data_size): no save writes a longer one. */
 #define HIVE_MAX_DATA_SIZE (1024u * 1024u)
+
+/* A journal: this page, then the pages of the new hive file it lists, in that order.
+ * Laid over the hive they were made against, they give the new one, which its own
+ * checksums prove; a journal proves only its header. */
+#define HIVE_PAGE_SIZE     4096u
+#define HIVE_PAGES_MAX     (HIVE_MAX_DATA_SIZE / HIVE_PAGE_SIZE + 1u)
+#define HIVE_LOG_MAGIC     0x4A474552U   /* "REGJ" in little-endian */
+#define HIVE_LOG_VERSION   1u
+/* What `installed` gets. The checksum cannot cover a field that is written later, so the value
+ * proves itself: hive_log_marked reads it by its bytes. */
+#define HIVE_LOG_INSTALLED 0xFFFFFFFFu
+/* The highest save number a save writes or a load ranks: a state is ranked by its number and one
+ * more, and the rank above every number is the whole hive's. */
+#define HIVE_SEQUENCE_MAX  (~0ull - 2u)
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t checksum;                       /* CRC32 of this page, with this field and `installed` zeroed */
+    uint32_t installed;                      /* 0 until the hive itself has the pages: see below */
+    uint64_t sequence;                       /* the new hive's */
+    uint32_t base_checksum;                  /* of the hive header it was made against */
+    uint32_t image_len;                      /* header and payload of the new hive */
+    uint32_t page_count;
+    uint16_t page[HIVE_PAGES_MAX];           /* ascending, the header's page 0 always first */
+    uint8_t  padding[HIVE_PAGE_SIZE - 36u - 2u * HIVE_PAGES_MAX];
+} __attribute__((packed)) hive_log_header_t;
+_Static_assert(sizeof(hive_log_header_t) == HIVE_PAGE_SIZE && HIVE_HEADER_SIZE == HIVE_PAGE_SIZE,
+               "both headers are one page");
+_Static_assert(__builtin_offsetof(hive_log_header_t, installed) == 12 &&
+                   __builtin_offsetof(hive_log_header_t, page) == 36,
+               "the fields stay where they are on disk");
+/* A journal is written over an older one with its mark set. A disk writes a sector whole, so a
+ * write cut short leaves the new sequence with the new mark (0), or the old one with the old. */
+_Static_assert(__builtin_offsetof(hive_log_header_t, installed) / 512u ==
+                       (__builtin_offsetof(hive_log_header_t, base_checksum) + 3u) / 512u &&
+                   __builtin_offsetof(hive_log_header_t, magic) / 512u == 0,
+               "a journal's mark is in one sector with its sequence");
 
 /* registry_hive_parse.c: the one reader of the on-disk hive layout. */
 
@@ -530,6 +663,9 @@ typedef struct hive_visitor {
     void  *ctx;
 } hive_visitor_t;
 
+/* Whose hive a payload is: its root record's name, in OUT. 0, or -1 for none. */
+int hive_payload_name(const uint8_t *data, uint32_t size, char out[REG_MAX_KEY_NAME + 1]);
+
 /* Walk a payload. With vis == NULL nothing is called and nothing is written:
  * the validation pass. 0 = the records are well formed, every name and value
  * is in bounds, nesting is at most HIVE_MAX_PARSE_DEPTH, and they end exactly
@@ -543,14 +679,34 @@ int hive_validate_payload(const uint8_t *data, uint32_t size,
                           uint32_t expected_keys, uint32_t expected_values,
                           uint32_t *keys_out, uint32_t *values_out);
 
+/* The validation pass, also refusing a key that holds two subkeys or two values of
+ * one name, in any case. HASH has a place for each key and value expected. */
+int hive_payload_names_once(const uint8_t *data, uint32_t size, uint32_t expected_keys, uint32_t expected_values,
+                            uint64_t *hash);
+
+/* Sort COUNT hashes, smallest first: how many places were moved. */
+uint64_t hive_sort_hashes(uint64_t *hash, uint32_t count);
+
 /* Magic, version, data offset and a data size in (0, HIVE_MAX_DATA_SIZE].
  * The CRC is checked by the caller, which holds a mutable copy. */
 int hive_header_fields_ok(const hive_header_t *hdr);
 
+/* Whether two names are one to the registry, whatever their case. */
+int registry_same_name(const char *a, const char *b);
+
+/* Whether a journal of HAVE bytes holds every page its header lists, and lists only
+ * pages of its image. */
+int hive_log_fields_ok(const hive_log_header_t *log, uint32_t have);
+
+/* The image a journal (its fields checked) makes of BASE, of which HAVE bytes are there:
+ * OUT is zeroed memory of the image's pages. */
+void hive_log_lay(const hive_log_header_t *log, const uint8_t *base, uint32_t have, uint8_t *out);
+
 /* Serialize a root key tree to a hive file on disk.
  * Returns 0 on success, -1 on error. Nothing is written when the tree is one
- * no load accepts, or when the hive or its journal cannot be read: either may
- * be the only whole copy. A backup that cannot be read is left as it is. */
+ * no load accepts, when the hive or a journal cannot be read, since either may
+ * be the only whole copy, or when the disk holds the same already. A backup that
+ * cannot be read gets another name. */
 int hive_save(reg_key_t *root, const char *filepath);
 
 /* Deserialize one hive file into an existing root key tree.
@@ -564,17 +720,33 @@ int hive_load(const char *filepath, reg_key_t *root);
  * ERROR_OUTOFMEMORY when the pools cannot hold it) changes nothing. */
 long hive_load_key(const char *filepath, HKEY root, const char *subkey);
 
-/* Load the best whole copy of the hive at PATH: the journal of an interrupted
- * save, else the hive, else its backup. Writes nothing. Returns the number of
- * values loaded, or -1 when no copy is whole. *HELD is set when the tree may be
- * older than a copy that could not be read, or is only part of one: saved, it
- * would replace the better copy. *STALE is set when the tree did not come from
- * the hive itself, which the next save puts right. */
-int hive_load_best(const char *path, reg_key_t *root, uint8_t *held, uint8_t *stale);
+/* Load the newest whole state of the hive at PATH (registry_hive_files.h); one there is
+ * no room for is passed over. Leaves the copies as they are, but for one set aside.
+ * Returns the number of values loaded, or -1 when no copy loads. *HELD is set when the
+ * tree may be older than a copy that could not be read or had no room: saved, it would
+ * replace the better copy. *STALE is set when the tree did not come from the hive itself,
+ * which the next save puts right. *KEPT is the number of the set a file that fails to
+ * read was kept in, else 0. *OLDER is set when the tree is older than a save known to have
+ * finished: a copy it was in is damaged or had no room. */
+int hive_load_best(const char *path, reg_key_t *root, uint8_t *held, uint8_t *stale, uint32_t *kept,
+                   uint8_t *older);
 
 /* A thread is dead: a callback it was in is over (sched.c). */
 struct thread;
 void registry_thread_gone(const struct thread *thr);
+
+/* The frames of the key and value pools, both or neither (registry_init). */
+typedef struct {
+    void     *keys, *values;
+    uintptr_t keys_phys, values_phys;
+    uint64_t  keys_pages, values_pages;
+} reg_pools_t;
+
+typedef void *(*reg_frames_alloc_fn)(uint64_t bytes, uintptr_t *phys, uint64_t *pages);
+typedef uint64_t (*reg_frames_free_fn)(uintptr_t phys, uint64_t pages);
+
+int registry_make_pools(reg_pools_t *pools, uint64_t key_bytes, uint64_t value_bytes, reg_frames_alloc_fn alloc,
+                        reg_frames_free_fn give_back);
 
 /* Record a stop under HKLM\SYSTEM\LastBugCheck. For a caller about to halt: waits a
  * bounded time for the lock, tells nobody, logs nothing. */
@@ -600,22 +772,44 @@ int hive_validate_payload_for_test(const uint8_t *data, uint32_t data_size,
  * which mutations mark their hive dirty and restore the flag afterwards. */
 int registry_test_hive_dirty_swap(uint32_t idx, uint8_t value);
 /* Wire (ON != 0) or unwire the hive table and return whether it was wired.
- * Kernel tests run before registry_load_hives() wires it; a test that checks
- * dirty tracking wires it for its own duration and restores the old state. */
+ * A test boot never wires it (its settings are not kept); a test that checks
+ * dirty tracking wires it for its own duration and restores the old state.
+ * Either way saving has not ended (registry_end_saving). */
 int registry_test_hive_wire(int on);
+/* Exchange whether the registry found no C: to load from. */
+int registry_test_hives_unavailable_swap(int on);
+/* One turn of the saving thread. */
+int registry_test_flush_due(void);
+/* As at the start of a boot, before any heap limit was set in the registry. */
+void registry_test_heap_policy_forget(void);
 /* Exchange hive IDX's held state (see hive_load_best) with VALUE. */
 int registry_test_hive_held_swap(uint32_t idx, uint8_t value);
 /* Exchange how much of the key or value pool is used; a test puts the old
  * figure back. */
 uint32_t registry_test_key_pool_swap(uint32_t next);
 uint32_t registry_test_value_pool_swap(uint32_t next);
+/* How much of hive IDX's room is used, or with REG_HIVE_COUNT of what none saves. */
+void registry_test_room_swap(uint32_t idx, uint32_t *keys, uint32_t *values);
 /* Keys and values of an image compared with the tree for room since the last call. */
 uint32_t registry_test_hive_compared(void);
 /* The copy hive_load_best takes for the hive at PATH, its path in OUT[160]; NULL for none. */
 const char *hive_source_for_test(const char *path, char *out);
+/* The hive a load takes for PATH, up to CAP bytes of it: its length, or 0 for none. */
+uint32_t registry_test_hive_bytes(const char *path, uint8_t *buf, uint32_t cap);
+/* Whether the state a load of PATH takes is older than a save known to have finished; -1 for none. */
+int registry_test_hive_older(const char *path);
 /* Times a hive was marked, and hives marked and trees read for a save without the
  * lock that every change is made under, each since the last call. */
 uint32_t registry_test_mark_count(void);
+/* What the calling thread has the registry do, counted from _begin on. HIVE_READ: pages of a
+ * hive's files read, a page once a read; PAGE_COMPARE: pages of a new hive compared with the old;
+ * LOG_COMPARE: pages of a journal compared with the hive; READ_PAGES: pages a read of a file takes. */
+enum reg_work { REG_WORK_CHILD_COMPARE, REG_WORK_MEASURE, REG_WORK_CRC, REG_WORK_HIVE_ROOT, REG_WORK_HIVE_DIR,
+                REG_WORK_JOURNAL_PAGE, REG_WORK_HIVE_READ, REG_WORK_PAGE_COMPARE, REG_WORK_LOG_COMPARE,
+                REG_WORK_READ_PAGES, REG_WORK_COUNT };
+void registry_test_work_begin(void);
+uint32_t registry_test_work_end(uint32_t out[REG_WORK_COUNT]);     /* all of it together */
+uint32_t registry_test_name_hash(const char *name);
 uint32_t registry_test_unlocked_marks(void);
 /* 1 when the last stop record was written with interrupts on. */
 uint32_t registry_test_stop_interruptible(void);
@@ -634,7 +828,6 @@ void registry_test_hive_swap(uint32_t idx, reg_key_t ***parent, const char **pat
 /* ---- Hive Disk Layout ---- */
 
 #define REG_HIVE_DIR   "C:\\Impossible\\System\\Config\\Registry"
-#define REG_HIVE_COUNT 4    /* SYSTEM, SOFTWARE, HARDWARE, DEFAULT */
 
 /* A hive's dirty mark: saved, changed since, or being saved. The last stays if
  * the saving thread ends before its save does, so it too means unsaved. */
@@ -643,18 +836,28 @@ void registry_test_hive_swap(uint32_t idx, reg_key_t ***parent, const char **pat
 #define HIVE_MARK_SAVING  2u
 
 /* Save one hive and settle its dirty mark, under its save lock: 0, or -1 with
- * the mark set again.
- * hive_flush_due() spaces the periodic flush HIVE_FLUSH_PERIOD_NS apart. */
-#define HIVE_FLUSH_PERIOD_NS 2000000000ULL
+ * the mark set again. */
 #define HIVE_SAVE_LOCKS      16u
 uint32_t hive_save_lock_of(const char *path);
 int hive_flush(reg_key_t *root, const char *filepath, uint8_t *dirty);
-int hive_flush_due(uint64_t now_ns, uint64_t *next_ns);
 
-/* Flush dirty hives to disk (called every frame from the compositor loop, and
- * writing at most once every HIVE_FLUSH_PERIOD_NS).
- * Only writes hives whose dirty flag is set. */
-void registry_flush(void);
+/* Start the thread that saves changed hives, every HIVE_SAVE_PERIOD_MS. A hive
+ * whose save fails is tried again after registry_save_wait_ms() of the last
+ * wait, twice as long each time up to the longest; the others do not wait for it.
+ * Only once the scheduler is up: task_init() forgets every thread made before it.
+ * Does nothing in a boot that keeps the registry in memory. */
+#define HIVE_SAVE_PERIOD_MS      5000u
+#define HIVE_SAVE_PERIOD_MAX_MS  300000u
+#define REGISTRY_SAVER_STACK     16384u
+#define HIVE_LAST_TRIES          3u         /* saves of one hive at shutdown, while they fail */
+void registry_start_saver(void);
+uint32_t registry_save_wait_ms(uint32_t last_ms);
+
+/* The last save, before the volumes are closed. From its start every change of
+ * the registry is refused with ERROR_SHUTDOWN_IN_PROGRESS, so each one accepted is
+ * saved; it waits for a save that is running, and none starts after it.
+ * Returns as registry_flush_checked(). */
+int registry_end_saving(void);
 
 /* Flush dirty hives with status reporting, after any save of a hive already
  * running: power off and restart rest on it.  Returns 0 on success, or the
@@ -676,6 +879,18 @@ int registry_persistence_active(void);
 /* Save all hives to disk unconditionally (for clean shutdown). */
 void registry_save_all(void);
 
-/* Load all hive files from disk into the registry tree.
- * Called after VFS is mounted. Missing files are silently skipped. */
+/* Load every hive file into the tree and switch saving on. Before the defaults,
+ * which fill in what is missing. A missing file is skipped. With no C: there
+ * is nothing to load or save, and RegFlushKey() says so from then on. */
 void registry_load_hives(void);
+
+/* HKLM\HARDWARE\RegistryRecovery: a value for each hive, by its name, whose files could
+ * not all be read at this start. */
+#define REG_RECOVERY_PATH  "HARDWARE\\RegistryRecovery"
+#define REG_RECOVERY_OLDER 1u       /* settings may be older: a file was set aside */
+#define REG_RECOVERY_HELD  2u       /* changes are not saved until a restart reads the hive */
+int registry_boot_in_memory(int tests_in_image, int test, int debug);
+
+/* Add one to the saved number of this boot and return it, or 0 when it could
+ * not be written. Windows keeps it in the same value (BootId). */
+uint32_t registry_count_boot(void);

@@ -54,7 +54,7 @@ static struct ixfs_volume *ixfs_free_slot(void)
     if (ixfs_volumes_ensure() != 0)
         return (struct ixfs_volume *)0;
     for (vi = 0; vi < IXFS_MAX_VOLUMES; vi++)
-        if (!volumes[vi].in_use)
+        if (!ixfs_in_use(&volumes[vi]))
             return &volumes[vi];
     klog(LOG_ERROR, "ixfs", "IXFS: no free volume slot");
     return (struct ixfs_volume *)0;
@@ -63,8 +63,7 @@ static struct ixfs_volume *ixfs_free_slot(void)
 /* Publish a formatted or mounted volume: from here the VFS may use it. */
 static void ixfs_publish(struct ixfs_volume *vol)
 {
-    vol->in_use = 1;
-    __atomic_store_n(&vol->lock_word, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&vol->in_use, 1, __ATOMIC_RELEASE);
 }
 
 int ixfs_format(const struct blkdev *dev, const char *volume_name)
@@ -77,282 +76,247 @@ int ixfs_format(const struct blkdev *dev, const char *volume_name)
     return 0;
 }
 
+/* Give back what a mount or a format took; nothing owed is written. */
+void ixfs_volume_drop(struct ixfs_volume *vol)
+{
+    ixfs_journal_detach(vol);
+    ixfs_checksum_free(vol);
+    ixfs_table_free(vol->block_bitmap, vol->bitmap_bytes);
+    ixfs_table_free(vol->refcount_table, vol->refcount_bytes);
+    vol->block_bitmap = (uint8_t *)0;
+    vol->refcount_table = (uint8_t *)0;
+    vol->refcount_bytes = 0;
+}
+
+/* What an earlier mount left in a slot that is used again. */
+static void ixfs_volume_reset(struct ixfs_volume *vol, const struct blkdev *dev)
+{
+    ixfs_volume_drop(vol);
+    vol->dev = dev;
+    vol->read_only = 0;
+    vol->journal_refused = 0;
+    vol->tables_incomplete = 0;
+    vol->writes_lost = 0;
+    vol->nwithheld = 0;
+    vol->vnode_count = 0;
+    __builtin_memset(vol->ino_full, 0, sizeof(vol->ino_full));
+    __builtin_memset(vol->bitmap_dirty, 0, sizeof(vol->bitmap_dirty));
+    ixfs_cache_init(vol);
+}
+
+/* The layout of a volume of `total` blocks: superblock, bitmap, checksum
+ * table, inodes, journal, reference counts, snapshot table, data. 0 when it
+ * leaves no data block past the root folder's. */
+static int ixfs_layout(struct ixfs_superblock *sb, uint64_t total)
+{
+    uint64_t at = 1;
+
+    sb->s_version = IXFS_VERSION;
+    sb->s_total_blocks = total;
+    sb->s_total_inodes = IXFS_DEFAULT_INODES;
+    sb->s_bitmap_start = (uint32_t)at;
+    sb->s_bitmap_blocks = (uint32_t)((total + IXFS_BLOCKS_PER_GROUP - 1u) / IXFS_BLOCKS_PER_GROUP);
+    at += sb->s_bitmap_blocks;
+    sb->s_checksum_start = (uint32_t)at;
+    sb->s_checksum_blocks = (uint32_t)ixfs_csum_blocks(sb);
+    at += sb->s_checksum_blocks;
+    sb->s_inode_start = (uint32_t)at;
+    sb->s_inode_blocks = (uint32_t)((IXFS_DEFAULT_INODES * sizeof(struct ixfs_inode) + IXFS_BLOCK_SIZE - 1u) /
+                                    IXFS_BLOCK_SIZE);
+    at += sb->s_inode_blocks;
+    sb->s_journal_start = (uint32_t)at;
+    sb->s_journal_blocks = (uint32_t)ixfs_journal_size(total);
+    at += sb->s_journal_blocks;
+    sb->s_refcount_start = (uint32_t)at;
+    sb->s_refcount_blocks = IXFS_REFCOUNT_BLOCKS;
+    at += IXFS_REFCOUNT_BLOCKS;
+    sb->s_snapshot_start = (uint32_t)at;
+    at += IXFS_SNAPSHOT_BLOCKS;
+    sb->s_data_start = (uint32_t)at;
+    if (at + 1u >= total)
+        return 0;
+    sb->s_free_blocks = total - at - 1u;                /* the root folder has one */
+    return 1;
+}
+
+/* The whole checksum table to the disk, neighbours together. */
+static int ixfs_format_table(struct ixfs_volume *vol)
+{
+    const uint32_t blocks = vol->sb.s_checksum_blocks;
+    uint8_t *run = (uint8_t *)ixfs_table_alloc(IXFS_IO_BLOCKS * IXFS_BLOCK_SIZE);
+    uint32_t i, n = 0;
+    int rc = run ? 0 : -1;
+
+    for (i = 0; rc == 0 && i < blocks; i++) {
+        ixfs_checksum_image(vol, i, run + (uint64_t)n++ * IXFS_BLOCK_SIZE);
+        if (n == IXFS_IO_BLOCKS || i + 1u == blocks) {
+            rc = ixfs_run_write(vol, vol->sb.s_checksum_start + i + 1u - n, n, run);
+            n = 0;
+        }
+    }
+    ixfs_table_free(run, IXFS_IO_BLOCKS * IXFS_BLOCK_SIZE);
+    return rc;
+}
+
+/* Everything but the superblock, through the cache: a crash before the last
+ * step leaves a device no mount takes for a volume. */
+static int ixfs_format_blocks(struct ixfs_volume *vol)
+{
+    const struct ixfs_superblock *sb = &vol->sb;
+    struct ixfs_inode root;
+    struct ixfs_dir_entry *de;
+    uint32_t i;
+
+    __builtin_memset(vol->blk_buf, 0, IXFS_BLOCK_SIZE);
+    if (ixfs_disk_write(vol, 0, vol->blk_buf) != 0)
+        return -1;
+    for (i = 0; i < 2u; i++)        /* each area's record and descriptor: what the disk held before is no commit */
+        if (ixfs_disk_write(vol, ixfs_journal_area(sb, i), vol->blk_buf) != 0 ||
+            ixfs_disk_write(vol, ixfs_journal_area(sb, i) + 1u, vol->blk_buf) != 0)
+            return -1;
+    if (blkdev_sync(vol->dev) != 0)
+        return -1;
+    for (i = 0; i < sb->s_inode_blocks; i++)
+        if (ixfs_zero_block(vol, sb->s_inode_start + i) != 0)
+            return -1;
+    for (i = 0; i <= sb->s_data_start; i++)             /* the metadata and the root folder's block */
+        bitmap_set(vol->block_bitmap, i);
+    ixfs_init_groups(vol);
+    for (i = 0; i < sb->s_bitmap_blocks; i++) {
+        ixfs_bitmap_image(vol, i, vol->blk_buf);
+        if (ixfs_write_block(vol, sb->s_bitmap_start + i, vol->blk_buf) != 0)
+            return -1;
+    }
+    __builtin_memset(vol->snapshots, 0, sizeof(vol->snapshots));
+    if (ixfs_refcount_init(vol) != 0 || ixfs_refcount_flush(vol) != 0 || ixfs_snapshot_flush(vol) != 0)
+        return -1;
+
+    __builtin_memset(&root, 0, sizeof(root));
+    root.i_mode = IXFS_S_DIR | IXFS_PERM_DIR;
+    root.i_links = 1;
+    root.i_size = 2 * sizeof(struct ixfs_dir_entry);    /* . and .. */
+    root.i_blocks = 1;
+    root.i_extents[0].e_start = sb->s_data_start;
+    root.i_extents[0].e_count = 1;
+    root.i_extent_count = 1;
+    if (ixfs_write_inode(vol, IXFS_ROOT_INODE, &root) != 0)
+        return -1;
+    __builtin_memset(vol->blk_buf, 0, IXFS_BLOCK_SIZE);
+    de = (struct ixfs_dir_entry *)vol->blk_buf;
+    de[0].d_inode = IXFS_ROOT_INODE;
+    ixfs_strcpy(de[0].d_name, ".", IXFS_MAX_NAME);
+    de[1].d_inode = IXFS_ROOT_INODE;
+    ixfs_strcpy(de[1].d_name, "..", IXFS_MAX_NAME);
+    if (ixfs_write_block(vol, sb->s_data_start, vol->blk_buf) != 0)
+        return -1;
+
+    return ixfs_format_table(vol) == 0 && ixfs_cache_flush(vol) == 0 && blkdev_sync(vol->dev) == 0 ? 0 : -1;
+}
+
 /* Format `dev` as IXFS, building the volume in `vol`, which is not
  * published: the tests format a RAM disk into a volume of their own. */
 int ixfs_format_volume(struct ixfs_volume *vol, const struct blkdev *dev, const char *volume_name)
 {
-    uint32_t total_blocks;
-    uint32_t bitmap_blocks_needed;
-    uint32_t inode_blocks;
-    uint32_t checksum_blocks;
-    uint32_t used_blocks;
-    uint32_t i;
-    struct ixfs_inode root_inode;
-    struct ixfs_dir_entry root_dirs[2];
-    uint32_t root_data_block;
-    uint8_t *p;
+    struct ixfs_superblock *sb = &vol->sb;
+    uint64_t total;
 
     if (!blkdev_writable(dev)) {
         klog(LOG_ERROR, "ixfs", "IXFS: %s is read-only, not formatted", dev->name);
         return -1;
     }
-    vol->dev = dev;
-    vol->read_only = 0;   /* a reused slot may hold a read-only mount's flag */
-    vol->nwithheld = 0;
-    __builtin_memset(vol->ino_full, 0, sizeof(vol->ino_full));
-    vol->tables_incomplete = 0;
-    vol->writes_lost = 0;
-    ixfs_cache_init(vol);
+    ixfs_volume_reset(vol, dev);
     if (IXFS_DEV_SECTORS_PER_BLK(dev) == 0)
         return -1;
-    total_blocks = (uint32_t)(dev->sector_count / IXFS_DEV_SECTORS_PER_BLK(dev));
+    total = dev->sector_count / IXFS_DEV_SECTORS_PER_BLK(dev);
+    if (total > (uint64_t)IXFS_MAX_BLOCK_GROUPS * IXFS_BLOCKS_PER_GROUP) {
+        total = (uint64_t)IXFS_MAX_BLOCK_GROUPS * IXFS_BLOCKS_PER_GROUP;
+        klog(LOG_WARN, "ixfs", "IXFS format: %s is larger than a volume can be, its first %u blocks are used",
+             dev->name, total);
+    }
 
-    /* Calculate layout */
-    bitmap_blocks_needed = (total_blocks + (IXFS_BLOCK_SIZE * 8) - 1)
-                         / (IXFS_BLOCK_SIZE * 8);
-    inode_blocks = (IXFS_DEFAULT_INODES * sizeof(struct ixfs_inode)
-                   + IXFS_BLOCK_SIZE - 1) / IXFS_BLOCK_SIZE;
-    /* Checksum table: 1 uint32_t per block, 1024 entries per 4K block */
-    checksum_blocks = (total_blocks * sizeof(uint32_t) + IXFS_BLOCK_SIZE - 1)
-                    / IXFS_BLOCK_SIZE;
-
-    used_blocks = 1                    /* superblock */
-                + bitmap_blocks_needed /* bitmap */
-                + checksum_blocks      /* checksum table */
-                + inode_blocks         /* inodes */
-                + IXFS_JOURNAL_BLOCKS  /* journal */
-                + IXFS_REFCOUNT_BLOCKS /* refcount table */
-                + IXFS_SNAPSHOT_BLOCKS /* snapshot table */
-                + 1;                   /* root directory data block */
-
-    /* Build superblock */
-    p = (uint8_t *)&vol->sb;
-    for (i = 0; i < sizeof(struct ixfs_superblock); i++)
-        p[i] = 0;
-
+    __builtin_memset(sb, 0, sizeof(*sb));
+    if (!ixfs_layout(sb, total)) {
+        klog(LOG_ERROR, "ixfs", "IXFS format: %s is too small (%u blocks)", dev->name, total);
+        return -1;
+    }
     /* The volume's serial, never 0 (0 reads as none), and its format time
-     * when the clock has a real source. Both lie outside the CRC range. */
+     * when the clock has a real source. */
     do {
-        csprng_fill(&vol->sb.s_serial, sizeof(vol->sb.s_serial));
-    } while (vol->sb.s_serial == 0);
-    vol->sb.s_create_time   = wall_clock_time_sourced() ?
-                              filetime_to_unix_seconds(KeQuerySystemTime()) : 0;
-    vol->sb.s_magic         = IXFS_MAGIC;
-    vol->sb.s_version       = IXFS_VERSION;
-    vol->sb.s_block_size    = IXFS_BLOCK_SIZE;
-    vol->sb.s_total_blocks  = total_blocks;
-    vol->sb.s_free_blocks   = total_blocks - used_blocks;
-    vol->sb.s_total_inodes  = IXFS_DEFAULT_INODES;
-    vol->sb.s_free_inodes   = IXFS_DEFAULT_INODES - 2; /* inode 0 reserved, inode 1 root */
-    vol->sb.s_bitmap_start  = 1;
-    vol->sb.s_bitmap_blocks = bitmap_blocks_needed;
-    vol->sb.s_checksum_start = 1 + bitmap_blocks_needed;
-    vol->sb.s_checksum_blocks = checksum_blocks;
-    vol->sb.s_inode_start   = 1 + bitmap_blocks_needed + checksum_blocks;
-    vol->sb.s_inode_blocks  = inode_blocks;
-    vol->sb.s_data_start    = 1 + bitmap_blocks_needed + checksum_blocks
-                             + inode_blocks
-                             + IXFS_JOURNAL_BLOCKS
-                             + IXFS_REFCOUNT_BLOCKS
-                             + IXFS_SNAPSHOT_BLOCKS;
-    vol->sb.s_root_inode    = IXFS_ROOT_INODE;
-    vol->sb.s_journal_start = 1 + bitmap_blocks_needed + checksum_blocks
-                             + inode_blocks;
-    vol->sb.s_journal_blocks = IXFS_JOURNAL_BLOCKS;
-    vol->sb.s_journal_seq   = 0;
-    vol->sb.s_refcount_start = vol->sb.s_journal_start + IXFS_JOURNAL_BLOCKS;
-    vol->sb.s_refcount_blocks = IXFS_REFCOUNT_BLOCKS;
-    vol->sb.s_snapshot_start = vol->sb.s_refcount_start + IXFS_REFCOUNT_BLOCKS;
-    vol->sb.s_snapshot_count = 0;
+        csprng_fill(&sb->s_serial, sizeof(sb->s_serial));
+    } while (sb->s_serial == 0);
+    sb->s_create_time = wall_clock_time_sourced() ? filetime_to_unix_seconds(KeQuerySystemTime()) : 0;
+    sb->s_magic = IXFS_MAGIC;
+    sb->s_block_size = IXFS_BLOCK_SIZE;
+    sb->s_free_inodes = IXFS_DEFAULT_INODES - 2;        /* inode 0 reserved, inode 1 root */
+    sb->s_root_inode = IXFS_ROOT_INODE;
+    ixfs_strcpy((char *)sb->s_volume_name, volume_name ? volume_name : "IXFS", 32);
 
-    if (volume_name)
-        ixfs_strcpy((char *)vol->sb.s_volume_name, volume_name, 32);
-    else
-        ixfs_strcpy((char *)vol->sb.s_volume_name, "IXFS", 32);
+    vol->bitmap_bytes = (uint32_t)((total + 7u) / 8u);
+    vol->block_bitmap = (uint8_t *)ixfs_table_alloc(vol->bitmap_bytes);
+    if (!vol->block_bitmap || ixfs_checksum_alloc(vol) != 0)
+        goto fail;
+    if (ixfs_format_blocks(vol) != 0)
+        goto fail;
+    sb->s_table_crc = ixfs_checksum_table_crc(vol);
+    sb->s_checksum = ixfs_superblock_crc(sb);
+    __builtin_memset(vol->blk_buf, 0, IXFS_BLOCK_SIZE);
+    __builtin_memcpy(vol->blk_buf, sb, sizeof(*sb));
+    if (ixfs_disk_write(vol, 0, vol->blk_buf) != 0 || blkdev_sync(dev) != 0)
+        goto fail;
 
-    /* Compute superblock self-checksum (CRC32C of bytes 0..111) */
-    vol->sb.s_checksum = 0;  /* zero the field before computing */
-    vol->sb.s_checksum = ixfs_crc32c(&vol->sb, 112);
-
-    /* Write superblock */
-    if (ixfs_flush_superblock(vol) != 0) {
-        klog(LOG_ERROR, "ixfs", "IXFS format: cannot write superblock");
-        return -1;
-    }
-
-    /* Zero the bitmap blocks */
-    for (i = 0; i < bitmap_blocks_needed; i++) {
-        if (ixfs_zero_block(vol, vol->sb.s_bitmap_start + i) != 0)
-            return -1;
-    }
-
-    /* Zero the inode table blocks */
-    for (i = 0; i < inode_blocks; i++) {
-        if (ixfs_zero_block(vol, vol->sb.s_inode_start + i) != 0)
-            return -1;
-    }
-
-    /* Set up in-memory bitmap */
-    vol->bitmap_bytes = (total_blocks + 7) / 8;
-    vol->block_bitmap = (uint8_t *)kmalloc(vol->bitmap_bytes);
-    if (!vol->block_bitmap) return -1;
-
-    for (i = 0; i < vol->bitmap_bytes; i++)
-        vol->block_bitmap[i] = 0;
-
-    /* Mark metadata blocks as used in bitmap */
-    for (i = 0; i < used_blocks; i++)
-        bitmap_set(vol->block_bitmap, i);
-
-    /* Flush bitmap to disk */
-    ixfs_bitmap_touch_all(vol);
-    if (ixfs_flush_bitmap(vol) != 0)
-        return -1;
-
-    /* Initialize block group descriptors */
-    ixfs_init_groups(vol);
-
-    /* Initialize write-ahead log */
-    if (ixfs_journal_init(vol) != 0)
-        return -1;
-
-    /* Initialize refcount table (all metadata blocks at refcount 1) */
-    if (ixfs_refcount_init(vol) != 0 || ixfs_refcount_flush(vol) != 0)
-        return -1;
-
-    /* Zero and initialize checksum table */
-    for (i = 0; i < checksum_blocks; i++) {
-        if (ixfs_zero_block(vol, vol->sb.s_checksum_start + i) != 0)
-            return -1;
-    }
-    vol->checksum_count = total_blocks;
-    vol->checksum_table = (uint32_t *)kmalloc(total_blocks * sizeof(uint32_t));
-    if (vol->checksum_table) {
-        for (i = 0; i < total_blocks; i++)
-            vol->checksum_table[i] = 0;
-        ixfs_checksum_dirty_init(vol);
-    }
-
-    /* Initialize snapshot table (empty) */
-    {
-        uint8_t *p2 = (uint8_t *)vol->snapshots;
-        for (i = 0; i < sizeof(vol->snapshots); i++)
-            p2[i] = 0;
-    }
-    if (ixfs_snapshot_flush(vol) != 0)
-        return -1;
-
-    /* Create root directory inode (inode 1) */
-    p = (uint8_t *)&root_inode;
-    for (i = 0; i < sizeof(struct ixfs_inode); i++)
-        p[i] = 0;
-
-    root_data_block = vol->sb.s_data_start; /* first data block */
-    root_inode.i_mode      = IXFS_S_DIR | IXFS_PERM_DIR;
-    root_inode.i_links     = 1;
-    root_inode.i_size      = 2 * sizeof(struct ixfs_dir_entry); /* . and .. */
-    root_inode.i_blocks    = 1;
-    root_inode.i_extents[0].e_start = (uint64_t)root_data_block;
-    root_inode.i_extents[0].e_count = 1;
-    root_inode.i_extent_count = 1;
-
-    if (ixfs_write_inode(vol, IXFS_ROOT_INODE, &root_inode) != 0)
-        return -1;
-
-    /* Write root directory data block with . and .. */
-    for (i = 0; i < IXFS_BLOCK_SIZE; i++)
-        vol->blk_buf[i] = 0;
-
-    p = (uint8_t *)&root_dirs[0];
-    for (i = 0; i < sizeof(root_dirs); i++)
-        p[i] = 0;
-
-    root_dirs[0].d_inode = IXFS_ROOT_INODE;
-    ixfs_strcpy(root_dirs[0].d_name, ".", IXFS_MAX_NAME);
-    root_dirs[1].d_inode = IXFS_ROOT_INODE;
-    ixfs_strcpy(root_dirs[1].d_name, "..", IXFS_MAX_NAME);
-
-    p = (uint8_t *)root_dirs;
-    for (i = 0; i < sizeof(root_dirs); i++)
-        vol->blk_buf[i] = p[i];
-
-    if (ixfs_write_block(vol, root_data_block, vol->blk_buf) != 0)
-        return -1;
-
-    klog(LOG_DEBUG, "ixfs", "IXFS formatted: %u blocks, %u inodes, \"%s\"",
-           (uint64_t)total_blocks,
-           (uint64_t)IXFS_DEFAULT_INODES,
-           vol->sb.s_volume_name);
+    /* Memory is the disk's copy: from here every change goes through the journal. */
+    __builtin_memset(vol->checksum_dirty, 0, (sb->s_checksum_blocks + 7u) / 8u);
+    vol->checksum_ndirty = 0;
+    vol->sb_written = *sb;
+    if (ixfs_journal_attach(vol) != 0)
+        goto fail;
+    klog(LOG_DEBUG, "ixfs", "IXFS formatted: %u blocks, %u inodes, \"%s\"", total, (uint64_t)IXFS_DEFAULT_INODES,
+         sb->s_volume_name);
     return 0;
+fail:
+    klog(LOG_ERROR, "ixfs", "IXFS format: %s could not be written", dev->name);
+    ixfs_volume_drop(vol);
+    return -1;
 }
 
-/* Bitmap geometry is checked before anything is sized from it. The volume
- * fits the device and the 32-bit block addresses (so the bitmap, at most
- * 512 MiB, is sized exactly in bitmap_bytes); the bitmap declares exactly
- * the blocks its block count needs; and it lies in the metadata area after
- * the superblock, before the first data block and clear of every other
- * metadata extent (inodes, journal, refcounts, snapshots, checksums), and
- * no two metadata extents share a block, so no metadata write touches the
- * superblock, another structure or file data. */
+/* The volume's layout holds on this device (ixfs_layout_sound). */
 int ixfs_bitmap_geometry_ok(const struct ixfs_superblock *sb, const struct blkdev *dev)
 {
-    uint32_t spb = IXFS_DEV_SECTORS_PER_BLK(dev);
-    uint64_t dev_blocks = spb ? dev->sector_count / spb : 0;
-    uint64_t total = sb->s_total_blocks;
-    uint64_t need = (total + IXFS_BLOCK_SIZE * 8u - 1u) / (IXFS_BLOCK_SIZE * 8u);
-    uint64_t bm_end = (uint64_t)sb->s_bitmap_start + sb->s_bitmap_blocks;
+    const uint32_t spb = IXFS_DEV_SECTORS_PER_BLK(dev);
 
-    if (total == 0 || total > dev_blocks || total > 0xFFFFFFFFull)
-        return 0;
-    if (sb->s_bitmap_blocks != need || sb->s_bitmap_start < 1u)
-        return 0;
-    if (bm_end > sb->s_data_start || sb->s_data_start > total)
-        return 0;
-    /* The journal is mandatory: commit writes its header at the journal
-     * start, so a zero or truncated journal would land on the superblock or
-     * past the metadata area. */
-    if (sb->s_journal_start < 1u || sb->s_journal_blocks < 2u ||
-        (uint64_t)sb->s_journal_start + sb->s_journal_blocks > sb->s_data_start)
-        return 0;
-    /* The refcount table is read and written as IXFS_REFCOUNT_BLOCKS blocks
-     * whatever the superblock says, so that is the length checked. */
-    if (sb->s_refcount_start != 0 && sb->s_refcount_blocks != IXFS_REFCOUNT_BLOCKS)
-        return 0;
-    /* A checksum table covers every block: a shorter one would leave the
-     * blocks past its end with no checksum, read as never checked. */
-    if (sb->s_checksum_start != 0 &&
-        sb->s_checksum_blocks != (total * sizeof(uint32_t) + IXFS_BLOCK_SIZE - 1u) / IXFS_BLOCK_SIZE)
-        return 0;
-    {
-        /* The superblock, the bitmap and every other metadata extent, at the
-         * length its users access (a zero start is absent): each lies in the
-         * metadata area and no two share a block, so no metadata write lands
-         * on another structure. */
-        const uint64_t ext[7][2] = {
-            { 0u,                   1u },
-            { sb->s_bitmap_start,   sb->s_bitmap_blocks },
-            { sb->s_inode_start,    sb->s_inode_blocks },
-            { sb->s_journal_start,  sb->s_journal_blocks },
-            { sb->s_refcount_start, sb->s_refcount_start ? IXFS_REFCOUNT_BLOCKS : 0u },
-            { sb->s_snapshot_start, sb->s_snapshot_start ? IXFS_SNAPSHOT_BLOCKS : 0u },
-            { sb->s_checksum_start, sb->s_checksum_start ? sb->s_checksum_blocks : 0u },
-        };
-        uint32_t k, m;
+    return ixfs_layout_sound(sb, spb ? dev->sector_count / spb : 0);
+}
 
-        for (k = 0; k < 7u; k++) {
-            if (ext[k][1] == 0)
-                continue;
-            if (ext[k][0] + ext[k][1] > sb->s_data_start)
-                return 0;
-            for (m = k + 1u; m < 7u; m++) {
-                if (ext[m][1] == 0)
-                    continue;
-                if (ext[k][0] < ext[m][0] + ext[m][1] && ext[m][0] < ext[k][0] + ext[k][1])
-                    return 0;
-            }
-        }
+/* A superblock that does not meet its checksum says nothing: not the version, which decides whether there
+ * are a journal and checksums at all, nor where they are. So it is not mounted (-1), as the host reader has it,
+ * and a boot takes the other slot. Every formatter and commit writes the checksum, so a zero is one that was
+ * lost. */
+static int ixfs_mount_superblock(const struct ixfs_volume *vol)
+{
+    const uint32_t computed = ixfs_superblock_crc(&vol->sb);
+
+    if (computed == vol->sb.s_checksum)
+        return 0;
+    klog(LOG_ERROR, "ixfs", "IXFS: superblock checksum mismatch (stored=0x%x, computed=0x%x): not mounted",
+         (uint64_t)vol->sb.s_checksum, (uint64_t)computed);
+    return -1;
+}
+
+/* A checksum table that is missing, cannot be read whole or fails its own
+ * check proves nothing about the blocks it covers, so the volume is only read. With the last
+ * transaction not looked at either, the table's whole blocks may be of two transactions, as the
+ * blocks they vouch for may, and nothing tells which: then none of the table is used. */
+void ixfs_mount_checksums(struct ixfs_volume *vol)
+{
+    if (vol->sb.s_checksum_start != 0 && vol->sb.s_checksum_blocks != 0 && ixfs_checksum_load(vol) == 0)
+        return;
+    if (vol->sb.s_version >= 3u && vol->journal_refused)
+        ixfs_checksum_free(vol);
+    vol->tables_incomplete = 1;
+    if (!vol->read_only) {
+        klog(LOG_WARN, "ixfs", "IXFS: checksum table missing or unreadable, volume mounted read-only");
+        vol->read_only = 1;
     }
-    return 1;
 }
 
 /* Load the refcount and snapshot tables at mount and decide whether the
@@ -360,24 +324,6 @@ int ixfs_bitmap_geometry_ok(const struct ixfs_superblock *sb, const struct blkde
  * table cannot be read, is mounted read-only (Q94). */
 void ixfs_mount_tables(struct ixfs_volume *vol)
 {
-    /* A superblock whose stored checksum is wrong is not trusted: the volume
-     * is only read, so no flush writes a fresh checksum over the damage, and
-     * it gives no sizes. Every formatter and flush writes the checksum, so a
-     * zero is one that was lost. */
-    {
-        uint32_t saved = vol->sb.s_checksum;
-        uint32_t computed;
-
-        vol->sb.s_checksum = 0;
-        computed = ixfs_crc32c(&vol->sb, 112);
-        vol->sb.s_checksum = saved;
-        if (computed != saved) {
-            klog(LOG_WARN, "ixfs", "superblock checksum mismatch (stored=0x%x, computed=0x%x), mounted read-only",
-                 (uint64_t)saved, (uint64_t)computed);
-            vol->sb_damaged = 1;
-            vol->read_only = 1;
-        }
-    }
     /* A declared refcount table that cannot be read would steer copy-on-
      * write from a partial table; the volume is then only read. */
     if (vol->sb.s_refcount_start != 0) {
@@ -407,28 +353,190 @@ void ixfs_mount_tables(struct ixfs_volume *vol)
         klog(LOG_WARN, "ixfs", "IXFS: volume carries snapshots, mounted read-only");
         vol->read_only = 1;
     }
-    /* A checksum table that cannot be read whole keeps the volume read-only:
-     * its unread entries would be flushed back as zeros over the stored
-     * checksums of every block they cover. */
-    /* Every formatter writes one, so a volume declaring none has lost it
-     * (its position lies outside the superblock CRC): nothing it holds can be
-     * verified, and it mounts read-only too. */
-    if (vol->sb.s_checksum_start == 0 || vol->sb.s_checksum_blocks == 0 || ixfs_checksum_load(vol) != 0) {
-        vol->tables_incomplete = 1;
-        if (!vol->read_only) {
-            klog(LOG_WARN, "ixfs", "IXFS: checksum table missing or unreadable, volume mounted read-only");
-            vol->read_only = 1;
-        }
-    }
 }
 
 int ixfs_init(const struct blkdev *dev)
 {
     struct ixfs_volume *vol = ixfs_free_slot();
 
-    if (!vol || ixfs_mount_volume(vol, dev) != 0)
+    if (!vol || ixfs_mount_system(vol, dev) != 0)
         return -1;
     ixfs_publish(vol);
+    return 0;
+}
+
+/* What the superblock's reads gave: the last of them, and whether the one before was the same. */
+struct ixfs_sb_reads {
+    void *last;
+    int   have, agree;
+};
+
+/* Two reads in a row agree and it meets its own checksum. */
+static int ixfs_proof_superblock(struct ixfs_volume *vol, uint32_t block, void *buf, void *arg)
+{
+    const struct ixfs_superblock *sb = (const struct ixfs_superblock *)buf;
+    struct ixfs_sb_reads *r = (struct ixfs_sb_reads *)arg;
+
+    (void)vol;
+    (void)block;
+    r->agree = r->have && __builtin_memcmp(buf, r->last, IXFS_HEAD_SIZE) == 0;
+    r->have = 1;
+    __builtin_memcpy(r->last, buf, IXFS_HEAD_SIZE);
+    return r->agree && ixfs_superblock_crc(sb) == sb->s_checksum;
+}
+
+static int ixfs_read_superblock(struct ixfs_volume *vol)
+{
+    struct ixfs_sb_reads r = { kmalloc(IXFS_HEAD_SIZE), 0, 0 };
+
+    if (!r.last)
+        return -1;
+    /* A damaged one that reads the same twice goes on to the checks, which say what is wrong. One that never
+     * does is not used: a whole one read once may be an older one. */
+    (void)ixfs_read_proved(vol, 0, IXFS_HEAD_SIZE, vol->blk_buf, ixfs_proof_superblock, &r, IXFS_READS_MAX);
+    if (r.agree)
+        __builtin_memcpy(&vol->sb, r.last, sizeof(vol->sb));
+    else if (r.have)
+        klog(LOG_ERROR, "ixfs", "IXFS: no two reads of the superblock agree: not mounted");
+    kfree(r.last);
+    return r.agree ? 0 : -1;
+}
+
+/* The version decides what may be done with the volume. -1: nothing. */
+static int ixfs_mount_version(struct ixfs_volume *vol)
+{
+    if (vol->sb.s_magic != IXFS_MAGIC) {
+        klog(LOG_ERROR, "ixfs", "IXFS: bad magic (0x%x, expected 0x%x)", (uint64_t)vol->sb.s_magic,
+             (uint64_t)IXFS_MAGIC);
+        return -1;
+    }
+    if (vol->sb.s_version == 0 || vol->sb.s_version > IXFS_VERSION) {
+        klog(LOG_ERROR, "ixfs", "IXFS: unsupported version %u", (uint64_t)vol->sb.s_version);
+        return -1;
+    }
+    if (vol->sb.s_version < IXFS_VERSION) {
+        vol->read_only = 1;
+        klog(LOG_WARN, "ixfs", "v%u volume mounted read-only: only version %u is written",
+             (uint64_t)vol->sb.s_version, (uint64_t)IXFS_VERSION);
+    }
+    return 0;
+}
+
+/* Read the superblock and take nothing from the volume before its version and
+ * its layout hold. */
+static int ixfs_mount_identity(struct ixfs_volume *vol)
+{
+    if (ixfs_read_superblock(vol) != 0) {
+        klog(LOG_ERROR, "ixfs", "IXFS: cannot read superblock");
+        return -1;
+    }
+    if (ixfs_mount_version(vol) != 0)
+        return -1;
+    if (!ixfs_bitmap_geometry_ok(&vol->sb, vol->dev)) {
+        klog(LOG_ERROR, "ixfs", "IXFS: bitmap geometry invalid (%u blocks, bitmap %u+%u)",
+             (uint64_t)vol->sb.s_total_blocks, (uint64_t)vol->sb.s_bitmap_start,
+             (uint64_t)vol->sb.s_bitmap_blocks);
+        return -1;
+    }
+    return ixfs_mount_superblock(vol);
+}
+
+/* Finish or refuse the last transaction before anything else is read, since
+ * its blocks may be any of the volume's. 0, or -1 when the device must not be
+ * mounted: it has blocks to replay and takes no write. */
+static int ixfs_mount_journal(struct ixfs_volume *vol)
+{
+    /* After a replay the superblock is the transaction's, never another read of block 0: an older one, whole
+     * but one commit behind, would have the next commit write over the journal area the last one is in. */
+    switch (ixfs_journal_recover(vol, blkdev_writable(vol->dev), &vol->sb)) {
+    case IXFS_JR_CLEAN:
+    case IXFS_JR_REPLAYED:
+        return 0;
+    case IXFS_JR_REFUSED:
+        klog(LOG_WARN, "ixfs", "IXFS: journal damaged or unreadable, with no commit waiting in it: mounted read-only");
+        vol->read_only = 1;
+        vol->journal_refused = 1;
+        return 0;
+    case IXFS_JR_WAITS:
+        klog(LOG_ERROR, "ixfs", "IXFS: %s may hold a commit in a journal that is damaged or does not read: not mounted",
+             vol->dev->name);
+        return -1;
+    default:
+        klog(LOG_ERROR, "ixfs", "IXFS: %s holds changes that cannot be written to their places, not mounted",
+             vol->dev->name);
+        return -1;
+    }
+}
+
+/* The block bitmap. One block of it that fails its checksum is taken as all
+ * used, and the volume is only read. */
+static int ixfs_mount_bitmap(struct ixfs_volume *vol)
+{
+    uint32_t i;
+
+    vol->bitmap_bytes = (uint32_t)((vol->sb.s_total_blocks + 7u) / 8u);
+    vol->block_bitmap = (uint8_t *)ixfs_table_alloc(vol->bitmap_bytes);
+    if (!vol->block_bitmap) {
+        klog(LOG_ERROR, "ixfs", "IXFS: cannot allocate bitmap (%u bytes)", (uint64_t)vol->bitmap_bytes);
+        return -1;
+    }
+    for (i = 0; i < vol->sb.s_bitmap_blocks; i++) {
+        const uint64_t at = (uint64_t)i * IXFS_BLOCK_SIZE;
+        const uint64_t left = vol->bitmap_bytes - at;
+
+        if (ixfs_read_block(vol, vol->sb.s_bitmap_start + i, vol->blk_buf) != 0) {
+            if (!vol->j.damaged)
+                return -1;
+            __builtin_memset(vol->blk_buf, 0xFF, IXFS_BLOCK_SIZE);
+            vol->tables_incomplete = 1;
+        }
+        __builtin_memcpy(vol->block_bitmap + at, vol->blk_buf, left < IXFS_BLOCK_SIZE ? left : IXFS_BLOCK_SIZE);
+    }
+    vol->sb_written = vol->sb;
+    ixfs_init_groups(vol);
+    return 0;
+}
+
+static int ixfs_mount_steps(struct ixfs_volume *vol)
+{
+    struct ixfs_vnode *root;
+
+    if (ixfs_mount_identity(vol) != 0)
+        return -1;
+    if (vol->sb.s_version >= 3u && ixfs_mount_journal(vol) != 0)
+        return -1;
+    /* A device without a write path mounts read-only whatever the format. */
+    if (!blkdev_writable(vol->dev)) {
+        vol->read_only = 1;
+        klog(LOG_WARN, "ixfs", "%s has no write path: mounted read-only", vol->dev->name);
+    }
+    ixfs_mount_checksums(vol);
+    if (ixfs_mount_bitmap(vol) != 0)
+        return -1;
+    ixfs_mount_tables(vol);
+    if (!vol->read_only && !vol->j.damaged && ixfs_journal_attach(vol) != 0) {
+        klog(LOG_WARN, "ixfs", "IXFS: no memory for the journal, volume mounted read-only");
+        vol->read_only = 1;
+    }
+    ixfs_settle(vol);
+
+    /* A writable volume is checked once, before anything can use it, and what
+     * the check marks used is committed first: until then the allocator could
+     * hand out a block the last commit calls free and a file owns. */
+    if (!vol->read_only) {
+        (void)ixfs_mount_check(vol, (struct ixfs_fsck_report *)0);
+        ixfs_settle(vol);
+        if (!vol->read_only && ixfs_commit(vol) != 0 && !vol->read_only)
+            ixfs_enter_read_only(vol);
+    }
+
+    root = ixfs_get_vnode(vol, IXFS_ROOT_INODE);
+    if (!root) {
+        klog(LOG_ERROR, "ixfs", "IXFS: cannot read root inode");
+        return -1;
+    }
+    ixfs_strcpy(root->node.name, "C:\\", VFS_MAX_NAME);
+    root->node.type = VFS_DIRECTORY | VFS_MOUNTPOINT;
     return 0;
 }
 
@@ -436,134 +544,29 @@ int ixfs_init(const struct blkdev *dev)
  * into a volume of their own through the same path C: takes. */
 int ixfs_mount_volume(struct ixfs_volume *vol, const struct blkdev *dev)
 {
-    uint32_t i;
-    uint8_t *p;
-
-    vol->dev = dev;
-    ixfs_cache_init(vol);
-    vol->vnode_count = 0;
-
-    /* Read block 0 (superblock) */
-    if (ixfs_read_block(vol, 0, vol->blk_buf) != 0) {
-        klog(LOG_ERROR, "ixfs", "IXFS: cannot read superblock");
+    ixfs_volume_reset(vol, dev);
+    if (ixfs_mount_steps(vol) != 0) {
+        ixfs_volume_drop(vol);
         return -1;
     }
-
-    /* Copy superblock from buffer */
-    p = (uint8_t *)&vol->sb;
-    for (i = 0; i < sizeof(struct ixfs_superblock); i++)
-        p[i] = vol->blk_buf[i];
-
-    /* Verify magic */
-    if (vol->sb.s_magic != IXFS_MAGIC) {
-        klog(LOG_ERROR, "ixfs", "IXFS: bad magic (0x%x, expected 0x%x)",
-               (uint64_t)vol->sb.s_magic, (uint64_t)IXFS_MAGIC);
-        return -1;
-    }
-
-    vol->tables_incomplete = 0;   /* a reused slot may hold an earlier mount's */
-    vol->writes_lost = 0;
-    vol->nwithheld = 0;
-    __builtin_memset(vol->ino_full, 0, sizeof(vol->ino_full));
-    if (vol->sb.s_version == 1) {
-        /* v1 volume: mount read-only for backward compatibility */
-        vol->read_only = 1;
-        klog(LOG_WARN, "ixfs", "v1 volume mounted read-only");
-    } else if (vol->sb.s_version != IXFS_VERSION) {
-        klog(LOG_ERROR, "ixfs", "IXFS: unsupported version %u",
-               (uint64_t)vol->sb.s_version);
-        return -1;
-    } else {
-        vol->read_only = 0;
-    }
-    /* A device without a write path mounts read-only whatever the format. */
-    if (!blkdev_writable(dev)) {
-        vol->read_only = 1;
-        klog(LOG_WARN, "ixfs", "%s has no write path: mounted read-only", dev->name);
-    }
-
-    if (!ixfs_bitmap_geometry_ok(&vol->sb, dev)) {
-        klog(LOG_ERROR, "ixfs", "IXFS: bitmap geometry invalid (%u blocks, bitmap %u+%u)",
-             (uint64_t)vol->sb.s_total_blocks, (uint64_t)vol->sb.s_bitmap_start,
-             (uint64_t)vol->sb.s_bitmap_blocks);
-        return -1;
-    }
-
-    /* Load block bitmap into memory */
-    vol->bitmap_bytes = (vol->sb.s_total_blocks + 7) / 8;
-    vol->block_bitmap = (uint8_t *)kmalloc(vol->bitmap_bytes);
-    if (!vol->block_bitmap) {
-        klog(LOG_ERROR, "ixfs", "IXFS: cannot allocate bitmap (%u bytes)",
-               (uint64_t)vol->bitmap_bytes);
-        return -1;
-    }
-
-    for (i = 0; i < vol->bitmap_bytes; i++)
-        vol->block_bitmap[i] = 0;
-
-    for (i = 0; i < vol->sb.s_bitmap_blocks; i++) {
-        uint32_t offset = i * IXFS_BLOCK_SIZE;
-        uint32_t remaining = vol->bitmap_bytes - offset;
-        uint32_t j;
-
-        if (remaining > IXFS_BLOCK_SIZE)
-            remaining = IXFS_BLOCK_SIZE;
-
-        if (ixfs_read_block(vol, vol->sb.s_bitmap_start + i, vol->blk_buf) != 0) {
-            kfree(vol->block_bitmap);
-            return -1;
-        }
-
-        for (j = 0; j < remaining; j++)
-            vol->block_bitmap[offset + j] = vol->blk_buf[j];
-    }
-
-    __builtin_memset(vol->bitmap_dirty, 0, sizeof(vol->bitmap_dirty));   /* memory is the disk's copy */
-    vol->sb_written = vol->sb;
-
-    /* Initialize block group descriptors from bitmap */
-    ixfs_init_groups(vol);
-
-    /* Check the journal (never replayed: Q93); a read-only mount leaves it
-     * for a writable one. */
-    if (!vol->read_only && ixfs_journal_recover(vol) != 0) {
-        /* An unusable journal is not replayed and not written over: the
-         * volume stays readable, read-only, for repair. */
-        klog(LOG_WARN, "ixfs", "IXFS: journal unusable, volume mounted read-only");
-        vol->read_only = 1;
-    }
-
-    ixfs_mount_tables(vol);
-
-    /* A writable volume is checked once, before anything can use it: what a
-     * crash leaves is put right, anything else makes it read-only. */
-    if (!vol->read_only)
-        (void)ixfs_mount_check(vol, (struct ixfs_fsck_report *)0);
-
-    /* Create root vnode */
-    {
-        struct ixfs_vnode *root = ixfs_get_vnode(vol, IXFS_ROOT_INODE);
-        if (!root) {
-            klog(LOG_ERROR, "ixfs", "IXFS: cannot read root inode");
-            kfree(vol->block_bitmap);
-            return -1;
-        }
-        ixfs_strcpy(root->node.name, "C:\\", VFS_MAX_NAME);
-        root->node.type = VFS_DIRECTORY | VFS_MOUNTPOINT;
-    }
-
-    {
-        uint64_t vol_mb = (uint64_t)vol->sb.s_total_blocks * IXFS_BLOCK_SIZE
-                        / (1024 * 1024);
-        klog(LOG_DEBUG, "ixfs", "IXFS: \"%s\" v%u, %u MiB, %u/%u blocks free, %u inodes",
-               vol->sb.s_volume_name,
-               (uint64_t)vol->sb.s_version,
-               vol_mb,
-               (uint64_t)vol->sb.s_free_blocks,
-               (uint64_t)vol->sb.s_total_blocks,
-               (uint64_t)vol->sb.s_total_inodes);
-    }
+    klog(LOG_DEBUG, "ixfs", "IXFS: \"%s\" v%u, %u MiB, %u/%u blocks free, %u inodes", vol->sb.s_volume_name,
+         (uint64_t)vol->sb.s_version, vol->sb.s_total_blocks * IXFS_BLOCK_SIZE / (1024 * 1024),
+         (uint64_t)vol->sb.s_free_blocks, (uint64_t)vol->sb.s_total_blocks, (uint64_t)vol->sb.s_total_inodes);
     return 0;
+}
+
+/* Mount `dev` as the system's volume. A damaged volume mounts read-only, to be looked at and put right; C: has
+ * to give its files as well, so its root folder has to open with its own entry. One that does not leaves C:
+ * unmounted: the boot does not succeed, and the loader's own rules choose the slot of the next one. */
+int ixfs_mount_system(struct ixfs_volume *vol, const struct blkdev *dev)
+{
+    if (ixfs_mount_volume(vol, dev) != 0)
+        return -1;
+    if (ixfs_root_lists(vol))
+        return 0;
+    klog(LOG_ERROR, "ixfs", "IXFS: the root folder does not list: not mounted as the system's volume");
+    ixfs_volume_drop(vol);
+    return -1;
 }
 
 struct vfs_fs_driver *ixfs_get_driver(void)
@@ -576,7 +579,7 @@ struct vfs_node *ixfs_get_root(void)
     uint32_t vi;
     struct ixfs_volume *vol = (struct ixfs_volume *)0;
     for (vi = 0; volumes && vi < IXFS_MAX_VOLUMES; vi++) {
-        if (volumes[vi].in_use) {
+        if (ixfs_in_use(&volumes[vi])) {
             vol = &volumes[vi];
             break;
         }
@@ -632,22 +635,49 @@ int ixfs_scrub(void)
 }
 
 /* Scrub a mounted volume that may be in use. Under the volume lock no write
- * moves a block or its checksum during the scan, and what is cached is put
- * on disk first, so the disk and the table describe the same blocks. A
- * failed flush latches the volume and the scan refuses. */
+ * moves a block or its checksum during the scan, and what is owed is committed
+ * first, so the disk and the table describe the same blocks. */
 int ixfs_scrub_live(struct ixfs_volume *vol, uint32_t *unproven)
 {
     int rc;
 
-    ixfs_vol_lock(vol);
-    if (!vol->read_only && (ixfs_cache_flush(vol) != 0 || ixfs_checksum_flush(vol) != 0))
-        ixfs_enter_read_only(vol);
-    rc = ixfs_scrub_volume(vol, unproven);
+    if (ixfs_vol_lock(vol) != 0)
+        return -1;
+    /* What a read-only volume still owes is newer than the disk: the two
+     * differ with no damage. */
+    if (vol->read_only ? vol->j.nused != 0 : ixfs_commit(vol) != 0)
+        rc = -1;
+    else
+        rc = ixfs_scrub_volume(vol, unproven);
     ixfs_vol_unlock(vol);
     return rc;
 }
 
-/* Read every data block of `vol` in use and hold it to its stored CRC32C.
+/* The checksum table's own blocks: each must be whole and the one in memory,
+ * in one of a few reads: an older whole one can come back once. One the next commit rewrites is left out. */
+static void ixfs_scrub_table(struct ixfs_volume *vol, uint32_t *buf, struct ixfs_scrub_result *res)
+{
+    uint32_t bi;
+    int bad;
+
+    for (bi = 0; vol->sb.s_version >= 3u && bi < vol->sb.s_checksum_blocks; bi++) {
+        if (vol->checksum_dirty[bi / 8u] & (1u << (bi % 8u)))
+            continue;
+        bad = ixfs_checksum_block_read(vol, bi, buf);
+        if (bad < 0) {
+            res->unreadable++;
+            continue;
+        }
+        res->checked++;
+        if (bad == 0)
+            continue;
+        klog(LOG_WARN, "ixfs", "scrub: checksum table block %u corrupted", (uint64_t)vol->sb.s_checksum_start + bi);
+        res->corrupted++;
+    }
+}
+
+/* Read every block of `vol` in use that has a checksum and hold it to it: the
+ * metadata too, but for what carries its own (ixfs_checksum_covers).
  * In use is what the bitmap marks and, when `in_use` is given, what the check
  * found some file or folder owns, marked or not. Every such block is read, one with no
  * stored checksum too: it counts as unverified when something owns it, and as
@@ -672,17 +702,20 @@ int ixfs_scrub_blocks(struct ixfs_volume *vol, const uint8_t *in_use, struct ixf
     buf = (uint8_t *)kmalloc(IXFS_BLOCK_SIZE);
     if (!buf) return -1;
 
-    /* The metadata below s_data_start is managed by subsystems that use
-     * direct I/O and keep no checksum here. */
-    for (i = vol->sb.s_data_start; i < vol->sb.s_total_blocks; i++) {
+    ixfs_scrub_table(vol, (uint32_t *)buf, res);
+    for (i = 1; i < vol->sb.s_total_blocks; i++) {
         int owned = in_use && (in_use[i / 8u] & (1u << (i % 8u)));
-        uint32_t stored, computed;
+        uint32_t stored;
+        int bad;
 
+        if (!ixfs_checksum_covers(vol, i))
+            continue;
         if (!owned && !bitmap_test(vol->block_bitmap, (uint32_t)i))
             continue;
 
         /* Read directly from disk (bypass cache for integrity) */
-        if (ixfs_disk_read(vol, (uint32_t)i, buf) != 0) {
+        bad = ixfs_disk_read_sound(vol, (uint32_t)i, buf);
+        if (bad < 0) {
             res->unreadable++;
             continue;
         }
@@ -692,10 +725,9 @@ int ixfs_scrub_blocks(struct ixfs_volume *vol, const uint8_t *in_use, struct ixf
                 res->unverified++;
             continue;
         }
-        computed = ixfs_block_checksum(buf);
-        if (computed != stored) {
+        if (bad) {
             klog(LOG_WARN, "ixfs", "scrub: block %u corrupted (stored=0x%x, computed=0x%x)",
-                   i, (uint64_t)stored, (uint64_t)computed);
+                   i, (uint64_t)stored, (uint64_t)ixfs_block_checksum(buf));
             res->corrupted++;
         }
         res->checked++;

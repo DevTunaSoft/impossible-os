@@ -139,16 +139,59 @@ int lapic_send_sipi(uint8_t target_apic_id, uint8_t vector_page, struct smp_wait
 /* Calibrate the LAPIC timer via a 3-tier waterfall:
  *   Tier 1: MSR/CPUID (instant, no PIT) -- Hyper-V MSR, VMware/KVM
  *           CPUID 0x40000010, Intel CPUID 0x15 core-crystal rate
- *   Tier 2: HPET / ACPI PM Timer measurement (10ms window, no PIT)
- *   Tier 3: PIT channel 2 (10ms, only if PCAT_COMPAT && !HW_REDUCED)
+ *   Tier 2: HPET / ACPI PM Timer measurement (five 3 ms readings, no PIT)
+ *   Tier 3: PIT channel 2 (five 3 ms readings, only if PCAT_COMPAT && !HW_REDUCED)
  * Every tier's value passes a plausibility range check before success.
  * On total failure ticks_per_ms stays 0 and the timer HAL halts or
  * falls back to the PIT -- no guessed frequency ever drives the tick. */
 void lapic_timer_calibrate(void);
 
+/* The last resort of a machine that would halt for want of a tick: measure
+ * against the TSC, at the rate the loader gave it. Returns 1 with a rate. A
+ * loader that had no PM timer took its rate from UEFI Stall, which may run
+ * long, so the tick may run slow by as much. */
+int lapic_timer_calibrate_tsc(void);
+
+/* What a LAPIC rate is measured with. `restart` starts the LAPIC timer from
+ * 0xFFFFFFFF, 0 = it could not. `count` reads it counting down, and `ref` reads
+ * a counter that counts up at `ref_hz` within `ref_mask`. `cycles` are those of
+ * the TSC since the restart; its rate need not be known, and it is null where the
+ * reference is the TSC, which does not wrap. `wrapped` is for a
+ * reference too short for the TSC to tell its wrap, which knows it itself. */
+struct lapic_cal_source {
+    int      (*restart)(void *ctx);
+    uint32_t (*count)(void *ctx);
+    uint64_t (*ref)(void *ctx);
+    uint64_t (*cycles)(void *ctx);
+    int      (*wrapped)(void *ctx);
+    void      *ctx;
+    uint64_t   ref_hz;
+    uint64_t   ref_mask;
+    int        dead;                        /* out: the reference stands still */
+};
+
+/* LAPIC timer counts per ms, 0 = no rate: the median of five readings, right
+ * within 1% with any two of them wrong. A pause of the host only has a reading
+ * taken again. */
+uint32_t lapic_cal_rate(struct lapic_cal_source *src);
+
+/* Fill in the real LAPIC timer beside the reference that `src` holds. Touches
+ * no device. */
+void lapic_cal_use_timer(struct lapic_cal_source *src, int ref_is_tsc);
+
+/* The HPET as the reference; its `ctx` may name the registers of another. */
+struct lapic_cal_source lapic_cal_hpet(void);
+
+/* 1 once `status` of PIT channel 2 shows its count loaded, 0 when it never does. */
+int lapic_cal_pit_loaded(uint8_t (*status)(void));
+
+/* Let the PIC's interrupts through this CPU's LAPIC, for a machine whose IOAPIC
+ * does not work: lapic_init() masked the pin they arrive on. */
+void lapic_accept_pic(void);
+
 /* Start the LAPIC timer in periodic mode at the given frequency (Hz)
  * on LAPIC_TIMER_VECTOR. Uses the calibrated frequency from
- * lapic_timer_calibrate(), or a hardcoded fallback. */
+ * lapic_timer_calibrate(). */
 void lapic_timer_init(uint32_t hz);
 
 /* Reprogram the BSP heartbeat rate (KeSetTimerResolution path).

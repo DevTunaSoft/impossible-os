@@ -44,18 +44,20 @@ title: "TODO-05 -- Screensaver, Widgets & Display"
 
 | ⭐  | Order | Deliverable                                                                                             | Depends On                                                                                   | Status |
 | --- | :---: | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | :----: |
-| 💎  |   1   | §1 Screensaver system -- idle tracking, `scr_entry_fn` API, 5 built-ins, dismiss                        | add `g_last_input_ticks` to WM; `system_get_ticks()`; `image_load()` for logo              |  [ ]   |
+| 💎  |   1   | §1 Screensaver system -- idle tracking, `scr_entry_fn` API, Blank, dismiss                        | add `g_last_input_ticks` to WM; `system_get_ticks()`; `image_load()` for logo              |  [ ]   |
 | 💎  |   2   | §2 Screensaver → lock bridge -- `RequirePassword` Registry; dismiss → lock screen                       | §1; 09-desktop-shell/TODO-06-security-accounts.md §8 lock screen `lock_screen_show()`                                             |  [ ]   |
 | ⭐  |   3   | §3 Widget framework -- `struct widget`, `WGT_*` lifecycle, compositor layer, drag, Registry positions   | compositor tick (exists); `gfx_acrylic()`; `registry_set/get()` for positions               |  [ ]   |
 | ⭐  |   4   | §4 Built-in widgets -- Analog Clock, CPU Meter, RAM Monitor, Mini Calendar, Quick Notes                  | §3 framework; `system_get_ticks()` clock; `sched_get_task_list()` (09-desktop-shell/TODO-12 §7)             |  [ ]   |
 | 💎  |   5   | §5 Display management -- `display_enum_modes()`, current mode Registry, `desk.cpl` dropdown update      | `boot_info->gop_modes[]` (exists); `desk.cpl` stub (09-desktop-shell/TODO-11 §3)                            |  [ ]   |
 | 💎  |   6   | §6 Multi-monitor stubs -- `struct monitor`, `monitor_enum()`, virtual coordinate space stubs             | §5; no hardware dep (stubs only)                                                             |  [ ]   |
-| 💎 | 7 | §7 Import Screensavers | `10-platform-services/TODO-07` §7 (PE programs run), `TODO-13` §2 | [ ] |
+| 💎 | 7 | §7 Import Screensavers | `11-apps/TODO-15` §1 | [ ] |
 | 💎 | 8 | §8 Screen saver selector -- list, live preview, each saver's settings, wait and password | §1; §2; §7 | [ ] |
 
 ---
 
 ## 1. Screensaver System
+
+**Release:** later
 
 **Design:** [`shell.md#lock-and-sign-in-screens`](../../docs/design/shell.md#lock-and-sign-in-screens)
 
@@ -66,25 +68,19 @@ Idle detection: track `g_last_input_ticks` in WM input handler. PIT tick compari
 > [!NOTE]
 > **Idle tracking**: add `uint64_t g_last_input_ticks` global to `wm.c`; update to `system_get_ticks()` on any `WM_MOUSE_MOVE`, `WM_MOUSE_DOWN`, or `WM_KEYDOWN` event in the WM event dispatcher. **Idle check**: in compositor tick (called ~60 Hz): `if (system_get_ticks() - g_last_input_ticks > idle_ticks)` → `scr_launch()`. `idle_ticks = registry_get("HKCU\\...\\IdleTimeout") * 60 * TICKS_PER_SEC`. **Launch**: `fb_lock_compositor()` → allocate full-screen `gfx_surface_t` (PMM backed) → call `scr_fn(SCR_INIT, surf)` → enter screensaver loop (blocking compositor main loop or separate task). **Frame loop**: call `scr_fn(SCR_FRAME, surf)` → `fb_blit(surf)` → `sleep_ms(16)` (≈60 fps). **Dismiss**: on any input event in screensaver mode → `scr_fn(SCR_CLOSE, surf)` → `pmm_free()` surface → `fb_unlock_compositor()` → resume normal compositor. **Built-ins**: `typedef void (*scr_entry_fn_t)(int msg, gfx_surface_t *s)`. Five implementations:
 > - **Blank**: `SCR_FRAME` → `gfx_clear(s, 0xFF000000)`.
-> - **Starfield**: 200 star structs `{x, y, z}` init on `SCR_INIT`; each frame: advance `z`; project to screen; `gfx_put_pixel()` with brightness by depth.
-> - **Matrix**: 40 column structs `{x, y, speed}`; each frame: draw green FONT_MONO chars scrolling down; fade trail with alpha blend.
-> - **Bouncing Logo**: load the canonical logo mark `resources/logo/os_logo_128.png` (rendered from `resources/brand/logo.svg`) on `SCR_INIT`; each frame: advance position by velocity; flip velocity on edge collision; `gfx_blit()`. The mark is drawn unmodified: its colours are fixed (`docs/design/icons.md#the-logo-and-the-start-button`), so no recolouring on corner hits.
-> - **Clock**: `SCR_FRAME` → black fill → compute H/M/S hands from `system_get_ticks()`; `gfx_draw_line()` for each hand; hour numbers via `ttf_draw_string(FONT_UI, 14px)`.
 
 - [ ] Add `uint64_t g_last_input_ticks` to `wm.c`; update in mouse/keyboard event handlers
 - [ ] `void scr_check_idle(void)` -- compare ticks to timeout threshold; call `scr_launch()` on trip
 - [ ] `int scr_launch(int type)` -- `fb_lock_compositor()`; PMM surface alloc; `scr_fn(SCR_INIT)`; enter frame loop
 - [ ] `void scr_dismiss(void)` -- `scr_fn(SCR_CLOSE)`; PMM free; `fb_unlock_compositor()`
-- [ ] Blank: `gfx_clear(s, 0xFF000000)` on every SCR_FRAME
-- [ ] Starfield: 200-star `{float x,y,z}` array; depth projection; brightness from z
-- [ ] Matrix: 40-column `{int x,y; int speed; char chars[20]}` array; FONT_MONO green cascade
-- [ ] Bouncing Logo: `image_load()` of `os_logo_128.png` on SCR_INIT; velocity bounce off screen edges; logo drawn unmodified
-- [ ] Clock: hand angles from `uptime() % 43200` etc.; `gfx_draw_line()` h/m/s hands; `ttf_draw_string()` numerals
-- [ ] Registry: `HKCU\Software\Impossible\Screensaver\Type` (0–4); `IdleTimeout` (minutes, default 5)
+- [ ] Blank: `gfx_clear(s, 0xFF000000)` on every SCR_FRAME; it is the only saver the system draws, the others are the imported Screensavers (§7)
+- [ ] Registry: `HKCU\Software\Impossible\Screensaver\Program` (empty = Blank, else an imported saver); `IdleTimeout` (minutes, default 5)
 - [ ] `scr_check_idle()` called from compositor tick loop
-- [ ] Commit: `"desktop: screensaver -- idle tracking, scr_entry_fn API, Blank/Starfield/Matrix/Logo/Clock"`
+- [ ] Commit: `"desktop: screensaver -- idle tracking, scr_entry_fn API, Blank"`
 
 ## 2. Screensaver → Lock Screen
+
+**Release:** later
 
 **Design:** [`shell.md#lock-and-sign-in-screens`](../../docs/design/shell.md#lock-and-sign-in-screens)
 
@@ -102,6 +98,8 @@ After dismiss: if `HKCU\Software\Impossible\Screensaver\RequirePassword=1` (defa
 - [ ] Commit: `"desktop: screensaver lock bridge -- RequirePassword Registry, lock_screen_show() on dismiss"`
 
 ## 3. Desktop Widget Framework
+
+**Release:** later
 
 **Design:** [`controls.md#cards-and-settings-rows`](../../docs/design/controls.md#cards-and-settings-rows), [`shell.md#materials`](../../docs/design/shell.md#materials)
 
@@ -126,6 +124,8 @@ After dismiss: if `HKCU\Software\Impossible\Screensaver\RequirePassword=1` (defa
 
 ## 4. Built-in Widgets
 
+**Release:** later
+
 **Design:** [`controls.md#cards-and-settings-rows`](../../docs/design/controls.md#cards-and-settings-rows), [`shell.md#materials`](../../docs/design/shell.md#materials)
 
 Five widgets: **Analog Clock** (150×150, `gfx_draw_line` hands), **CPU Meter** (200×100, rolling 60-s bar), **RAM Monitor** (200×80, PMM filled bar), **Mini Calendar** (200×180, month grid), **Quick Notes** (200×150, editable text).
@@ -145,6 +145,8 @@ Five widgets: **Analog Clock** (150×150, `gfx_draw_line` hands), **CPU Meter** 
 - [ ] Commit: `"desktop: built-in widgets -- analog clock, CPU meter, RAM monitor, mini calendar, quick notes"`
 
 ## 5. Display Management
+
+**Release:** 1
 
 `display_enum_modes()` returns `boot_info->gop_modes[]` array. `display_get_current_mode()` from `gop_mode_selected`. Store in `HKLM\HARDWARE\Display\CurrentMode`. Update `desk.cpl` resolution `CTRL_DROPDOWN`. Stretch: `display_set_mode()` via VirtIO-GPU.
 
@@ -166,6 +168,8 @@ Five widgets: **Analog Clock** (150×150, `gfx_draw_line` hands), **CPU Meter** 
 
 ## 6. Multi-Monitor Stubs
 
+**Release:** later
+
 `struct monitor` (id, resolution, position, DPI, framebuffer_addr). `monitor_enum()`. Virtual coordinate space stub. Taskbar on primary. Window draggable across monitors.
 
 **Files:** extend `src/kernel/display.c`
@@ -182,21 +186,24 @@ Five widgets: **Analog Clock** (150×150, `gfx_draw_line` hands), **CPU Meter** 
 
 ## 7. Import Screensavers
 
+**Release:** 1
+
 > **Spawned-by:** root
 
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** screensavers
 
-Screensavers is developed in its own repository and proved on Windows. This section brings its program and tests here and runs them on the OS. §1 keeps the idle detection and the screensaver interface; the savers themselves (its Starfield, Matrix, Bouncing Logo and Clock items) come from here, as Silk, Starfield, Aurora, Glyphfall, Drift and Clock.
+Screensavers is developed in its own repository and proved on Windows. This section brings its whole source and its tests here and builds them; opening it on the desktop is `11-apps/TODO-15` §25. §1 keeps the idle detection and the screensaver interface; the savers themselves (its Starfield, Matrix, Bouncing Logo and Clock items) come from here, as Silk, Starfield, Aurora, Glyphfall, Drift and Clock.
 
 - [ ] Copy the pinned program with `python3 scripts/imports.py --pull screensavers` into `src/apps/screensavers/`
-- [ ] Build it in the OS build and run its engine tests there
-- [ ] Open Screensavers on the desktop and walk it by pointer and by keyboard
+- [ ] Build it in the OS build and run its engine tests on the build host
 - [ ] Propose what had to change here with `python3 scripts/imports.py --propose screensavers`
 - [ ] Commit: `"apps: Screensavers imported"`
 
 ## 8. Screen Saver Selector
+
+**Release:** later
 
 > **Spawned-by:** root
 

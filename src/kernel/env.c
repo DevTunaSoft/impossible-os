@@ -775,6 +775,12 @@ int env_unset(struct task *t, const char *name)
         t->environ[t->environ_count - 1] = NULL;   /* new terminator */
         t->environ_count--;
         t->environ_bytes -= vn;                    /* cached total: drop the victim */
+        {   /* the slot goes back as well: no more than the entries and the NULL is kept */
+            char **arr = (char **)krealloc(t->environ, (t->environ_count + 1u) * sizeof(char *));
+
+            if (arr)
+                t->environ = arr;
+        }
     }
     mutex_unlock(&t->environ_lock);
     env_str_free(victim, vn);
@@ -3085,44 +3091,57 @@ int env_create_empty_block(void **out_block)
     return env_wrap_block(empty, 2u, out_block);
 }
 
-int env_create_block(struct task *caller, const void *htoken, int inherit,
-                     void **out_block)
+static int env_apply_defaults(struct task *t, int user);
+
+/* Wrap a task's environment as a block of its own for the caller. */
+static int env_wrap_environ(struct task *t, void **out_block)
 {
     uint16_t *blk;
     uint32_t wchars;
+    /* Capped so the result is consumable by the Rtl expansion path. */
+    int rc = env_build_block_utf16(t, &blk, &wchars, ENV_CREATE_BLOCK_MAX_WCHARS);
+
+    if (rc != ENV_OK)
+        return rc;
+    rc = env_wrap_block(blk, wchars, out_block);
+    env_free_block_utf16(blk, wchars);
+    return rc;
+}
+
+/* The machine's environment, put together in a store nobody else sees. */
+static int env_create_machine_block(void **out_block)
+{
+    struct task *store = (struct task *)env_buf_alloc(sizeof(*store));
     int rc;
 
+    if (!store)
+        return ENV_ERR_NOMEM;
+    __builtin_memset(store, 0, sizeof(*store));
+    mutex_init(&store->environ_lock, "env-machine");
+    rc = env_apply_defaults(store, 0);
+    /* A value the environment refuses is left out of it. Without memory there is no
+     * telling what is missing. */
+    if (rc != ENV_ERR_NOMEM)
+        rc = env_wrap_environ(store, out_block);
+    env_free(store);
+    env_buf_free(store, sizeof(*store));
+    return rc;
+}
+
+int env_create_block(struct task *caller, const void *htoken, int inherit,
+                     void **out_block)
+{
     if (!out_block)
         return ENV_ERR_INVAL;
     *out_block = NULL;
     if (!caller)
         return ENV_ERR_INVAL;
 
-    /* Deferred Win32 branches -- refused explicitly, never fabricated (see the
-     * env.h contract). A per-user token needs a SID->hive map + LoadUserProfile;
-     * a no-inherit fresh block needs an SMP-safe runtime Registry snapshot. */
+    /* A token's block needs a SID->hive map + LoadUserProfile: refused, never
+     * fabricated (see the env.h contract). */
     if (htoken != NULL)
         return ENV_ERR_UNSUPPORTED;
-    if (!inherit)
-        return ENV_ERR_UNSUPPORTED;
-
-    /* Supported path: snapshot the caller's current environment (already the
-     * assembled system+user set) into a sorted UTF-16 double-NUL block. The
-     * environ snapshot serializes on caller->environ_lock and walks no Registry;
-     * a block over ENV_STR_KMALLOC_MAX shares the pre-existing unlocked-PMM
-     * exposure env_build_block_utf16 already carries (owner: the PMM bitmap SMP-
-     * locking work in 03-memory-concurrency/TODO-03), not a new hazard. Cap at
-     * ENV_CREATE_BLOCK_MAX_WCHARS so the result is consumable by the Rtl expansion
-     * path; an over-large environ returns ENV_ERR_NOSPACE. */
-    rc = env_build_block_utf16(caller, &blk, &wchars, ENV_CREATE_BLOCK_MAX_WCHARS);
-    if (rc != ENV_OK)
-        return rc;
-
-    /* Wrap the builder's block in the shared self-describing allocation, then drop
-     * the builder's copy -- the wrap owns the returned body. */
-    rc = env_wrap_block(blk, wchars, out_block);
-    env_free_block_utf16(blk, wchars);
-    return rc;
+    return inherit ? env_wrap_environ(caller, out_block) : env_create_machine_block(out_block);
 }
 
 void env_destroy_block(void *block)
@@ -3252,9 +3271,8 @@ int env_get_drive_cwd(struct task *t, char drive, char *out, uint32_t out_size)
  * Registry reads are best-effort: a missing/failed key leaves the synth base in
  * place, so this is safe even if registry_populate_defaults() partially failed.
  * env_init_kernel_task() applies this (or a hardcoded fallback) to PID 0 at boot.
- * Boot-context only (BSP, single-threaded when seeding PID 0): the Registry has
- * no SMP lock yet, so a concurrent AP mutation would race -- a pre-existing repo-
- * wide exposure owned by the registry SMP-locking work, not introduced here.
+ * All that is read comes from one snapshot, copied in one hold of the registry, so
+ * what another CPU changes meanwhile is in it whole or not at all.
  * =========================================================================== */
 
 /* Registry sources for the two Environment layers + the computed-var lookups. */
@@ -3321,51 +3339,120 @@ static void env_str_append(char *dst, uint32_t dst_size, uint32_t *pos,
     *pos = p;
 }
 
-/* Read one string value into out[]. 1: there is one, and it is not empty. 0: none, or
- * it does not fit, and out[] is empty. */
-static int env_reg_read_sz(HKEY hkey, const char *valname,
-                           char *out, uint32_t out_size)
+/* What the layers read, in the order of a snapshot's sources. */
+enum env_source { ENV_SRC_NAME, ENV_SRC_CPU, ENV_SRC_SYSTEM, ENV_SRC_USER, ENV_SRC_COUNT };
+
+/* The records of one snapshot. With no buffer there are none. */
+struct env_snapshot {
+    void    *buf;
+    uint32_t room;
+    uint32_t used;
+};
+
+#define ENV_SNAPSHOT_ROOM  4000u   /* holds the machine's keys as they ship */
+#define ENV_SNAPSHOT_TRIES 8u
+
+#ifdef KERNEL_TESTS
+static uint32_t s_env_snapshot_short;
+
+void env_test_snapshot_short(uint32_t tries)
 {
-    if (out_size == 0)
-        return 0;
-    out[0] = '\0';
-    return RegGetString(hkey, valname, out, out_size) == ERROR_SUCCESS && out[0];
+    __atomic_store_n(&s_env_snapshot_short, tries, __ATOMIC_RELAXED);
 }
 
-/* Record the first negative env_set result into *err (best-effort accumulator). */
-static void env_seed(struct task *t, const char *name, const char *value,
-                     int *err)
+/* For that many tries the keys have grown past the room by the time they are read. */
+static uint32_t env_snapshot_room(uint32_t room)
 {
-    int rc = env_set(t, name, value);
-    if (rc != ENV_OK && *err == ENV_OK)
+    uint32_t n = __atomic_load_n(&s_env_snapshot_short, __ATOMIC_RELAXED);
+
+    if (n)
+        __atomic_store_n(&s_env_snapshot_short, n - 1u, __ATOMIC_RELAXED);
+    return n ? 0u : room;
+}
+#else
+static uint32_t env_snapshot_room(uint32_t room)
+{
+    return room;
+}
+#endif
+
+/* Copy the first `n` sources. The room is taken outside the registry's lock, so the
+ * keys may have grown past it by the time they are copied: then with more. */
+static int env_snapshot_take(struct env_snapshot *snap, uint32_t n)
+{
+    const reg_source_t sources[ENV_SRC_COUNT] = {
+        [ENV_SRC_NAME]   = { HKEY_LOCAL_MACHINE, ENV_REG_COMPUTERNAME },
+        [ENV_SRC_CPU]    = { HKEY_LOCAL_MACHINE, ENV_REG_CPU },
+        [ENV_SRC_SYSTEM] = { HKEY_LOCAL_MACHINE, ENV_REG_SYSTEM_ENV },
+        [ENV_SRC_USER]   = { HKEY_CURRENT_USER, ENV_REG_USER_ENV },
+    };
+    uint32_t tries;
+
+    snap->room = ENV_SNAPSHOT_ROOM;
+    for (tries = 0; tries < ENV_SNAPSHOT_TRIES; tries++) {
+        snap->buf = env_buf_alloc(snap->room);
+        if (!snap->buf)
+            break;
+        if (reg_snapshot_values(sources, n, snap->buf, env_snapshot_room(snap->room), &snap->used) == ERROR_SUCCESS)
+            return ENV_OK;
+        env_buf_free(snap->buf, snap->room);
+        snap->room = snap->used + snap->used / 4u;
+    }
+    snap->buf = NULL;
+    snap->used = 0;
+    return ENV_ERR_NOMEM;
+}
+
+/* The record after R, or the first one when R is NULL. NULL: there are no more. */
+static const reg_record_t *env_snapshot_next(const struct env_snapshot *snap, const reg_record_t *r)
+{
+    const uint8_t *at;
+
+    if (!snap->used)
+        return (const reg_record_t *)0;
+    at = r ? (const uint8_t *)r + r->length : (const uint8_t *)snap->buf;
+    return at < (const uint8_t *)snap->buf + snap->used ? (const reg_record_t *)at : (const reg_record_t *)0;
+}
+
+static const reg_record_t *env_snapshot_find(const struct env_snapshot *snap, uint32_t source, const char *name)
+{
+    const reg_record_t *r = (const reg_record_t *)0;
+
+    while ((r = env_snapshot_next(snap, r)) != NULL)
+        if (r->source == source && env_name_ci_eq(reg_record_name(r), name))
+            return r;
+    return r;
+}
+
+/* Keep the first failure, but running out of memory above all: a value that is refused
+ * is left out, while one there was no memory for makes the rest no answer. */
+static void env_note(int *err, int rc)
+{
+    if (rc != ENV_OK && (*err == ENV_OK || rc == ENV_ERR_NOMEM))
         *err = rc;
 }
 
-/* Layer 1: synthesised base defaults. Computed vars (COMPUTERNAME, CPU count)
- * read the Registry with a hardcoded fallback; the rest are fixed literals. */
-static void env_synth_base(struct task *t, int *err)
+static void env_seed(struct task *t, const char *name, const char *value,
+                     int *err)
 {
-    char cn[ENV_NAME_MAX];       /* ComputerName (short) */
+    env_note(err, env_set(t, name, value));
+}
+
+/* Layer 1: synthesised base defaults. Computed vars (COMPUTERNAME, CPU count)
+ * come from the snapshot with a hardcoded fallback; the rest are fixed literals. */
+static void env_synth_base(struct task *t, const struct env_snapshot *snap, int *err)
+{
+    const reg_record_t *r;
+    const char *name;
     char path[512];              /* derived C:\Users\... paths */
     char nproc[12];
     uint32_t ncpu = 0;
     uint32_t p;
 
     /* COMPUTERNAME: ActiveComputerName\ComputerName, else the hardcoded default. */
-    cn[0] = '\0';
-    {
-        HKEY hk;
-        if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, ENV_REG_COMPUTERNAME, 0,
-                         KEY_READ, &hk) == ERROR_SUCCESS) {
-            env_reg_read_sz(hk, "ComputerName", cn, sizeof(cn));
-            RegCloseKey(hk);
-        }
-    }
-    if (!cn[0]) {
-        p = 0;
-        env_str_append(cn, sizeof(cn), &p, ENV_DEF_COMPUTERNAME);
-    }
-    env_seed(t, "COMPUTERNAME", cn, err);
+    r = env_snapshot_find(snap, ENV_SRC_NAME, "ComputerName");
+    name = r && (r->type == REG_SZ || r->type == REG_EXPAND_SZ) ? (const char *)reg_record_data(r) : "";
+    env_seed(t, "COMPUTERNAME", name[0] && env_strlen(name) < ENV_NAME_MAX ? name : ENV_DEF_COMPUTERNAME, err);
 
     /* USERNAME: the token UserSid -> account-name lookup is owned by the SRM
      * account-name work; until then every process runs as the default account. */
@@ -3401,14 +3488,9 @@ static void env_synth_base(struct task *t, int *err)
     env_seed(t, "PATHEXT", ENV_DEF_PATHEXT, err);
 
     /* NUMBER_OF_PROCESSORS: HARDWARE\CPU\Count (DWORD), else the live CPU count. */
-    {
-        HKEY hk;
-        if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, ENV_REG_CPU, 0,
-                         KEY_READ, &hk) == ERROR_SUCCESS) {
-            RegGetDword(hk, "Count", &ncpu);
-            RegCloseKey(hk);
-        }
-    }
+    r = env_snapshot_find(snap, ENV_SRC_CPU, "Count");
+    if (r && r->type == REG_DWORD && r->size == sizeof(ncpu))
+        __builtin_memcpy(&ncpu, reg_record_data(r), sizeof(ncpu));
     if (ncpu == 0)
         ncpu = smp_cpu_count();
     if (ncpu == 0)
@@ -3419,28 +3501,25 @@ static void env_synth_base(struct task *t, int *err)
 
 /* PATH overlay from a user key: append user PATH to the existing base with ';'.
  * env_set enforces ENV_VALUE_MAX; an over-long join is rejected there, keeping
- * the base PATH intact. */
-static void env_path_append(struct task *t, const char *user_path, int *err)
+ * the base PATH intact. *at is where the user's part begins. */
+static int env_path_append(struct task *t, const char *user_path, uint32_t *at)
 {
     char probe[1];
-    int plen;
+    int plen, rc;
     uint32_t base_len, ulen, need, p, i;
     char *joined;
 
     ulen = env_strlen(user_path);
     if (ulen == 0)
-        return;                                   /* empty user PATH -> keep base */
+        return ENV_OK;                            /* empty user PATH -> keep base */
 
     plen = env_get_copy(t, "PATH", probe, sizeof(probe));   /* returns full len */
     base_len = (plen > 0) ? (uint32_t)plen : 0u;
 
     need = base_len + 1u + ulen + 1u;             /* base + ';' + user + NUL */
     joined = env_str_alloc(need);
-    if (!joined) {
-        if (*err == ENV_OK)
-            *err = ENV_ERR_NOMEM;
-        return;
-    }
+    if (!joined)
+        return ENV_ERR_NOMEM;
     if (base_len)
         env_get_copy(t, "PATH", joined, base_len + 1u);       /* fills [0..base_len] */
     else
@@ -3448,21 +3527,19 @@ static void env_path_append(struct task *t, const char *user_path, int *err)
     p = base_len;
     if (base_len)
         joined[p++] = ';';
+    *at = p;
     for (i = 0; i < ulen; i++)
         joined[p++] = user_path[i];
     joined[p] = '\0';
 
-    {
-        int rc = env_set(t, "PATH", joined);
-        if (rc != ENV_OK && *err == ENV_OK)
-            *err = rc;
-    }
+    rc = env_set(t, "PATH", joined);
     env_str_free(joined, need);
+    return rc;
 }
 
 /* Deferred-expansion collector: the NAMES of REG_EXPAND_SZ values seen while
  * overlaying, so their %VAR% references are expanded AFTER every layer is applied
- * -- never inline during RegEnumValue (whose linked-list enumeration order would
+ * -- never inline while overlaying (whose linked-list enumeration order would
  * make "BIN=%BASE%\\bin" capture a stale or missing BASE purely from insertion
  * history, and make a retry produce a different result). Expanding once at the
  * end against the fully-assembled environment is deterministic and independent of
@@ -3472,6 +3549,10 @@ struct env_expand_list {
     uint32_t count;
     uint32_t cap;
     int      err;      /* first failure (NOMEM) sticks */
+    /* PATH once the user's is joined to it: where that part begins, and which of the two
+     * are expanded. Each is expanded alone, so a '%' in one never pairs with the other's. */
+    uint32_t user_at;
+    uint8_t  joined, base_expand, user_expand;
 };
 
 /* Index of `name` in the list (case-insensitive), or -1. */
@@ -3494,8 +3575,7 @@ static void env_expand_list_add(struct env_expand_list *l, const char *name)
         uint32_t newcap = l->cap ? (l->cap * 2u) : 8u;
         char **grown = (char **)krealloc(l->names, newcap * sizeof(char *));
         if (!grown) {
-            if (l->err == ENV_OK)
-                l->err = ENV_ERR_NOMEM;
+            env_note(&l->err, ENV_ERR_NOMEM);
             return;
         }
         l->names = grown;
@@ -3503,8 +3583,7 @@ static void env_expand_list_add(struct env_expand_list *l, const char *name)
     }
     l->names[l->count] = env_strdup(name);
     if (!l->names[l->count]) {
-        if (l->err == ENV_OK)
-            l->err = ENV_ERR_NOMEM;
+        env_note(&l->err, ENV_ERR_NOMEM);
         return;
     }
     l->count++;
@@ -3539,85 +3618,102 @@ static void env_expand_list_free(struct env_expand_list *l)
     l->cap = 0;
 }
 
-/* Layers 2/3: overlay every REG_SZ/REG_EXPAND_SZ value under root\subkey via
+/* The user's part of PATH begins at AT. */
+static void env_expand_list_join(struct env_expand_list *l, const char *name, uint32_t at, int expand)
+{
+    l->joined = 1;
+    l->user_at = at;
+    l->base_expand = env_expand_list_find(l, name) >= 0;
+    l->user_expand = expand != 0;
+    if (expand)
+        env_expand_list_add(l, name);
+}
+
+/* Layers 2/3: overlay every REG_SZ/REG_EXPAND_SZ value of one source via
  * env_set. When path_append is set, a "PATH" value is appended to the base
  * instead of replacing it. REG_EXPAND_SZ values are stored RAW and their name
  * recorded in `exlist` for the deterministic post-overlay expansion pass.
- * Buffers hold the longest name and value there can be: one sized from what the key
- * held a moment ago would cut a value another CPU has made longer since.
- * A missing key is a silent no-op. */
-static void env_overlay_key(struct task *t, HKEY root, const char *subkey,
+ * A value that is refused leaves the one there was. */
+static void env_overlay_key(struct task *t, const struct env_snapshot *snap, uint32_t source,
                             int path_append, int *err,
                             struct env_expand_list *exlist)
 {
-    HKEY hk;
-    const uint32_t namecap = REG_MAX_VALUE_NAME + 1u, valcap = REG_MAX_VALUE_SIZE + 1u;
-    uint32_t idx;
-    char *namebuf, *valbuf;
+    const reg_record_t *r = (const reg_record_t *)0;
 
-    if (RegOpenKeyEx(root, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS)
-        return;                                   /* key absent -> nothing to overlay */
+    while ((r = env_snapshot_next(snap, r)) != NULL) {
+        const char *name = reg_record_name(r), *value = (const char *)reg_record_data(r);
+        int join = path_append && env_name_ci_eq(name, "PATH");
+        uint32_t at = 0;
+        int rc;
 
-    namebuf = env_str_alloc(namecap);
-    valbuf = env_str_alloc(valcap);
-    if (!namebuf || !valbuf) {
-        if (namebuf) env_str_free(namebuf, namecap);
-        if (valbuf)  env_str_free(valbuf, valcap);
-        RegCloseKey(hk);
-        if (*err == ENV_OK)
-            *err = ENV_ERR_NOMEM;
-        return;
-    }
-
-    for (idx = 0; ; idx++) {
-        uint32_t nlen = namecap, vlen = REG_MAX_VALUE_SIZE, type = 0;
-        long rc = RegEnumValue(hk, idx, namebuf, &nlen, (uint32_t *)0, &type,
-                               (uint8_t *)valbuf, &vlen);
-        if (rc == ERROR_NO_MORE_ITEMS)
-            break;
-        if (rc == ERROR_MORE_DATA)
-            continue;                             /* value over cap -> skip, keep going */
-        if (rc != ERROR_SUCCESS)
-            break;
-        if (type != REG_SZ && type != REG_EXPAND_SZ)
+        if (r->source != source || (r->type != REG_SZ && r->type != REG_EXPAND_SZ))
             continue;
-        /* Terminate at the RETURNED length, never at buffer capacity: env_str_alloc
-         * buffers are uninitialized, and a REG_SZ value stored without a trailing
-         * NUL would otherwise make env_set scan (and persist) the allocator bytes
-         * between the value end and a capacity-terminator -- a kernel-memory
-         * disclosure into the environment. */
-        valbuf[vlen] = '\0';
-        if (!namebuf[0])
+        if (!name[0])
             continue;                             /* skip the unnamed default value */
-        if (path_append && env_name_ci_eq(namebuf, "PATH")) {
-            env_path_append(t, valbuf, err);
-            /* PATH is a JOIN, not a replace: a REG_EXPAND_SZ layer marks it for
-             * expansion; a REG_SZ append must NOT unmark it, because the base
-             * half may still hold %refs from an earlier REG_EXPAND_SZ layer. */
-            if (type == REG_EXPAND_SZ)
-                env_expand_list_add(exlist, namebuf);
-        } else {
-            int rc2 = env_set(t, namebuf, valbuf);
-            if (rc2 != ENV_OK && *err == ENV_OK)
-                *err = rc2;
-            /* Track the WINNING value's type (last write wins), but ONLY when the
-             * value was actually STORED (rc2 == ENV_OK). Recording a name whose
-             * env_set hit the entry/block cap would let the collector -- and the
-             * results[] array it later sizes -- grow past the stored-var count.
-             * Mark for the deferred expansion pass on REG_EXPAND_SZ; unmark on a
-             * REG_SZ that overwrote a previously-marked name. */
-            if (rc2 == ENV_OK) {
-                if (type == REG_EXPAND_SZ)
-                    env_expand_list_add(exlist, namebuf);
-                else
-                    env_expand_list_remove(exlist, namebuf);
-            }
-        }
+        if (join && !value[0])
+            continue;                             /* nothing to join: PATH stays what it was */
+        rc = join ? env_path_append(t, value, &at) : env_set(t, name, value);
+        env_note(err, rc);
+        /* Track the WINNING value's type (last write wins), but ONLY when the
+         * value was actually STORED. Recording a name whose env_set hit the
+         * entry/block cap would let the collector -- and the results[] array it
+         * later sizes -- grow past the stored-var count.
+         * A PATH is JOINED, not replaced, so each of its parts keeps its own type. */
+        if (rc != ENV_OK)
+            continue;
+        if (join)
+            env_expand_list_join(exlist, name, at, r->type == REG_EXPAND_SZ);
+        else if (r->type == REG_EXPAND_SZ)
+            env_expand_list_add(exlist, name);
+        else
+            env_expand_list_remove(exlist, name);
     }
+}
 
-    env_str_free(namebuf, namecap);
-    env_str_free(valbuf, valcap);
-    RegCloseKey(hk);
+/* Room for a result: the longest one, a ';' after it and the end. */
+#define ENV_EXPAND_ROOM (ENV_VALUE_MAX + 2u)
+
+/* Put RAW[from, to) at OUT + at, expanded or as it is. The length so far; more than
+ * ENV_VALUE_MAX when it does not fit; or what AT or the expansion failed with. */
+static int env_expand_part(struct task *t, char *raw, uint32_t from, uint32_t to, int expand, char *out, int at)
+{
+    char end = raw[to];
+    int len = (int)(to - from);
+
+    if (at < 0 || at >= (int)ENV_EXPAND_ROOM)
+        return at;
+    out[at] = '\0';
+    if (!len)
+        return at;
+    raw[to] = '\0';
+    if (expand)
+        len = env_expand(t, raw + from, out + at, ENV_EXPAND_ROOM - (uint32_t)at);
+    else if (at + len <= (int)ENV_VALUE_MAX)
+        __builtin_memcpy(out + at, raw + from, (uint32_t)len + 1u);
+    raw[to] = end;
+    return len < 0 ? len : at + len;
+}
+
+/* Expand the two parts of PATH, then join what came of them: the ';' is there only
+ * between two that are not empty. */
+static int env_expand_path(struct task *t, const struct env_expand_list *l, char *raw, uint32_t end, char *out)
+{
+    uint32_t at = l->user_at;
+    int len, sep, all;
+
+    if (at >= end || (at && raw[at - 1u] != ';'))
+        return env_expand_part(t, raw, 0, end, 0, out, 0);      /* not what was joined: left alone */
+    len = env_expand_part(t, raw, 0, at ? at - 1u : 0u, l->base_expand, out, 0);
+    if (len < 0 || len > (int)ENV_VALUE_MAX)
+        return len;
+    sep = len > 0;
+    if (sep)
+        out[len] = ';';
+    all = env_expand_part(t, raw, at, end, l->user_expand, out, len + sep);
+    if (all != len + sep)
+        return all;
+    out[len] = '\0';
+    return len;
 }
 
 /* Deterministic post-overlay expansion pass for the REG_EXPAND_SZ winners.
@@ -3641,14 +3737,13 @@ static void env_expand_reg_values(struct task *t, struct env_expand_list *l,
 {
     uint32_t i;
     char probe[1];
-    char **results;
+    char **results, *out = NULL;                      /* one buffer for every result in turn */
 
     if (l->count == 0u)
         return;
     results = (char **)kmalloc(l->count * sizeof(char *));
     if (!results) {
-        if (*err == ENV_OK)
-            *err = ENV_ERR_NOMEM;
+        env_note(err, ENV_ERR_NOMEM);
         return;
     }
 
@@ -3656,66 +3751,92 @@ static void env_expand_reg_values(struct task *t, struct env_expand_list *l,
     for (i = 0; i < l->count; i++) {
         const char *name = l->names[i];
         int rawlen;
-        char *raw, *out;
+        char *raw;
+
         results[i] = NULL;
         if (!name)
             continue;
         rawlen = env_get_copy(t, name, probe, sizeof(probe));   /* full length */
         if (rawlen <= 0)
             continue;                                 /* absent/empty -> nothing to do */
+        if (!out)
+            out = env_str_alloc(ENV_EXPAND_ROOM);
+        if (!out) {                                   /* the first with text: no result is held yet */
+            env_note(err, ENV_ERR_NOMEM);
+            kfree(results);
+            return;
+        }
         raw = env_str_alloc((uint32_t)rawlen + 1u);
-        out = env_str_alloc(ENV_VALUE_MAX + 1u);      /* expansion bounded by the cap */
-        if (!raw || !out) {
-            if (raw) env_str_free(raw, (uint32_t)rawlen + 1u);
-            if (out) env_str_free(out, ENV_VALUE_MAX + 1u);
-            if (*err == ENV_OK)
-                *err = ENV_ERR_NOMEM;
+        if (!raw) {
+            env_note(err, ENV_ERR_NOMEM);
             continue;
         }
-        if (env_get_copy(t, name, raw, (uint32_t)rawlen + 1u) > 0) {
-            /* An over-budget refusal leaves `out` empty; recording that as this
-             * variable's expansion would silently erase a value the caller still
-             * holds. Report it and leave results[i] NULL (the caller's absent
-             * marker) rather than publishing an empty expansion. */
-            if (env_expand(t, raw, out, ENV_VALUE_MAX + 1u) == ENV_EXPAND_OVER_BUDGET) {
-                if (*err == ENV_OK)
-                    *err = ENV_ERR_TOOLONG;
+        if (env_get_copy(t, name, raw, (uint32_t)rawlen + 1u) == rawlen) {
+            int len = l->joined && env_name_ci_eq(name, "PATH")
+                          ? env_expand_path(t, l, raw, (uint32_t)rawlen, out)
+                          : env_expand_part(t, raw, 0, (uint32_t)rawlen, 1, out, 0);
+
+            /* One that is too long, or too much work, keeps its unexpanded text: an
+             * empty or a cut value would silently replace one that is still held. */
+            if (len == ENV_EXPAND_OVER_BUDGET || len > (int)ENV_VALUE_MAX) {
+                env_note(err, ENV_ERR_TOOLONG);
             } else {
                 results[i] = env_strdup(out);         /* keep the expanded result */
-                if (!results[i] && *err == ENV_OK)
-                    *err = ENV_ERR_NOMEM;
+                if (!results[i])
+                    env_note(err, ENV_ERR_NOMEM);
             }
         }
         env_str_free(raw, (uint32_t)rawlen + 1u);
-        env_str_free(out, ENV_VALUE_MAX + 1u);
     }
+    if (out)
+        env_str_free(out, ENV_EXPAND_ROOM);
 
     /* Phase 2: publish every computed result (now the environment mutates). */
     for (i = 0; i < l->count; i++) {
         if (results[i]) {
-            int rc = env_set(t, l->names[i], results[i]);
-            if (rc != ENV_OK && *err == ENV_OK)
-                *err = rc;
+            env_note(err, env_set(t, l->names[i], results[i]));
             env_str_free(results[i], env_strlen(results[i]) + 1u);
         }
     }
     kfree(results);
 }
 
-int env_init_defaults(struct task *t)
+#ifdef KERNEL_TESTS
+int env_test_expand(struct task *t, const char *name)
 {
+    struct env_expand_list l = { .err = ENV_OK };
     int err = ENV_OK;
-    struct env_expand_list ex = { (char **)0, 0u, 0u, ENV_OK };
-    if (!t)
-        return ENV_ERR_INVAL;
-    env_synth_base(t, &err);                                                  /* layer 1 */
-    env_overlay_key(t, HKEY_LOCAL_MACHINE, ENV_REG_SYSTEM_ENV, 0, &err, &ex); /* layer 2 */
-    env_overlay_key(t, HKEY_CURRENT_USER, ENV_REG_USER_ENV, 1, &err, &ex);    /* layer 3 */
-    if (ex.err != ENV_OK && err == ENV_OK)
-        err = ex.err;
+
+    env_expand_list_add(&l, name);
+    env_note(&err, l.err);
+    env_expand_reg_values(t, &l, &err);
+    env_expand_list_free(&l);
+    return err;
+}
+#endif
+
+/* The defaults, with the user's layer or without it. */
+static int env_apply_defaults(struct task *t, int user)
+{
+    struct env_expand_list ex = { .err = ENV_OK };
+    struct env_snapshot snap;
+    int err = env_snapshot_take(&snap, user ? ENV_SRC_COUNT : ENV_SRC_USER);
+
+    env_synth_base(t, &snap, &err);                                 /* layer 1 */
+    env_overlay_key(t, &snap, ENV_SRC_SYSTEM, 0, &err, &ex);        /* layer 2 */
+    if (user)
+        env_overlay_key(t, &snap, ENV_SRC_USER, 1, &err, &ex);      /* layer 3 */
+    env_note(&err, ex.err);
+    if (snap.buf)                          /* the list and the environment hold copies */
+        env_buf_free(snap.buf, snap.room);
     env_expand_reg_values(t, &ex, &err);   /* layer 4: deterministic %VAR% expand */
     env_expand_list_free(&ex);
     return err;
+}
+
+int env_init_defaults(struct task *t)
+{
+    return t ? env_apply_defaults(t, 1) : ENV_ERR_INVAL;
 }
 
 int env_init_kernel_task(void)

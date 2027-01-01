@@ -101,25 +101,21 @@ boot_perf_budget_classify(uint32_t observed_ms, uint32_t target_ms)
     return BUDGET_HARD;
 }
 
-void boot_perf_budget_check(void)
+uint32_t boot_perf_budget_check(void)
 {
     const boot_timing_step_t *steps = (const boot_timing_step_t *)0;
-    uint32_t n = boot_timing_get_steps(&steps);
-    if (!steps || n < 2) return;
+    boot_step_time_t times[BOOT_TIMING_MAX_STEPS];
+    uint32_t n = boot_perf_times(times, boot_perf_timed);
 
-    if (boot_timing_tsc_freq() < 1000) return;
+    (void)boot_timing_get_steps(&steps);
+    if (n < 2) return 0;
 
     /* Skip the last step -- delta-to-next is undefined. */
     for (uint32_t i = 0; i + 1 < n; i++) {
         const struct boot_phase_budget *b = boot_perf_budget_lookup(steps[i].step);
         if (!b) continue;
 
-        uint64_t delta_tsc = (steps[i + 1].tsc > steps[i].tsc)
-                           ? (steps[i + 1].tsc - steps[i].tsc) : 0;
-        /* Saturating helper -- corrupt or extreme deltas clamp to
-         * UINT32_MAX rather than wrapping back to a small value that
-         * would silently classify as OK. */
-        uint32_t observed_ms = boot_timing_tsc_delta_ms(delta_tsc);
+        uint32_t observed_ms = times[i].took_ms;
 
         enum boot_perf_budget_class cls =
             boot_perf_budget_classify(observed_ms, b->target_ms);
@@ -148,31 +144,30 @@ void boot_perf_budget_check(void)
              "%s -> %s took %ums (target %ums): %s%s",
              b->step,
              steps[i + 1].step ? steps[i + 1].step : "?",
-             observed_ms, b->target_ms, b->reason,
+             (uint64_t)observed_ms, (uint64_t)b->target_ms, b->reason,
              boot_perf_budget_suffix());
     }
+    return n;
 }
 
-void boot_perf_total_check(void)
+uint32_t boot_perf_total_check(void)
 {
-    const boot_timing_step_t *steps = (const boot_timing_step_t *)0;
-    uint32_t n = boot_timing_get_steps(&steps);
-    if (!steps || n < 2) return;
+    boot_step_time_t times[BOOT_TIMING_MAX_STEPS];
+    uint32_t n = boot_perf_times(times, boot_perf_timed);
 
-    if (boot_timing_tsc_freq() < 1000) return;
+    if (n < 2) return 0;
 
-    uint64_t delta_tsc = (steps[n - 1].tsc > steps[0].tsc)
-                       ? (steps[n - 1].tsc - steps[0].tsc) : 0;
-    uint32_t total_ms = boot_timing_tsc_delta_ms(delta_tsc);
+    uint32_t total_ms = times[n - 1].at_ms;
 
     enum boot_perf_budget_class cls =
         boot_perf_budget_classify(total_ms, BOOT_PERF_TOTAL_TARGET_MS);
-    if (cls == BUDGET_OK) return;
+    if (cls == BUDGET_OK) return n;
 
     int prod_level = (cls == BUDGET_HARD) ? LOG_ERROR : LOG_WARN;
     klog(boot_perf_budget_log_level(prod_level), "BOOT-BUDGET",
          "TOTAL boot took %ums (target %ums): "
          "first-step to DESKTOP_READY wall clock%s",
-         total_ms, (uint32_t)BOOT_PERF_TOTAL_TARGET_MS,
+         (uint64_t)total_ms, (uint64_t)BOOT_PERF_TOTAL_TARGET_MS,
          boot_perf_budget_suffix());
+    return n;
 }

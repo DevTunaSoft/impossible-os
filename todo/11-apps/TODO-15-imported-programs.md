@@ -32,7 +32,7 @@ title: "TODO-15 -- Imported Programs and Parts"
 
 | ⭐  | Order | Deliverable | Depends On | Status |
 | --- | :---: | --- | --- | :----: |
-| 💎 | 1 | §1 Import Impossible SDK | -- | [ ] |
+| 💎 | 1 | §1 Import Impossible SDK | §24 | [ ] |
 | 💎 | 2 | §2 Impossible SDK's parts here | §1 | [ ] |
 | 💎 | 3 | §3 Import Command | §1, `10-platform-services/TODO-07` §7 (PE programs run), `10-platform-services/TODO-13` §1 | [ ] |
 | 💎 | 4 | §4 Import Character Map | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §3 | [ ] |
@@ -43,22 +43,26 @@ title: "TODO-15 -- Imported Programs and Parts"
 | 💎 | 9 | §9 Import Disk Map | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §3 | [ ] |
 | 💎 | 10 | §10 Import Icon Editor | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §3 | [ ] |
 | 💎 | 11 | §11 Import Image Writer | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §6 | [ ] |
-| 💎 | 12 | §12 Import Minesweeper | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §2 | [ ] |
+| 💎 | 12 | §12 Import Minesweeper | §1 | [ ] |
 | 💎 | 13 | §13 Import Music | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §4 | [ ] |
 | 💎 | 14 | §14 Import Hex Editor | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §3 | [ ] |
 | 💎 | 15 | §15 Import Perihelion | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §2 | [ ] |
 | 💎 | 16 | §16 Import Rename | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §3 | [ ] |
 | 💎 | 17 | §17 Import Solitaire | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §2 | [ ] |
 | 💎 | 18 | §18 Import Sound Recorder | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §4 | [ ] |
-| 💎 | 19 | §19 Import Sudoku | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §2 | [ ] |
+| 💎 | 19 | §19 Import Sudoku | §1 | [ ] |
 | 💎 | 20 | §20 Import Weather | §1, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `10-platform-services/TODO-13` §5 | [ ] |
 | ⭐ | 21 | §21 Moved rows carry the old text's hash | -- | [ ] |
 | 💎 | 22 | §22 Impossible SDK's cxx part here | §1, `02-kernel-core/TODO-23` §5, §6, §9 | [ ] |
 | ⭐ | 23 | §23 Reproducible build check for imported programs | §1, §22 | [ ] |
+| ⭐ | 24 | §24 Copy lists take everything a source needs | -- | [ ] |
+| 💎 | 25 | §25 The first programs open on the desktop | §12, §19, `11-apps/TODO-09` §7, `10-platform-services/TODO-05` §7, `10-platform-services/TODO-07` §7 (PE programs run), `08-graphics-ui/TODO-19` §27, `08-graphics-ui/TODO-01` §13, `10-platform-services/TODO-13` §2 | [ ] |
 
 ---
 
 ## 1. Import Impossible SDK
+
+**Release:** 1
 
 **Design:** n/a -- imports code, it designs nothing
 
@@ -78,6 +82,8 @@ Impossible SDK is developed in its own repository and proved on Windows. This se
 
 ## 2. Impossible SDK's parts here
 
+**Release:** 1
+
 **Design:** n/a -- imports code, it designs nothing
 
 Impossible SDK is developed in its own repository and proved on Windows. They arrive with §1. This section builds and tests here its formats, network and web readers, each a part without system calls where it can be.
@@ -88,6 +94,8 @@ Impossible SDK is developed in its own repository and proved on Windows. They ar
 - [ ] Commit: `"libs: Impossible SDK's parts imported"`
 
 ## 3. Import Command
+
+**Release:** 1
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -103,6 +111,8 @@ Command is developed in its own repository and proved on Windows. This section b
 
 ## 4. Import Character Map
 
+**Release:** later
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** character-map
@@ -116,6 +126,8 @@ Character Map is developed in its own repository and proved on Windows. This sec
 - [ ] Commit: `"apps: Character Map imported"`
 
 ## 5. Import Chess
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -131,6 +143,8 @@ Chess is developed in its own repository and proved on Windows. This section bri
 
 ## 6. Import Clock
 
+**Release:** 1
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** clock
@@ -144,6 +158,8 @@ Clock is developed in its own repository and proved on Windows. This section bri
 - [ ] Commit: `"apps: Clock imported"`
 
 ## 7. Import Markdown
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -159,6 +175,8 @@ Markdown is developed in its own repository and proved on Windows. This section 
 
 ## 8. Import Compare
 
+**Release:** later
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** compare
@@ -172,6 +190,8 @@ Compare is developed in its own repository and proved on Windows. This section b
 - [ ] Commit: `"apps: Compare imported"`
 
 ## 9. Import Disk Map
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -187,6 +207,8 @@ Disk Map is developed in its own repository and proved on Windows. This section 
 
 ## 10. Import Icon Editor
 
+**Release:** later
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** icon-editor
@@ -200,6 +222,8 @@ Icon Editor is developed in its own repository and proved on Windows. This secti
 - [ ] Commit: `"apps: Icon Editor imported"`
 
 ## 11. Import Image Writer
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -215,19 +239,22 @@ Image Writer is developed in its own repository and proved on Windows. This sect
 
 ## 12. Import Minesweeper
 
+**Release:** 1
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** minesweeper
 
-Minesweeper is developed in its own repository and proved on Windows. This section brings its program and tests here and runs them on the OS.
+Minesweeper is developed in its own repository and proved on Windows. This section brings its whole source and its tests here and builds them; opening it on the desktop is `11-apps/TODO-15` §25.
 
 - [ ] Copy the pinned program with `python3 scripts/imports.py --pull minesweeper` into `src/apps/minesweeper/`
-- [ ] Build it in the OS build and run its engine tests there
-- [ ] Open Minesweeper on the desktop and walk it by pointer and by keyboard
+- [ ] Build it in the OS build and run its engine tests on the build host
 - [ ] Propose what had to change here with `python3 scripts/imports.py --propose minesweeper`
 - [ ] Commit: `"apps: Minesweeper imported"`
 
 ## 13. Import Music
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -243,6 +270,8 @@ Music is developed in its own repository and proved on Windows. This section bri
 
 ## 14. Import Hex Editor
 
+**Release:** later
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** nibble
@@ -256,6 +285,8 @@ Hex Editor is developed in its own repository and proved on Windows. This sectio
 - [ ] Commit: `"apps: Hex Editor imported"`
 
 ## 15. Import Perihelion
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -271,6 +302,8 @@ Perihelion is developed in its own repository and proved on Windows. This sectio
 
 ## 16. Import Rename
 
+**Release:** later
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** rename
@@ -284,6 +317,8 @@ Rename is developed in its own repository and proved on Windows. This section br
 - [ ] Commit: `"apps: Rename imported"`
 
 ## 17. Import Solitaire
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -299,6 +334,8 @@ Solitaire is developed in its own repository and proved on Windows. This section
 
 ## 18. Import Sound Recorder
 
+**Release:** later
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** sound-recorder
@@ -313,19 +350,22 @@ Sound Recorder is developed in its own repository and proved on Windows. This se
 
 ## 19. Import Sudoku
 
+**Release:** 1
+
 **Design:** n/a -- imports a program, it designs nothing
 
 **Import:** sudoku
 
-Sudoku is developed in its own repository and proved on Windows. This section brings its program and tests here and runs them on the OS.
+Sudoku is developed in its own repository and proved on Windows. This section brings its whole source and its tests here and builds them; opening it on the desktop is `11-apps/TODO-15` §25.
 
 - [ ] Copy the pinned program with `python3 scripts/imports.py --pull sudoku` into `src/apps/sudoku/`
-- [ ] Build it in the OS build and run its engine tests there
-- [ ] Open Sudoku on the desktop and walk it by pointer and by keyboard
+- [ ] Build it in the OS build and run its engine tests on the build host
 - [ ] Propose what had to change here with `python3 scripts/imports.py --propose sudoku`
 - [ ] Commit: `"apps: Sudoku imported"`
 
 ## 20. Import Weather
+
+**Release:** later
 
 **Design:** n/a -- imports a program, it designs nothing
 
@@ -340,6 +380,8 @@ Weather is developed in its own repository and proved on Windows. This section b
 - [ ] Commit: `"apps: Weather imported"`
 
 ## 21. Moved Rows Carry the Old Text's Hash
+
+**Release:** later
 
 > **Spawned-by:** root
 
@@ -367,6 +409,8 @@ A moved row accepts only `section`, `source` and `to` today (`ROW` in `scripts/i
 
 ## 22. Impossible SDK's cxx part here
 
+**Release:** 1
+
 > **Spawned-by:** root
 
 **Design:** n/a -- a language runtime, it draws nothing
@@ -387,6 +431,8 @@ Impossible SDK's `cxx` part supplies the C++ runtime for user programs: LLVM lib
 
 ## 23. Reproducible Build Check for Imported Programs
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- a check over built files, it draws nothing
@@ -402,14 +448,67 @@ Programs built with the SDK toolchain are reproducible (no timestamps), so an ex
 
 **Test checkpoint:** `python3 scripts/tests/test_imports.py` passes with the new cases; after a build, `python3 scripts/imports.py --repro office` prints `office: N executables match the release` and exits 0. Test on: WSL2 dev host.
 
+## 24. Copy Lists Take Everything a Source Needs
+
+**Release:** 1
+
+> **Spawned-by:** root
+
+**Design:** n/a -- import lists and their check, it draws nothing
+
+**Requested-by:** the operator, 2026-12-22: "the SDK, Fonts, Brand, Calculator, Minesweeper, Sudoku, etc. get imported in full (source code also)", with drift "managed through implemented mechanisms"
+
+`from` in `todo/imports.json` is out of date. Read 2026-12-22 against each source's main: the SDK's leaves out `parts`, `parts.json`, `icons`, `fonts`, `brand`, `inventory.json` and `project.json`; Calculator's, Minesweeper's and Sudoku's leave out `assets`, `identity` and `tools`; Screensavers' leaves out `identity`, `licenses` and `tools`. In full means all source, tests, build files, assets, identity and licences: what builds and tests the copy here. A source's roadmap, reviews, runner files, website and design drafts stay in its own repository, found by the pinned commit.
+
+- [ ] Correct `from` for the SDK, Calculator, Minesweeper, Sudoku and Screensavers from what their build, tests and licences read, not from this list alone
+- [ ] Add `leave` to the source shape in `scripts/imports.py`: the top-level names of a source that are not taken, each with its reason
+  - `--pull` refuses a top-level name of the pinned commit that is in neither `from` nor `leave`, and names it, so a new folder is a decision and never a silent gap
+- [ ] `python3 scripts/imports.py --alone <source>` copies the pulled files into an empty folder, builds them and runs their tests with no network and no sibling repository in reach
+  - A program's copy gets the imported SDK beside it, and nothing else
+  - `--pull` runs it before it writes the pin, so a copy that is not whole is never pinned
+- [ ] The same rule holds for the five art sources (Icons, Cursors, Wallpapers, Sounds, Brand's identity) and Fonts (font files, manifest, substitutes, licences)
+  - They hold no program to build, so `--alone` checks their files instead: every file the source's manifest or list names is there with its digest, and every licence with it. It is built with their import kinds
+  - The art and Fonts import kinds are `08-graphics-ui/TODO-01` §12 and §21; the font sources and drafting tools stay outside
+- [x] Iodine is not a source: its symbols come with the SDK and its font with Fonts; `docs/infrastructure/todo-metadata.md` says so
+- [ ] Add tests to `scripts/tests/test_imports.py`: an unnamed top-level folder is refused by name; a copy that lacks a file its build reads fails `--alone`; a whole copy passes
+- [ ] Commit: `"imports: copy lists take everything a source needs"`
+
+**Test checkpoint:** `python3 scripts/tests/test_imports.py` passes with the new cases; `python3 scripts/imports.py --alone impossible-sdk` exits 0 with the network off. Test on: WSL2 dev host.
+
+## 25. The First Programs Open on the Desktop
+
+**Release:** 1
+
+> **Spawned-by:** root
+
+**Design:** n/a -- opens finished programs, it designs nothing
+
+**Requested-by:** the operator, 2026-12-22: "the SDK, Fonts, Brand, Calculator, Minesweeper, Sudoku, etc. get imported in full (source code also)", with drift "managed through implemented mechanisms"
+
+Calculator, Minesweeper, Sudoku and Screensavers are imported with their source and tests as soon as the SDK is in (§12, §19, `11-apps/TODO-09` §7, `10-platform-services/TODO-05` §7). Opening them needs PE programs to run, the window functions and the interface engines, so it is this section and does not hold the imports.
+
+- [ ] Open Calculator on the desktop and walk its Standard, Scientific and Programmer windows by pointer and by keyboard
+- [ ] Open Minesweeper on the desktop and walk it by pointer and by keyboard
+- [ ] Open Sudoku on the desktop and walk it by pointer and by keyboard
+- [ ] Open Screensavers on the desktop, walk its settings, and start and leave each saver
+- [ ] Run each program's engine tests on the OS itself
+- [ ] A smoke leg starts each program from the image and fails when its window does not appear or it exits with an error
+- [ ] Every standard cursor (arrow, text, hand, busy, move, each resize, not allowed, help) comes from the pinned Impossible Cursors at 100, 150 and 200 percent, in our windows and in an imported program
+- [ ] Each program shows its icon from the pinned Impossible Icons (`icons/apps`) in its window, the taskbar, Start and File Explorer
+  - A check compares the icon in each imported program with the pinned one and names a program that carries another; the program's repository corrects it
+- [ ] A table on `docs/services/program-needs.md` lists each imported asset (cursors, fonts, program icons, symbols, wallpapers, sounds), its source, where it is seen, and the test that shows it; an import with no row there is unfinished
+- [ ] Commit: `"apps: the first imported programs open on the desktop"`
+
+**Test checkpoint:** the smoke leg reports all four programs open and closed cleanly, and their engine tests pass on the OS. Test on: WSL2 dev host (KVM and TCG).
+
 ---
 
 ## OS Comparison
 
 | ⭐  | Feature                           | 🪟 Win11           | 🐧 Linux             | 🚀 Impossible OS     |
 | --- | --------------------------------- | ------------------ | -------------------- | -------------------- |
-| 💎  | Games, tools and media programs   | ✅ Inbox and Store | ✅ Per desktop       | ⬜ Planned -- §3-§23 |
-| ⭐  | One source for the OS and Windows | ❌                 | ⚠️ Toolkit dependent | ⬜ Planned -- §1-§23 |
+| 💎  | Games, tools and media programs   | ✅ Inbox and Store | ✅ Per desktop       | ⬜ Planned -- §3-§25 |
+| ⭐  | One source for the OS and Windows | ❌                 | ⚠️ Toolkit dependent | ⬜ Planned -- §1-§25 |
 
 ## Verification
 

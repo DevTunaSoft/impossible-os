@@ -18,12 +18,17 @@ The watcher keeps the runner on `main` productive, and the sessions of the SDK, 
 | Signal | Act |
 |---|---|
 | A review chain whose findings land in code an earlier fix added (CLAUDE.md, convergent review) | Steer the writer: replace the mechanism (all-or-nothing rule, or a Spawned-by follow-up), stop patching cases. |
+| The third finding of one class in a section's review chain (another disk fault, another race, another malformed input) | Steer the writer to write down what the code must survive and what is outside, in the section and its docs page, test that list, and name it in the review prompts. A finding inside it is still fixed; one outside it is answered with the list. On 2026-12-26 this was asked of the IXFS journal only after 40 passes. |
 | The same command or commit subject repeating | Steer with the evidence and the way out. |
 | The run idle with ready work, or the same pane line for 2 h+ | Steer it to the next row (`python3 scripts/todo-plan.py --next 5`): the focus plan first, then the main plan. |
+| `ALERT stalled?` (a session busy with no commit for 6 h) or `ALERT held?` (at rest 6 h, its ready rows need something its runner lacks, such as an SDK control or a display session) | Act the same check: steer a stalled session to the mechanism that keeps it from committing; for held rows, get them a session that has what they need, or file an owner item that says why none can. Every check reads each listed session's last commit and screen; the recorder raises both. |
 | The run taking `00-infrastructure` work that repairs nothing that stopped a product section (Operating Mandate, product first) | Steer it to the next product row. |
 | `ALERT reviewer pin`: the pin and `~/.codex/config.toml` name different models, so every review pass is refused | Steer the runner to move the pin to the configured model (the operator moved the config), with the CLAUDE.md mentions, in one commit. |
 | `ALERT request ...` or `ALERT message ...`: something between the Impossible projects is unread, left taken, shipped without an answer, hidden, or sent where nobody reads | Act on it at this check, as "Messages between the projects" below says. |
 | `ALERT item doubtful` or `ALERT item not judged` (`scripts/item_fates.py`, read by the judge for every item that left the open work on `main`) | Read the item, its section and the code yourself. Lost or not done: have the runner reopen it, or file it where it is named, in an open section. Fine after all: say why in `.claude/overnight/watcher/item-fates-settled.md`. Every one gets one of the two; none is left unread. |
+| `ALERT scratch folder ...` (above 10 GB, read once an hour) or `ALERT drive C ...` (under 50 GB free) | Ask the session that made the folder to remove what it no longer needs: a worktree only when it holds nothing unpushed, and nothing a running or queued job reads. Never delete it yourself. The WSL disk does not shrink by itself, so clearing stops the growth and gives drive C nothing back. |
+| `ALERT shortcut ...`: a desktop shortcut the operator uses does not open from Windows, or the visual page stopped refreshing | Find the cause and have its owner repair it. Say nothing works until this check, not a look from WSL, shows it does. |
+| `ALERT section ...`: a requested section was begun and left for newer ones | Read its review record, then steer its owner to finish it. Never report it as only waiting for a build without that. |
 | A review bypass, red CI on `main`, a dead session | Steer the owner; for red CI the runner fixes it with a test. |
 | Broken machinery (a script, hook or gate) | Fix it at its owning layer in a throwaway worktree (`git worktree add --detach ../impossible-os-watch-fix origin/main`), with a test, pushed to `main`; then remove the worktree. Never edit the primary tree. |
 
@@ -47,6 +52,7 @@ Keeping the Impossible projects' Heliograph messages moving is the watcher's job
 | its row shipped and the sender was not told | Ask the owner to answer, and to send an adopt request when the sender has something to do. |
 | no repository has the lane | Find who owns that work now and send it there; when the work is gone, close it with a note that says why. |
 | finding(s) from a lane to itself | It met something it may not touch, usually a fault in its own gate, and parked. Fix it in a throwaway worktree of that repository, with a test and a review, or find who may; then tell the session. |
+| `ALERT need never asked`: programs wait for an SDK section nobody requested (from their Needs lines and `tools/sdk_needs.json`) | Ask `impossible/apps` for it, with how many sections wait, so it gets its place in the order. |
 | finding(s) not opened | Judge whether it still matters. If so, pass the point on to the session; if it is out of date, leave it. |
 
 One reminder for each case; the second time, type it; the third time, find the mechanism that keeps dropping it and fix it. Never send the request again, never answer in another project's name, and never decide the request itself: that is its owner's.

@@ -69,6 +69,7 @@ title: "TODO-03 -- Kernel Test Harness"
 | 💎  |  12   |   §12   | Assert or fix the 55 test-phase [FAIL] lines             | §5           |  [x]   |
 | 💎  |  13   |   §13   | Expect or attribute kernel errors per user-mode binary   | §12          |  [x]   |
 |     |  14   |   §14   | Red-first control for every staged regression test       | --           |  [ ]   |
+|     |  15   |   §15   | A user-mode test is stopped for silence, not slowness    | --           |  [/]   |
 
 > 💎 = parity work -- Linux kernel self-test framework has `lib/fault-inject.c` (multi-allocator fault injection), `kunit_add_action` (test-scoped cleanup registry), `kcsan`/`kasan` fences, `kunit_kzalloc()` scratch helpers, and `kmemleak` leak detection. This TODO brings the same floor to the Impossible OS kernel test runner without requiring the Driver Verifier / WDK workflow Windows leans on.
 > **Order vs section-number:** Implementation Order is execution sequence; section numbers (§N) preserve file stability. §7 (action registry) ships at Order 2 because §3, §5, and §8 all consume it.
@@ -532,6 +533,8 @@ Section 12 brought the kernel unit-test phase to zero `[FAIL]` lines, but the us
 
 ## 14. Run Every New Regression Test Red First
 
+**Release:** later
+
 > **Spawned-by:** root
 
 The native file services round 1 shipped an append test that opened the file at its end, where an overwrite and an append write the same bytes, so it passed with the bug present (02-kernel-core/TODO-12 section 35). The writer-side rule now covers every regression test (`implement-todo-section` step 8, `kernel-code-quality` Gate 8): revert the guarded hunk, rebuild, see the new assertion fail. This section makes that a script, so the control is run, not remembered.
@@ -545,6 +548,30 @@ The native file services round 1 shipped an append test that opened the file at 
 - [ ] A fixture repository under `scripts/tests/` proves both verdicts: a test that guards its hunk, and one that passes with the hunk reverted
 
 **Test checkpoint:** run on this section's own fixture, the script names the test that cannot fail and exits 1; on the guarded fixture it exits 0 and prints the `Red-first:` block.
+
+---
+
+## 15. A User-Mode Test Is Stopped for Silence, Not for Slowness
+
+**Release:** later
+
+> **Spawned-by:** root
+
+The launcher ended a user-mode test 10 s after its start. On 2026-12-26 it ended `test_fileio.exe` on a host at load 24 after 539 lines, of which no two were more than 0.4 s apart, and an hour later `test_faultinject.exe` in the same way: each line goes out over an emulated serial port. Such a failure says how busy the PC is, and costs a run of the whole suite.
+
+**Files:** `src/kernel/test/test_usermode.c`, `src/kernel/test/test_usermode_launcher.c`
+
+- [x] The limit of 10 s starts again while the program writes, so only one that wrote nothing in a whole period is stopped
+  - `u_wait_while_writing()` repeats the bounded wait for as long as the capture channel took a record in the last one
+- [x] Six periods at most, so a program that writes for ever ends too
+- [x] Unit tests with the fake clock: slow and writing passes, silent ends after one period, endless writing after six
+- [ ] The failure says which of the two it was: silent for 10 s, or still writing after 60 s
+  - The reason text is one closed vocabulary that the host scripts parse (`scripts/lib/optin_path_check.py`, `scripts/utest-reason-lint.py`)
+- [ ] Commit: `"test: a user-mode test is stopped for silence, not for slowness"`
+
+**Test checkpoint:** the wait tests pass, and with the repetition removed the first and the last of them fail. `bash scripts/test-timeout-path.sh` still reaps the hang. Test on: QEMU TCG and KVM.
+
+---
 
 ## OS Comparison
 

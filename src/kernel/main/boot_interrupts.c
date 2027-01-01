@@ -37,6 +37,7 @@
 #include "kernel/mm/boot_stack.h"
 #include "kernel/types.h"
 #include "kernel/boot_info.h"
+#include "kernel/time/mono_clock.h"
 #include "kernel/klog.h"
 #include "kernel/gdt.h"
 #include "kernel/idt.h"
@@ -62,6 +63,7 @@ uint64_t boot_test_fb_refusal_digest;
 #include "kernel/acpi.h"
 #include "kernel/drivers/lapic.h"
 #include "kernel/drivers/ioapic.h"
+#include "kernel/drivers/hpet.h"
 #include "kernel/boot_splash.h"
 #include "kernel/boot_init.h"
 #include "kernel/boot_load_status.h"
@@ -321,6 +323,13 @@ void boot_phase1(void)
          * power gating downstream). */
         kernel_subsystem_apply_load_state(SUBSYS_ACPI,
             acpi_rc == 0 ? BOOT_LOAD_LOADED : BOOT_LOAD_FAILED);
+        /* The LAPIC timer is measured with the HPET and the clock may run on
+         * it. After a refused table there is no address to trust. */
+        if (acpi_rc == 0) {
+            POST16(POST16_HPET);
+            hpet_init();
+            POST16(POST16_HPET_OK);
+        }
         /* Arm the ACPI WDAT hardware watchdog now that ACPI is parsed; no-op
          * (HW_WD_NONE) when no usable WDAT exists, e.g. QEMU. */
         hw_watchdog_init();
@@ -402,6 +411,7 @@ void boot_phase1(void)
     if (!ioapic_available()) {
         if (!g_boot_info.acpi_available || acpi_pcat_compat()) {
             pic_init();
+            lapic_accept_pic();
         } else {
             /* APIC-only platform (PCAT_COMPAT=0) with no working IOAPIC:
              * no controller can route external IRQs and the PIC is
@@ -560,6 +570,7 @@ void boot_phase1(void)
     BOOT_ASSERT(kernel_subsystem_ready(SUBSYS_GDT), "GDT must be ready before timer");
     POST16(POST16_TIMER);
     timer_hal_init();
+    mono_clock_check_counters();
     POST16(POST16_TIMER_OK);
     kernel_subsystem_set_ready(SUBSYS_TIMER, true);
     boot_progress(1, "TIMER", POST16_TIMER_OK);

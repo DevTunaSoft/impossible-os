@@ -4,6 +4,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -175,6 +176,29 @@ def test_a_request_to_a_lane_nobody_has_is_named(world):
     assert [a for a in world.stale() if "nobody will read it: impossible/lane-10" in a]
 
 
+def test_what_programs_wait_for_and_nobody_asked_for_is_named(world):
+    sdk_ref = "D05 " + "T01 \u00a7"
+    row = "| P | 1 | \u00a7{} | it | -- | [{}] |\n"
+    (world.base / "Calculator/tools").mkdir()
+    (world.base / "Calculator/tools/sdk_needs.json").write_text(json.dumps(
+        {"menus": {"sections": [sdk_ref + "12"]}, "text": {"sections": [sdk_ref + "11"]}}))
+    (world.base / "Calculator/todo/01-x/TODO-01-y.md").write_text(
+        row.format(3, " ").replace("| P |", "|", 1) + row.format(4, "x").replace("| P |", "|", 1)
+        + "\n## 3. Paste\n\n**Needs:** display-session, menus, text\n\n## 4. Done\n\n**Needs:** menus\n")
+    sdk = world.base / "SDK/todo/05-c"
+    sdk.mkdir(parents=True)
+
+    def roadmap(line=""):
+        (sdk / "TODO-01-controls.md").write_text(
+            "| 1 | \u00a711 | t | -- | [x] |\n| 2 | \u00a712 | m | -- | [ ] |\n\n## 11. T\n\n## 12. Menus\n\n" + line + "\n")
+        return list(rl.unasked(world.base, world.store))
+    assert roadmap() == ["never asked: 1 open section(s) of Calculator wait for SDK " + sdk_ref + "12, which is not built, and no request names it"]
+    assert roadmap("**Requested-by:** impossible/calculator 1") == []
+    post = world.store / f"{ID}.post"
+    post.write_text(post.read_text() + "please build D05 " + "T01 section 12\n")
+    assert roadmap() == []
+
+
 def test_the_watchers_own_address_is_read(world):
     world.step("done", "13:00")
     world.post("1797448269313114-dddddd", "impossible/main", "impossible/watcher", "request", "12:00")
@@ -208,3 +232,46 @@ def test_a_message_id_shown_in_an_example_owns_nothing(world):
     world.step("done", "13:05")
     (world.base / "SDK/todo/01-x/TODO-01-y.md").write_text(f"## 7. It\n\n```\n> **Requested-by:** x {ID}\n```\n")
     assert world.stage() == "closed"
+
+
+def test_a_requested_section_left_for_newer_ones_is_named(world):
+    def roadmap(tick, newer, note=""):
+        (world.base / "SDK/todo/01-x/TODO-01-y.md").write_text(
+            f"| 1 | {SIGN}7 | it | -- | [{tick}] |\n| 2 | {SIGN}8 | next | -- | [ ] |\n\n"
+            f"## 7. It\n\n> **Started:** 2026-12-17T07:00Z\n\n**Requested-by:** impossible/calculator {ID}\n{note}\n"
+            f"## 8. Next\n\n" + (f"> **Started:** {newer}\n" if newer else ""))
+        return list(rl.begun(world.base, NOW))
+    assert "begun 5 h ago and not finished, with 1 newer" in roadmap(" ", "2026-12-17T10:00Z")[0]
+    assert roadmap("x", "2026-12-17T10:00Z") == []
+    assert roadmap(" ", "") == []
+    assert roadmap(" ", "2026-12-17T06:00Z") == []
+    assert roadmap(" ", "2026-12-17T10:00Z", "**Parked 2026-12-17:** waits") == []
+
+
+def test_a_roadmap_file_that_names_no_followed_request_is_not_taken_apart(world, monkeypatch):
+    """Taking 49 roadmaps apart was most of a check's time, and on a busy PC the check ran out of it (2026-12-25)."""
+    world.step("taken", "13:00")
+    world.row("SDK", " ")
+    other = "1797000000000009-abcdef"
+    (world.base / "SDK/todo/01-x/TODO-02-z.md").write_text(f"## 1. Else\n\n> **Requested-by:** x {other}\n")
+    split, seen = rl.todo_fence.section_blocks, []
+    monkeypatch.setattr(rl.todo_fence, "section_blocks", lambda text, **kw: seen.append(text) or split(text, **kw))
+    assert world.stage() == "planned"
+    assert len(seen) == 1 and ID in seen[0]
+
+
+def test_an_id_is_found_at_a_line_start_and_never_inside_a_longer_number():
+    assert rl.ID.findall(f"{ID}\n({ID}) 9{ID} x{ID} {ID}0") == [ID, ID]
+
+
+def test_the_inboxes_are_asked_beside_each_other():
+    """35 helio starts in a row outlasted the recorder's minute on a busy PC, and the check gave no answer (2026-12-27)."""
+    both = threading.Barrier(2, timeout=10)            # passes only while two views are open at the same time
+
+    def view(lane):
+        both.wait()
+        return ID if lane == "impossible/a" else "| old notes only"
+
+    reqs = [{"id": ID, "to": lane, "subject": "a symbol", "sent": "2026-12-16T12:00:00Z", "state": "open", "stage": "delivered",
+             "served": True} for lane in ("impossible/a", "impossible/b")]
+    assert ["does not show it" in line for line in rl.stale(reqs, NOW, view)] == [False, True]

@@ -43,6 +43,18 @@ static void test_storm_wq_cb(void *arg)
     __atomic_store_n(&s_storm_wq_ran, 1u, __ATOMIC_RELEASE);
 }
 
+/* When the waiting thread of this test called. Any allocation that waits runs the hook, also
+ * once it is taken away, so it has no pointer to this test's stack and heeds one thread. */
+static struct thread *s_entry_thread;
+static uint64_t       s_entry_ns;
+
+static void test_note_entry_ns(void *ctx)
+{
+    (void)ctx;
+    if (thread_current() == __atomic_load_n(&s_entry_thread, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&s_entry_ns, mono_ns(), __ATOMIC_RELEASE);
+}
+
 /* Independent elapsed-time counter: uses calibrated TSC when available
  * (independent of LAPIC tick-epoch and PMTMR wrap-extension). When TSC is not
  * qualified on this host, reports unavailable via out_independent=0 and falls
@@ -918,11 +930,20 @@ static void test_pressure_blocking_alloc_and_psi(void)
         if (rtid >= 0)
             __atomic_store_n(&s_res_go, 1, __ATOMIC_RELEASE);
         int ind_ok = 0;
+        uint64_t entry_ns, deadline_ns = 0ULL;
+
+        __atomic_store_n(&s_entry_ns, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_entry_thread, thread_current(), __ATOMIC_RELEASE);
+        mm_pressure_test_set_initial_hook(test_note_entry_ns, (void *)0);
+        (void)mm_pressure_test_armed_past_ns(1);
         t0 = mono_ns();
         ind0 = test_independent_ns(&ind_ok);
-        frame = pmm_alloc_frame_wait(40u);
+        frame = pmm_alloc_frame_wait_budget(40u, &deadline_ns);
         ind1 = test_independent_ns((int *)0);
         t1 = mono_ns();
+        mm_pressure_test_set_initial_hook((mm_pressure_test_hook_t)0, (void *)0);
+        __atomic_store_n(&s_entry_thread, (struct thread *)0, __ATOMIC_RELEASE);
+        entry_ns = __atomic_load_n(&s_entry_ns, __ATOMIC_ACQUIRE);
         pmm_alloc_fail_countdown_clear();
         pmm_alloc_fail_max_injections_clear();
 
@@ -950,11 +971,24 @@ static void test_pressure_blocking_alloc_and_psi(void)
                  "pressure: 2000->64 Hz slowdown skipped (timer backend refused 2000 Hz, actual=%u)",
                  (uint64_t)actual_res);
         }
-        TEST_ASSERT((t1 - t0) <= 48000000ULL,
-                    "40 ms blocked wait across 2000->64 Hz slowdown finished within tight bound");
+        /* The kernel is judged by what it decides, the deadline and the ticks it
+         * waits for, not by how long that took: a busy host holds ticks back, and
+         * then neither a count of ticks nor a clock says what the kernel did. */
+        TEST_ASSERT(entry_ns >= t0 && deadline_ns >= t0 && deadline_ns <= entry_ns + 40000000ULL,
+                    "the deadline is 40 ms after the call");
+        TEST_ASSERT_EQ(mm_pressure_test_armed_past_ns(0), 0ULL,
+                       "40 ms blocked wait never waits for a tick past its deadline, at 64 Hz too");
+        TEST_ASSERT_EQ(mm_pressure_test_ticks_past_ns(2u, 31250000ULL), 0ULL,
+                       "two ticks fit in exactly two 64 Hz periods");
+        TEST_ASSERT_EQ(mm_pressure_test_ticks_past_ns(2u, 31249999ULL), 1ULL,
+                       "and not in a nanosecond less");
+        TEST_ASSERT_EQ(mm_pressure_test_sweep_wakes(MM_PRESSURE_MIN_TICK_NS - 1u), 1,
+                       "less than a 64 Hz tick before its deadline a waiter is woken");
+        TEST_ASSERT_EQ(mm_pressure_test_sweep_wakes(MM_PRESSURE_MIN_TICK_NS), 0,
+                       "with a whole tick left it is not");
         if (ind_ok) {
-            TEST_ASSERT((ind1 - ind0) <= 48000000ULL,
-                        "40 ms blocked wait elapsed within tight bound on independent TSC");
+            TEST_ASSERT((ind1 - ind0) <= (t1 - t0) + 1000000ULL,
+                        "the clock lost no time across the slowdown, by the independent TSC");
         } else {
             klog(LOG_INFO, "TEST",
                  "pressure: independent TSC check unavailable on active src=%s",

@@ -425,7 +425,7 @@ uint64_t smp_tick_rate(uint64_t cycles, uint32_t tick_hz)
 uint64_t smp_measure_tick_rate(uint64_t (*now)(void), uint64_t budget)
 {
     uint64_t first = now();
-    smp_wait_t w = { now, first, budget, first, 0, SMP_TICK_STILL };
+    smp_wait_t w = { now, first, { .left = budget, .still_max = SMP_TICK_STILL }, 1 };
     uint32_t i;
 
     for (i = 0; i <= SMP_TICK_SPAN; i++) {
@@ -449,8 +449,12 @@ static uint64_t s_tick_tsc_hz;
 
 static uint64_t smp_tsc_hz(void)
 {
-    uint64_t hz = smp_pick_tsc_hz(mono_tsc_hz(), boot_timing_tsc_freq());
+    uint64_t hz;
 
+    /* Refused for this boot: the rate measured against the tick is no way back. */
+    if (mono_clock_source_stopped(MONO_SRC_TSC))
+        return 0;
+    hz = smp_pick_tsc_hz(mono_tsc_hz(), boot_timing_tsc_freq());
     return hz ? hz : s_tick_tsc_hz;
 }
 
@@ -463,9 +467,25 @@ uint64_t smp_ticks(uint32_t us)
 static uint32_t s_test_still_cpu;       /* CPU + 1 */
 static uint32_t s_test_still_looks;
 
+static uint32_t s_test_still_reads;
+
+uint32_t smp_wait_test_reads(void)
+{
+    return __atomic_load_n(&s_test_still_reads, __ATOMIC_RELAXED);
+}
+
 static uint64_t smp_test_still_tsc(void)
 {
+    __atomic_fetch_add(&s_test_still_reads, 1u, __ATOMIC_RELAXED);
     return 1u;
+}
+
+uint64_t smp_test_set_tick_rate(uint64_t hz)
+{
+    uint64_t was = s_tick_tsc_hz;
+
+    s_tick_tsc_hz = hz;
+    return was;
 }
 
 void smp_wait_test_freeze(uint32_t cpu, uint32_t looks)
@@ -475,39 +495,50 @@ void smp_wait_test_freeze(uint32_t cpu, uint32_t looks)
 }
 #endif
 
+/* The counter of a wait that has no rate: it reads the TSC, so that a look
+ * costs what it does with one, and shows no progress whatever that does. */
+static uint64_t smp_uncounted_tsc(void)
+{
+    (void)mono_tsc_raw();
+    return 0;
+}
+
+void smp_wait_set(smp_wait_t *w, uint32_t us, uint64_t tsc_hz)
+{
+    /* No rate: the clock refused the TSC after the start, or nothing measured
+     * it. A budget of 0 cycles would be over at the first look. */
+    w->now = tsc_hz ? mono_tsc_raw : smp_uncounted_tsc;
+    w->timed = tsc_hz != 0;
+    w->span = (timer_span_t){ .left = tsc_hz ? smp_us_to_tsc(us, tsc_hz) : ~0ull,
+                              .still_max = (uint64_t)us * SMP_WAIT_STILL_PER_US };
+    w->last = w->now();
+}
+
 void smp_wait_begin(smp_wait_t *w, uint32_t us)
 {
-    w->now = mono_tsc_raw;
-    w->budget = smp_ticks(us);
-    w->still = 0;
-    w->still_max = (uint64_t)us * SMP_WAIT_STILL_PER_US;
+    smp_wait_set(w, us, smp_tsc_hz());
 #ifdef KERNEL_TESTS
     if (__atomic_load_n(&s_test_still_cpu, __ATOMIC_ACQUIRE) == smp_cpu_id() + 1u) {
         w->now = smp_test_still_tsc;
-        w->still_max = s_test_still_looks;
+        w->span.still_max = s_test_still_looks;
+        w->last = w->now();
     }
 #endif
-    w->start = w->last = w->now();
 }
 
 int smp_wait_over(smp_wait_t *w)
 {
     uint64_t now;
+    int64_t step;
 
-    if (w->still >= w->still_max)       /* given up already: a counter that runs again reopens nothing */
+    /* Over already: a counter that runs again reopens nothing. */
+    if (w->span.left == 0 || w->span.still >= w->span.still_max)
         return 1;
     now = w->now();
-    /* An elapsed difference, so that a counter wrap ends nothing early. */
-    if (now - w->start >= w->budget) {
-        w->still = w->still_max;
-        return 1;
-    }
-    if (now != w->last) {
+    step = (int64_t)(now - w->last);    /* signed: neither a wrap nor a step back is time */
+    if (step > 0)
         w->last = now;
-        w->still = 0;
-        return 0;
-    }
-    return ++w->still >= w->still_max;
+    return timer_span_look(&w->span, step > 0 ? (uint64_t)step : 0, step < 0) != 0;
 }
 
 uint64_t smp_min_ticks(uint32_t us, uint64_t known_hz)
@@ -515,10 +546,15 @@ uint64_t smp_min_ticks(uint32_t us, uint64_t known_hz)
     return smp_us_to_tsc(us, known_hz ? known_hz : MONO_TSC_HZ_MAX);
 }
 
+uint64_t smp_delay_hz(uint64_t mono_hz, uint64_t loader_hz, int invariant)
+{
+    return invariant ? smp_pick_tsc_hz(mono_hz, loader_hz) : 0u;
+}
+
 /* Busy-wait at least `us` microseconds. The INIT settle and the post-SIPI wait
  * are minimums from the MP startup protocol, so a counter has to show that the
  * time passed. Where none can, the raw TSC waits at the clock's or the loader's
- * rate, or with neither at one it cannot exceed; never at the rate measured
+ * rate, or with neither, or a rate that may change, at one it cannot exceed; never at the rate measured
  * against the tick. Interrupts may be masked. */
 static void smp_delay_us(uint32_t us)
 {
@@ -527,7 +563,8 @@ static void smp_delay_us(uint32_t us)
     if (timer_stall_us(us) == 0)
         return;
     smp_wait_begin(&w, us);
-    w.budget = smp_min_ticks(us, smp_pick_tsc_hz(mono_tsc_hz(), boot_timing_tsc_freq()));
+    w.span.left = smp_min_ticks(us, smp_delay_hz(mono_tsc_hz(), boot_timing_tsc_freq(),
+                                                 cpu_has(CPU_FEATURE_TSC_INV)));
     while (!smp_wait_over(&w))
         __asm__ volatile("pause");
 }
@@ -1051,8 +1088,9 @@ void smp_init(void)
 #endif
 
     cpu_count = acpi_get_cpu_count();
-    /* Every cross-CPU wait needs a rate. Interrupts are on and the tick runs. */
-    if (cpu_count > 1 && smp_tsc_hz() == 0) {
+    /* A cross-CPU wait ends by time only with a rate. Interrupts are on and the
+     * tick runs. A refused TSC gets none: those waits count their looks. */
+    if (cpu_count > 1 && smp_tsc_hz() == 0 && !mono_clock_source_stopped(MONO_SRC_TSC)) {
         s_tick_tsc_hz = smp_measure_tick_rate(mono_tsc_raw, SMP_TICK_BUDGET);
         klog(LOG_INFO, "smp", "TSC rate measured against the tick: %u MHz at most, 1 ms is %u cycles",
              s_tick_tsc_hz / 1000000u, smp_ticks(1000));

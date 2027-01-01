@@ -39,13 +39,18 @@ int ata_init(void);
  * neither. Either pointer may be NULL. */
 void ata_probe_counts(uint32_t *attempted, uint32_t *usable);
 
-/* Read 'count' sectors starting at LBA into 'buffer'.
+/* Read 'count' sectors, 1 to 256, starting at LBA into 'buffer'.
  * Returns 0 on success, -1 on error. */
-int ata_read_sectors(uint32_t lba, uint8_t count, void *buffer);
+int ata_read_sectors(uint32_t lba, uint32_t count, void *buffer);
 
-/* Write 'count' sectors starting at LBA from 'buffer'.
+/* Write 'count' sectors, 1 to 256, starting at LBA from 'buffer'.
  * Returns 0 on success, -1 on error. */
-int ata_write_sectors(uint32_t lba, uint8_t count, const void *buffer);
+int ata_write_sectors(uint32_t lba, uint32_t count, const void *buffer);
+
+/* The same for any count, in as many commands as it takes. 0, or -1 when a
+ * command failed (those before it took effect) or the range ends past LBA28. */
+int ata_read(uint64_t lba, uint32_t count, void *buffer);
+int ata_write(uint64_t lba, uint32_t count, const void *buffer);
 
 /* Flush the master drive's write cache: 0 once the drive reports the flush
  * finished without error, -1 on an error, a drive fault or a timeout. */
@@ -72,6 +77,9 @@ const struct ata_drive *ata_get_drive(uint8_t drive_num);
 /* Present a drive without hardware, bound the wait for the channel and set
  * the preemption; returns the count of transactions that took the channel. */
 uint32_t ata_test_channel(int fake_present, int skew_at, uint32_t wait_ms);
+/* Probe both drives through ata_test_set_io()'s ports; returns how many answered.
+ * What the boot found is put back. */
+uint32_t ata_test_probe(void);
 /* Take and give the channel, touching no register; 0, or -1 past the budget. */
 int ata_test_channel_cycle(void);
 /* A kernel thread that holds the channel for hold_ms (0 = until released),
@@ -84,8 +92,11 @@ struct ata_test_io {
     uint8_t (*in)(uint16_t port);
     void (*out)(uint16_t port, uint8_t val);
     int (*stall)(uint32_t us);      /* the measured wait; NULL for timer_stall_us() */
+    uint16_t (*in16)(uint16_t port);   /* data words read; NULL reads 0 */
+    void (*out16)(uint16_t port, uint16_t val);   /* data words written; NULL drops them */
 };
 void ata_test_set_io(const struct ata_test_io *io);
+int ata_test_state(int set);
 /* Make the reset under way overdue in ms, instead of after the standard's 31 s. */
 void ata_test_reset_due_in(uint32_t ms);
 /* How the last channel reset was logged: 1 with the channel still held,

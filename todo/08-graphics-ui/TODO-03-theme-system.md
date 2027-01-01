@@ -103,7 +103,7 @@ Static global `theme_t g_theme` in `theme.c`. `theme_get()` returns `const theme
 
 **Implementation notes**
 
-> The inline accessor loads a constant pointer to the file-private object. The desktop initializes it once. The host test links a separate translation unit and repeats initialization with in-memory HKCU fixtures to check fallback, precedence, channel order, Q146 and handle cleanup. Boot currently populates factory defaults. The saved-profile reboot item in [§4](#4-registry-load) depends on [D02 T35 §1](../02-kernel-core/TODO-35-unblocked-deferral-backfill.md#1-registry-tree-smp-synchronization-and-hive-durability).
+> The inline accessor loads a constant pointer to the file-private object. The desktop initializes it once. The host test links a separate translation unit and repeats initialization with in-memory HKCU fixtures to check fallback, precedence, channel order, Q146 and handle cleanup. Boot currently populates factory defaults. The saved-profile reboot item in [§4](#4-registry-load) depends on [D02 T35 §1](../02-kernel-core/TODO-35-unblocked-deferral-backfill.md#1-registry-settings-survive-a-restart).
 >
 > §2 ships the preset and preference code it needs from §3 through §5. Those sections retain their own verification and review. Microsoft personalization and DWM values take priority per field, with legacy Mode and AccentColor used only for missing or invalid preferences until §9 retires the old keys.
 
@@ -113,6 +113,8 @@ Static global `theme_t g_theme` in `theme.c`. `theme_get()` returns `const theme
 > **Quality reviewed:** 2026-12-13 | Codex 7x (plan, round 4x, performance, completion) | 4L fixed, 2L tracked in §10 and §11 | scope: desktop-code-quality
 
 ## 3. Built-in Presets
+
+**Release:** 1
 
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system)
 
@@ -129,6 +131,8 @@ Two `const theme_t` constants: `THEME_DARK` and `THEME_LIGHT`, built entirely fr
 - [ ] Commit: `"desktop/theme: THEME_DARK + THEME_LIGHT presets built from the generated design tokens"`
 
 ## 4. Registry Load
+
+**Release:** 1
 
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system)
 
@@ -152,6 +156,8 @@ Two `const theme_t` constants: `THEME_DARK` and `THEME_LIGHT`, built entirely fr
 
 ## 5. Custom Accent Color
 
+**Release:** 1
+
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system)
 
 Keep the authored hover and pressed tokens when the selected accent matches the active preset, including an explicitly saved default (Q146 in [answers.md](../answers.md)). Only a different custom accent uses the integer formulas below.
@@ -169,6 +175,8 @@ Keep the authored hover and pressed tokens when the selected accent matches the 
 - [ ] Commit: `"desktop/theme: computed accent_hover/accent_pressed variants from loaded accent"`
 
 ## 6. Migration Pass
+
+**Release:** 1
 
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system)
 
@@ -201,6 +209,8 @@ Replace all hardcoded `0xRRGGBB` / `0xAARRGGBB` color literals in `desktop.c`, `
 
 ## 7. Theme-Aware Shadow Rendering
 
+**Release:** 1
+
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system), [`shell.md#materials`](../../docs/design/shell.md#materials)
 
 Update every `gfx_drop_shadow()` call to use the elevation token for its surface (`THEME_ELEV_<NAME>_Y/_BLUR/_ALPHA`: control, card, tooltip, flyout, start, window_active, window_inactive) and every `gfx_acrylic()` call to pass the theme's material for that surface (`theme_get()->mat.taskbar/start/flyout/menu/frame`), per `docs/design/shell.md#materials`.
@@ -219,6 +229,8 @@ Update every `gfx_drop_shadow()` call to use the elevation token for its surface
 - [ ] Commit: `"desktop/theme: shadows from elevation tokens, glass from theme materials"`
 
 ## 8. Hot-Reload
+
+**Release:** 1
 
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system)
 
@@ -239,6 +251,8 @@ Update every `gfx_drop_shadow()` call to use the elevation token for its surface
 ---
 
 ## 9. Fluent Token Corpus and Win11 Personalization Contract
+
+**Release:** 1
 
 **Design:** [`index.md#how-does-this-relate-to-the-theme-system`](../../docs/design/index.md#how-does-this-relate-to-the-theme-system)
 

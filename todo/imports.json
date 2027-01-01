@@ -1667,6 +1667,48 @@
       "source": "impossible-sdk",
       "what": "3 more Windows function(s) of tier 1",
       "section": "todo/10-platform-services/TODO-13-program-needs.md §19"
+    },
+    {
+      "id": "impossible-sdk-tier-0-filetimetosystemtime",
+      "source": "impossible-sdk",
+      "what": "2 more Windows function(s) of tier 0",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §20"
+    },
+    {
+      "id": "impossible-sdk-tier-1-enumdisplaysettingsw",
+      "source": "impossible-sdk",
+      "what": "6 more Windows function(s) of tier 1",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §21"
+    },
+    {
+      "id": "impossible-sdk-tier-1-adjustwindowrectexfordpi",
+      "source": "impossible-sdk",
+      "what": "1 more Windows function(s) of tier 1",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §22"
+    },
+    {
+      "id": "impossible-sdk-tier-3-waveoutgetposition",
+      "source": "impossible-sdk",
+      "what": "3 more Windows function(s) of tier 3",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §23"
+    },
+    {
+      "id": "impossible-sdk-tier-1-updatewindow",
+      "source": "impossible-sdk",
+      "what": "1 more Windows function(s) of tier 1",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §25"
+    },
+    {
+      "id": "impossible-sdk-tier-2-getclipboardsequencenumber",
+      "source": "impossible-sdk",
+      "what": "1 more Windows function(s) of tier 2",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §26"
+    },
+    {
+      "id": "impossible-sdk-tier-1-addclipboardformatlistener",
+      "source": "impossible-sdk",
+      "what": "2 more Windows function(s) of tier 1",
+      "section": "todo/10-platform-services/TODO-13-program-needs.md §27"
     }
   ],
   "removed": [

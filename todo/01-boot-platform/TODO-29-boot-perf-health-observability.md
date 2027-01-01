@@ -85,6 +85,7 @@ implements_after: TODO-04
 | 💎  |  19   | Post-ship follow-up backfill (2026-07-31 cohort)            | D02 T33 §7 (ceiling)                            |  [ ]   |
 | 💎  |  20   | Boot trend JSON writer hardening (defer/linearize/fallback) | §3                                              |  [ ]   |
 | 💎  |  21   | Per-driver degraded-state registry for storage              | §2, T10 §27                                     |  [ ]   |
+| 💎  |  22   | Speed and resource limits in the test gate                  | §1                                              |  [ ]   |
 
 ---
 
@@ -260,6 +261,8 @@ Observed: `MOUSE 2213ms 1149ms P1` -- 1.1s for PS/2 mouse init even though FADT 
 
 ## 7. Async Font and Icon Loader (Post-Desktop-Ready)
 
+**Release:** later
+
 **Design:** [`icons.md#system-icons`](../../docs/design/icons.md#system-icons)
 
 Observed: ~1.3s of font + icon loading happens INSIDE the desktop boot phase before `DESKTOP_READY` fires. The desktop is unusable for that 1.3s window. Async load: open with a minimal face + icon placeholders, swap in the full set as each completes.
@@ -290,6 +293,8 @@ Observed: ~1.3s of font + icon loading happens INSIDE the desktop boot phase bef
 
 ## 8. Boot Heartbeat Telemetry During Long Phases
 
+**Release:** later
+
 A 1.3s SMBIOS init looks identical on serial to a hung boot until either (a) the next `boot_progress` line emits or (b) the watchdog fires (TODO-23). A 250ms heartbeat fills the gap with "still working" telemetry.
 
 - [/] `boot_heartbeat_arm(phase_ms_target)` and `boot_heartbeat_pet()` in [`include/kernel/boot_init.h`](../../include/kernel/boot_init.h). ISR-SAFE ONLY.
@@ -310,6 +315,8 @@ A 1.3s SMBIOS init looks identical on serial to a hung boot until either (a) the
 ---
 
 ## 9. EXEC Step Latency Profile
+
+**Release:** later
 
 Smoke (KVM, 2026-05-03 latest) records `EXEC took 13834ms (target 100ms)` -- a HARD-budget breach 138x over target, ~11x worse than the 1210ms originally observed when this section was filed. The EXEC step covers SSDT registration (477 main slots per `SSDT_MAIN_COUNT`, `include/kernel/nt/service_numbers.h:672`, plus ~1300 shadow stubs), syscall handler wire-up, NT subsystem registration, ETW init, and exec format dispatch (ELF + EIF + PE32+). Without per-substep timing the slow path is invisible. The 11x growth is itself a regression signal -- find when EXEC went from ~1.2s to ~13.8s and bisect the responsible commit before optimizing.
 
@@ -332,6 +339,8 @@ Smoke (KVM, 2026-05-03 latest) records `EXEC took 13834ms (target 100ms)` -- a H
 
 ## 10. UEFI RT SetVariable Latency
 
+**Release:** later
+
 Smoke (KVM, 2026-05-03) records `UEFI: RT SetVariable took 109 ms (threshold 50 ms)`. NVRAM writes during boot perf save are the suspect path. 109ms is a soft breach but consistently above threshold suggests OVMF flash-emulation latency or a serialization bug in our caller.
 
 **Files:** `src/kernel/uefi_runtime.c`, `src/kernel/boot_perf_budget.c`, `src/kernel/main/boot_progress.c`
@@ -352,6 +361,8 @@ Smoke (KVM, 2026-05-03) records `UEFI: RT SetVariable took 109 ms (threshold 50 
 
 ## 11. Phase-3 X:\Diag JSON Writer Batching
 
+**Release:** later
+
 Boot writes 5 small JSON files to `X:\Diag` serially during late Phase 3: `firmware-tables.json` (4528 B), `firmware-advisor.json` (187 B), `boot-reserved.json`, `postcode.log`, `hwdump.txt`. Each one performs an independent FAT32 directory walk + cluster allocation + sector-cache write + close. ~10ms per write on KVM (~50ms cumulative); scales linearly as new diagnostic JSONs land.
 
 **Files:** new `src/kernel/fs/fat32/fat32_batch.c`, plus the 5 Phase-3 writer call sites
@@ -368,6 +379,8 @@ Boot writes 5 small JSON files to `X:\Diag` serially during late Phase 3: `firmw
 ---
 
 ## 12. AVX-512 Throttle Policy When APERF/MPERF Unavailable
+
+**Release:** later
 
 Smoke records `simd: MPERF/APERF unavailable; enabling AVX-512 without throttle check`. APERF/MPERF gate throttle-detection on real hardware; Hyper-V hides them. Today we proceed regardless -- a correctness gap on bare-metal Intel where the MSRs exist but a hypervisor hides them, and AVX-512-heavy code can hit thermal/power throttling unobserved.
 
@@ -386,6 +399,8 @@ Smoke records `simd: MPERF/APERF unavailable; enabling AVX-512 without throttle 
 ---
 
 ## 13. Boot History Ring Depth + Format
+
+**Release:** later
 
 Today `boot_error_history` rings 8 entries. After 8 boots the oldest rolls off; an operator debugging an intermittent failure across 12-15 boots loses early evidence. Bumping to 32 costs ~512 bytes NVRAM (16 B × 32) and matches Win11 + Linux defaults.
 
@@ -424,6 +439,8 @@ Smoke (KVM, 2026-05-03) shows VFS step durations swinging by 4x depending on whe
 
 ## 15. User-Mode Binary Spawn Latency (~1s task_create → ELF entry)
 
+**Release:** later
+
 Smoke (KVM, 2026-05-03) shows a consistent ~1s gap between `sched: Task N ("cmd.exe") created` and the matching `exec: Loading ELF binary`. The kernel logs both events but nothing between them, so the time is hidden inside the scheduler / exec / page-table-setup path. Same pattern visible for every user-mode binary spawn (cmd.exe, every test_*.exe). Real users experience this as "slow login shell" on every boot.
 
 **Files:** `src/kernel/sched/syscall.c` (SYS_EXEC), `src/kernel/exec.c`, `src/kernel/sched/task.c`, `src/kernel/main/boot_desktop.c` (cmd.exe shell_loader_func)
@@ -440,7 +457,9 @@ Smoke (KVM, 2026-05-03) shows a consistent ~1s gap between `sched: Task N ("cmd.
 
 ## 16. TSC Frequency Variability Under Hypervisor
 
-> Calibration is owned by `02-kernel-core/TODO-08` section 23 (Accurate Timer Calibration). Build only what it does not cover; never a second calibration.
+**Release:** later
+
+> Calibration is owned by `02-kernel-core/TODO-08` sections 23 (the LAPIC timer) and 25 (the TSC). Build only what it does not cover; never a second calibration.
 
 Smoke logs across boots show TSC frequency reported as 7056 MHz, 4939 MHz, 5000 MHz on the same physical i5-11600K host. Hyper-V re-derives the TSC scale on each VM start; Linux 6.x logs a single canonical value because it pins TSC freq from CPUID 0x15/0x16 once at boot. Impossible OS uses `lapic: Tier 1: Hyper-V MSR 0x40000023` which returns the runtime-current scale, not a CPUID-pinned value. Downstream consumers (sys_uptime, KUSD QpcFreq, perf counters) cache whatever they got first; if a future TSC-freq refresh pulls a different value mid-boot, time-since-boot would jump.
 
@@ -452,7 +471,7 @@ Smoke logs across boots show TSC frequency reported as 7056 MHz, 4939 MHz, 5000 
 - [ ] Add a one-time post-init self-check: re-read MSR 0x40000023 and compare against the latched value; if it drifted by > 1%, log LOG_WARN with both values for triage.
   -
   - Final validation only across real hypervisor restarts and bare-metal Intel.
-- [ ] CPUID 0x15/0x16 fallback: when the hypervisor MSR is absent (bare metal Intel Tier 1), pin to CPUID 0x15 ratio + 0x16 base which Linux trusts as authoritative.
+- [ ] CPUID 0x15/0x16 fallback: when the hypervisor MSR is absent (bare metal Intel Tier 1), take the rate from CPUID 0x15 where the crystal rate is given; leaf 0x16 is only near it and is not used (`02-kernel-core/TODO-08` section 25).
   -
   - Final validation only across real hypervisor restarts and bare-metal Intel.
 - [ ] Boot-health.json (§2) records the latched TSC freq + the source (Hyper-V MSR / CPUID 0x15 / PIT / HPET) so operator triage can spot when a hypervisor reset confused the calibration.
@@ -466,6 +485,8 @@ Smoke logs across boots show TSC frequency reported as 7056 MHz, 4939 MHz, 5000 
 ---
 
 ## 17. PAT WC -> WT Hypervisor Trap Quirk
+
+**Release:** later
 
 Smoke (KVM, 2026-05-03) records `[WARN] mm: PAT: entry 1 = 0x04 (expected WC=0x01); hypervisor may trap PAT writes. Framebuffer mapped WT instead of WC (functional, slower)`. The kernel writes IA32_PAT to set entry 1 = WC for framebuffer mapping; under KVM (and possibly other hypervisors) the write is silently dropped or coerced and entry 1 stays WT. Functional but ~2-4x slower for framebuffer bulk-blit because Write-Through forces every write through the FSB instead of coalescing in the WC buffer. Currently a one-shot WARN with no programmatic surface, so consumers (sysinfo, boot-health.json, CI gate) cannot tell whether a slow boot ran on a PAT-honest or PAT-trapping hypervisor.
 
@@ -490,6 +511,8 @@ Smoke (KVM, 2026-05-03) records `[WARN] mm: PAT: entry 1 = 0x04 (expected WC=0x0
 
 ## 18. Boot Critical-Path / Dependency / Resource-Wait Attribution
 
+**Release:** later
+
 §1-§3 expose per-phase durations + budgets + trend deltas, but a boot delay caused by ORDERING (step B waited on step A), a hardware WAIT (device poll), or scheduler STARVATION reads as "phase slow" with no actionable cause. Linux `systemd-analyze critical-chain` / `blame` / `dot` expose exactly this; this section adds the dependency + resource-wait attribution layer on top of the §1 timeline.
 
 - [ ] Tag each `boot_progress` step delta with a cause class (`COMPUTE`, `HW_WAIT`, `IO_WAIT`, `SCHED_WAIT`) so a slow step records WHY, not just how long.
@@ -508,6 +531,8 @@ Smoke (KVM, 2026-05-03) records `[WARN] mm: PAT: entry 1 = 0x04 (expected WC=0x0
 ---
 
 ## 19. Post-Ship Follow-Up Backfill (orphan cohort 2026-07-31)
+
+**Release:** later
 
 > **Spawned-by:** root
 
@@ -546,6 +571,8 @@ Filed 2026-08-18 by the `01-boot-platform/TODO-13 §23` section-boundary WHPX le
 
 ## 20. Boot Trend JSON Writer Hardening
 
+**Release:** later
+
 > **Spawned-by:** §19 (split)
 
 The three follow-ups the §3 review left behind, all in `src/kernel/main/boot_trend.c`. The framing of the first one was WRONG when it was filed and is corrected here: the publisher's cJSON read-modify-write and synchronous VFS I/O do not fall inside the measured window at all, because `boot_perf_dump()` and `boot_perf_total_check()` run before it and the last recorded timing step is `DEFERRED`, not `DESKTOP_READY`. What is real is narrower and worse-shaped: the work is synchronous ahead of the userland handoff, so it delays `task_create(cmd.exe)` while appearing in no reported total. The other two are as filed -- an indexed rather than linear traversal, and no `C:\` fallback when BlackBox is absent. All three share one file and one call site, so they are one unit of work rather than three.
@@ -561,7 +588,7 @@ From the stamped section 3:
   - A full ring COUNTS rather than terminating, or an oversized array with a valid prefix would be truncated silently.
   - Over-long arrays are CANONICALIZED with a WARN rather than quarantined: the file parsed and its schema checked out, so the atomic rewrite repairs it and the history survives.
 - [/] C:\ fallback for `boot-trend.json`: BLOCKED on `ixfs_rename` refusing `VFS_RENAME_REPLACE_EXISTING`, which every publish needs.
-  - -> XREF: `05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md` §1 (item: "`ixfs_rename` honours `VFS_RENAME_REPLACE_EXISTING`")
+  - -> XREF: `05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md` §12 (item: "`ixfs_rename` honours `VFS_RENAME_REPLACE_EXISTING`")
   - SHIPPED half: `boot_trend_publish_json()` now refuses up front when BlackBox is absent (`src/kernel/main/boot_trend.c:255-262`) instead of allocating two 16 KiB buffers, parsing and rebuilding the document, and only then failing at `vfs_open` with a warning that read like an I/O error. No artifact was produced on that path before or after, so this states the limitation rather than adding one.
   - Open half, the parity fix: written, built, tested and reverted 2026-11-07; patch at `.claude/state/deferred-TODO-29-s20.patch`. It passed the suite and smoke while unable to publish on `C:`, because `C:` is IXFS and every path test compared strings only. Re-test on a real IXFS volume when applying it.
 
@@ -593,6 +620,8 @@ From the stamped section 3:
 
 ## 21. Per-Driver Degraded-State Registry for Storage
 
+**Release:** later
+
 > **Spawned-by:** §19 (split)
 
 From the stamped section 2 (filed 2026-08-14 by the `01-boot-platform/TODO-10 §27` review):
@@ -611,6 +640,30 @@ From the stamped section 2 (filed 2026-08-14 by the `01-boot-platform/TODO-10 §
 > - THE MASK IS NOT THE DEGRADED SET, and shipping it as one would have inverted this section's purpose. CONFIRMED at `src/kernel/main/boot_storage.c:531`: `storage_unsafe` is populated only for FATAL-fallback steps that ended SKIP, while the `else if (async_rc == BOOT_DEGRADED)` branch marks only the aggregate span and leaves the mask zero, and the sequential branch (`:560`) discards every initializer's return value. A `degraded_storage_drivers` array built from it would read EMPTY for a driver that explicitly failed. The redo either builds one mask meaning "not fully healthy" (SKIP-excluded plus completed-`BOOT_DEGRADED`, with the sequential branch capturing return values) or names the field `excluded_storage_drivers` for the narrower meaning it actually has.
 > - No positional name array pinned by a `_Static_assert`: the assert pins numeric bit layout and cannot prove a string still names its driver. Use named `{bit, name}` entries, the same reasoning that replaced `(1u << i)` with `storage_unsafe_bit[]` at `src/kernel/main/boot_storage.c:389`. Publish the finalized mask BEFORE the AHCI suppression branch (`boot_storage.c:576`), not merely before `blkdev_register_all()`, so the first consumer decision reads a settled value.
 > - Wiring the redo must carry: a row in the `## Top-level keys` table of `docs/boot/boot-health-schema.md`, which declares itself the canonical wire format and enumerates every key with requiredness. Adding an optional field is not a `schema_version` bump, but leaving it undocumented ships a key whose degraded-versus-excluded meaning no consumer can resolve.
+
+---
+
+## 22. Speed and Resource Limits in the Test Gate
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> Operator, 2026-12-22: "Speed tests and low resource usage tests should be build into all Impossible repos."
+
+-> XREF: `todo/08-graphics-ui/TODO-08-window-manager.md` §8 (frame cost), `todo/02-kernel-core/TODO-26-power-management.md` §25 (idle time per processor), `todo/15-installer-release/TODO-04-release-qa.md` §6 (the release benchmark), `todo/03-memory-concurrency/TODO-03-advanced-allocator.md` §19 (the comparison with Linux)
+
+**Design:** n/a -- measurements, nothing drawn.
+
+- [ ] The smoke test reads four numbers from one boot and fails over a limit: time to the desktop, processor time in 10 idle seconds, memory in use at the desktop, and key or click to picture
+- [ ] The limits stand in `tests/perf-baseline.json`, one for each accelerator, with the measured value, the date and the commit they came from; a missing one fails
+- [ ] Start from the measured value plus a tenth, and key or click to picture at 50 ms; a limit is raised only with a reason beside it
+- [ ] On a busy host the count of work decides, not the clock: frames drawn, pixels redrawn, timer interrupts while idle
+- [ ] Memory, handles and drawing objects after 1,000 window actions are what they were after 100
+- [ ] A planted fault for each limit (a slow start, a busy loop, a leak, a full redraw) makes the gate fail
+- [ ] Commit: `"test: limits on boot time, idle use, desktop memory and click to picture"`
+
+**Test checkpoint:** `bash scripts/test-smoke.sh` prints the four numbers beside their limits on KVM and TCG, and each planted fault fails it.
 
 ---
 

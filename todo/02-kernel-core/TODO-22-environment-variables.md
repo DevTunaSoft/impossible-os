@@ -215,6 +215,8 @@ title: "TODO-22 -- Environment Variables & Process Arguments"
 
 ## 4. argv Array: Kernel Storage & Shell Parsing
 
+**Release:** 1
+
 - [x] `task_set_argv(t, argc, argv)` (`env.c`): deep-copies each string via the env string allocator (so `env_free` reclaims argv), serialized on `environ_lock`, unwinding on failure; caps at `ARG_ARGC_MAX` (511)
 - [x] `task_set_argv` builds the `argc+1` pointer array + `env_strdup`'d strings + `argv[argc]=NULL` BEFORE freeing the old argv; SYS_EXEC checks its return
 - [x] On task exit / `env_free`: `kfree` each argv string + the pointer array (already in `env_free`)
@@ -529,12 +531,13 @@ title: "TODO-22 -- Environment Variables & Process Arguments"
 
 ## 13. CreateEnvironmentBlock / DestroyEnvironmentBlock
 
-- [/] `env_create_block()` -- Win32 `CreateEnvironmentBlock` (`src/kernel/env.c`): self-describing sorted UTF-16 block; `htoken==NULL && inherit` snapshots the caller env under `environ_lock`. Other branches return `ENV_ERR_UNSUPPORTED`.
+- [x] A block of the environment, as Win32 `CreateEnvironmentBlock` gives it (env_create_block): a self-describing, sorted UTF-16 block
+  - Without a token, `inherit` snapshots the caller's variables under `environ_lock`, and without it the block holds the machine's alone. With a token: the per-user item below.
 - [x] `env_destroy_block()` -- Win32 `DestroyEnvironmentBlock`: pointer-only free via a hidden `{magic,wchars}` header (no kernel `LocalAlloc`); NULL is a no-op; called once with a live `env_create_block` pointer (Win32 contract).
 - [/] `ExpandEnvironmentStringsForUser()` -- Win32 `ExpandEnvironmentStringsForUserW` (`nt_rtlenv.c`): `htoken==NULL` expands the caller block via `RtlExpandEnvironmentStrings_U`; `htoken!=NULL` returns `STATUS_NOT_SUPPORTED`.
 - [x] **Profile-load policy honored:** a token needing HKCU vars without a loaded profile returns documented failure (`ENV_ERR_UNSUPPORTED`/`STATUS_NOT_SUPPORTED`); no profile path invented (MS Learn: user vars apply only after `LoadUserProfile`).
 - [/] Per-user block/expansion (`htoken!=NULL`): token-SID -> `HKEY_USERS` hive + `LoadUserProfile` + HANDLE `granted_access` check. -> XREF: 02-kernel-core/TODO-15 §5 (item: "Enforce per-handle `granted_access` on token mutation syscalls")
-- [/] `htoken==NULL` system-only / no-inherit fresh block: needs a runtime Registry snapshot (`env_init_defaults` is boot-only). -> XREF: 02-kernel-core/TODO-14 §20 (item: "An environment block for no token and without inheritance")
+- [x] `htoken==NULL` system-only / no-inherit fresh block: made from one snapshot of the registry, at any time -> XREF: 02-kernel-core/TODO-14 §20
 - [/] User-mode `userenv.dll` export wiring: kernel returns kernel-resident blocks today (like the unwired `RtlExpandEnvironmentStrings_U`); needs a user heap -> XREF: 12-user-platform-sdk/TODO-04 §2 (item: "`RtlAllocateHeap`")
 
 - [x] Commit: `"kernel/env: CreateEnvironmentBlock, DestroyEnvironmentBlock, ExpandEnvironmentStringsForUser"`
@@ -545,10 +548,10 @@ title: "TODO-22 -- Environment Variables & Process Arguments"
 
 > **Notes:**
 > - **What shipped:** `env_create_block` / `env_destroy_block` (`src/kernel/env.c`, self-describing `{magic,wchars}`-header UTF-16 block) + `ExpandEnvironmentStringsForUser` (`src/kernel/nt/nt_rtlenv.c`); 6 tests in `test_env.c`.
-> - **How it runs:** caller-env subset -- snapshots the caller `environ` under its mutex, no runtime Registry walk, no scratch task; a >4 KiB block shares the pre-existing unlocked-PMM exposure (owner: 03-memory-concurrency/TODO-03 PMM bitmap SMP locking). Design + adversarial review adoptions in the commit message.
-> - **Downstream:** honors the profile-load policy (documented failure, no invented paths); per-user / registry-fresh / userenv-export paths deferred with XREFs to TODO-15 §5, TODO-14 §14.
+> - **How it runs:** an inherited block copies the caller's `environ` under its mutex; one for the machine alone is built in a store of its own from one copy of the registry's values (TODO-14 §20). Design + adversarial review adoptions in the commit message.
+> - **Downstream:** honors the profile-load policy (documented failure, no invented paths); per-user blocks deferred to TODO-15 §5, userenv exports to 12-user-platform-sdk/TODO-04 §2.
 > - **Canonical doc:** `include/kernel/env.h` (`env_create_block` contract) + `include/kernel/nt/nt_rtlenv.h`.
-> - **Scope boundary:** §13 owns the caller-env block build/free (environ_lock snapshot) + NULL-token expand; per-user token identity is TODO-15 §5 + profile-load infra; runtime Registry snapshot is TODO-14 §14.
+> - **Scope boundary:** §13 owns the caller-env block build/free (environ_lock snapshot) + NULL-token expand; per-user token identity is TODO-15 §5 + profile-load infra; the registry snapshot is TODO-14 §20.
 > **Verified:** 2026-07-15 | commit `b39fe250` | 2/7 items | build OK | tests 1727/1727 PASS
 > **Accepted:** [M] UTF-16 `%=X:%` expansion cannot resolve hidden `=X:` drive vars (Rtl lookup uses the first `=` as separator) -> XREF: 02-kernel-core/TODO-22 §19 (item: "UTF-16 `%=X:%` expansion parity" at line 521)
 > **Quality reviewed:** 2026-07-15 | Codex 6x (design, adversarial, re-adversarial, consistency, perf) | 7H+2M fixed, 0 open, 1M accepted-XREF | scope: kernel-code-quality
@@ -556,6 +559,8 @@ title: "TODO-22 -- Environment Variables & Process Arguments"
 ---
 
 ## 14. SearchPathW / SearchPathA Win32 API
+
+**Release:** 1
 
 - [x] `SearchPathW(caller, lpPath, lpFileName, lpExtension, nBufferLength, lpBuffer, lpFilePart)` -- kernel32 API wrapping a shared UTF-8 core `env_search_path` (`src/kernel/env_searchpath.c`):
   - `lpPath == NULL`: order is (1) current directory, (2) system dir `%SYSTEMROOT%\System32`, (3) Windows dir `%SYSTEMROOT%`, (4) `PATH` dirs. System/Windows dirs derive from the IMMUTABLE `ENV_SYSTEM32_DIR`/`ENV_SYSTEMROOT_DIR` kernel constants, NEVER the caller-mutable `SYSTEMROOT` env var (DLL-hijack hardening). Safe-search mode REORDERS the current directory (safe: after `PATH`; unsafe: before system dirs); it never removes it. A `PATH`-buffer allocation failure fails closed with `ERROR_OUTOFMEMORY` (never falls through to the CWD leg).
@@ -665,12 +670,11 @@ title: "TODO-22 -- Environment Variables & Process Arguments"
 > **Test runner:** `scripts\debug\kernel\run-abi-tests.bat` (SUITE=abi) | 5 App Paths suites, 0 failures.
 > **Notes:**
 > - **What shipped** -- `src/kernel/env_apppaths.c` + `include/kernel/env_apppaths.h`: `app_paths_lookup` / `app_paths_register` over the registry API; 5 suites in `src/kernel/test/test_env.c` (TEST_CAT_ABI).
-> - **How it runs** -- plain kernel-C callables (NOT SSDT syscalls / pe.c exports); read/write the HKLM|HKCU App Paths subkeys; no allocation; consumers of the lock-free registry (registry-wide SMP sync is TODO-14 §14, atomic multi-value writes TODO-14 §20).
+> - **How it runs** -- plain kernel-C callables (NOT SSDT syscalls / pe.c exports); read/write the HKLM|HKCU App Paths subkeys; no allocation; consumers of the registry (registry-wide SMP sync is TODO-14 §14, atomic multi-value writes TODO-14 §20).
 > - **Downstream effects** -- provides the App Paths fallback primitive §7's shell wiring calls and the registration TODO-03 consumes; design-review adoptions (elevation-bound precedence, rich status, retry-safe Path) in the commit.
 > - **Canonical doc** -- `include/kernel/env_apppaths.h` (full contract + security posture).
 > - **Scope boundary** -- §17 owns the lookup/register primitives; §7 owns the shell `shell_find_command` wiring; TODO-03 owns installer callers; TODO-15 §5 owns real registry-DACL authorization (elevation gate stands in until it lands).
 > **Verified:** 2026-07-15 | commit `2ca1683f` | 4/5 items | build OK | tests 5 App Paths suites PASS
-> **Accepted:** [H] non-atomic default+`Path` pair (concurrent register/lookup can interleave -- lock-free-registry class) -> XREF: 02-kernel-core/TODO-14 §20 (item: "Batched atomic multi-value write under one `reg_lock` hold" at line 966)
 > **Deferred:** [M] `shell_find_command` App Paths fallback wiring (no kernel shell exists yet) -> XREF: 02-kernel-core/TODO-22 §7 (item: "`shell_find_command(name, out_path, max)`" at line 329)
 > **Quality reviewed:** 2026-07-15 | Codex 9x (design + adversarial + consistency + perf + re-adversarial) | 5H+6M+1L fixed, 1H accepted-XREF | scope: kernel-code-quality
 
@@ -859,6 +863,8 @@ The `env.c` half of the completeness work §20's review deferred, split from the
 
 ## 24. Rtl Expansion Completeness: Boundary Copy, Measured Budget, Lookup Cache
 
+**Release:** 1
+
 The `nt_rtlenv.c` half of §20's deferred completeness work (§22 shipped the `env.c` half). Reopened 2026-11-07: the boundary-copy items were parked on missing fault-recoverable usercopy, and `02-kernel-core/TODO-23` §13 has since shipped it (`try_copy_from_user`, `src/kernel/nt/ssdt.c:174`; `copy_from_user`, `src/kernel/cpu_security.c:652`). A fault while scanning an extent-less caller block now returns an error instead of bugchecking. Two limits still apply: recoverable usercopy is not an isolation boundary (see the item below), and nothing here may become user-reachable until §20's BLOCKING PMM item closes (§21 carries that gate).
 
 - [/] **Boundary probe+copy for a non-NULL `Environment`**: copy the caller block into a terminated kernel snapshot, then expand it with a known extent, restoring the ntdll form §20 refuses → XREF `02-kernel-core/TODO-23` §13
@@ -1023,7 +1029,8 @@ The `source` / `.` command (section 8 above) remains a differentiator over Windo
 - [ ] **Sorted block**: `GetEnvironmentStrings()` output is alphabetically sorted; insert `ZZZ` then `AAA`; `AAA` must appear before `ZZZ` in the block.
 - [ ] **PATHEXT**: set `PATHEXT=.CMD;.EXE`; create both `test.cmd` and `test.exe` in `C:\Impossible\Bin\`; type `test` in shell; `test.cmd` must be selected (`.CMD` first in PATHEXT).
 - [ ] **Hidden drive vars**: after `SetCurrentDirectory("D:\\Docs")`, `GetEnvironmentStrings()` block contains `=D:=D:\Docs` before any letter-named variable.
-- [ ] **CreateEnvironmentBlock**: `env_create_block(caller, NULL, 1, &blk)` returns a sorted UTF-16 caller-env block; `env_destroy_block(blk)` frees via the pointer alone; non-NULL token / no-inherit returns `ENV_ERR_UNSUPPORTED` (deferred).
+- [ ] **CreateEnvironmentBlock**: `env_create_block(caller, NULL, 1, &blk)` gives the caller's variables as a sorted UTF-16 block, and `env_destroy_block(blk)` frees it by the pointer alone
+  - Without inheritance it gives the machine's alone; a non-NULL token returns `ENV_ERR_UNSUPPORTED`
 - [ ] **SearchPathW**: `SearchPathW(NULL, L"notepad", L".exe", ...)` → finds `C:\Impossible\System32\notepad.exe`; `SearchPathW(NULL, L"nonexistent", L".exe", ...)` → returns 0, `GetLastError() == ERROR_FILE_NOT_FOUND`.
 - [ ] **CommandLineToArgvW**: `CommandLineToArgvW(L"a.exe \"hello world\" test", &argc)` → `argc==3`, `argv[0]=="a.exe"`, `argv[1]=="hello world"`, `argv[2]=="test"`.
 - [x] **Security sanitization** (§16): a High/System task reads `LD_PRELOAD` as absent and `env_build_block` omits it; `env_sanitize_for_elevation` strips blocklisted vars. Elevated-CHILD strip deferred (TODO-12 §7, TODO-15 §9).

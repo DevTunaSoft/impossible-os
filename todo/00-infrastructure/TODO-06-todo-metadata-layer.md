@@ -112,6 +112,7 @@ title: "TODO-06 -- TODO Metadata Layer and Derived Graph"
 | 💎  |  61   |   §61   | The resolver finds a body's closing brace however long the function is                     | §10, §16      |  [ ]   |
 | 💎  |  62   |   §62   | Every deferred item found without an owner gets one, or is done                            | --            |  [ ]   |
 | 💎  |  63   |   §63   | Finished kernel code that nothing switches on is found and scheduled                       | --            |  [ ]   |
+| 💎  |  64   |   §64   | The first release is written down, one line a section                                      | --            |  [ ]   |
 
 > 💎 = parity work -- Linux kernel has MAINTAINERS + get_maintainer.pl (person-ownership mapping without a dep graph); Windows has no public equivalent. §1 (frontmatter), §2 (generator), §5 (migration) bring us to partial Linux parity plus graph metadata neither OS ships.
 > ⭐ = competitive edge -- neither Win11 nor mainline Linux ships a first-class TODO dependency graph. §3 (validator), §4 (query CLI), §6 (CI gate), §7 (visualization), §8 (MCP server) are new ground; the surface has direct value for any contributor scanning "what can I work on next?".
@@ -3448,6 +3449,8 @@ The obvious fix is not available as a substitution. Resolving through `/proc/sel
 
 ## 61. The Resolver Finds a Body's Closing Brace However Long the Function Is
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Needs:** operator
@@ -3474,6 +3477,8 @@ The obvious fix is not available as a substitution. Resolving through `/proc/sel
 
 ## 62. Every Deferred Item Found Without an Owner Gets One, or Is Done
 
+**Release:** later
+
 > **Spawned-by:** root
 
 A closed section is never opened again, so an unfinished item in it happens only when an open section owns it. `scripts/deferral_owners.py` (lint Check 47, 2026-12-19) refuses a new one and one whose owner closes. When it began, 406 of the 1,313 unfinished items in closed sections had no open owner: 245 in `02-kernel-core`, 110 in `01-boot-platform`, 41 in `00-infrastructure`, 10 elsewhere. They are listed in `todo/deferral-baseline.txt`.
@@ -3492,6 +3497,8 @@ A closed section is never opened again, so an unfinished item in it happens only
 
 ## 63. Finished Kernel Code That Nothing Switches On Is Found and Scheduled
 
+**Release:** later
+
 > **Spawned-by:** root
 
 `registry_load_hives()` was finished, tested and closed, and had no caller, so no registry setting survived a restart while three later sections hardened the saving (found 2026-12-19). A first count over the built objects gives 1,341 global functions of 5,299 that the kernel itself never uses, 953 of them used only by tests. Many are right: interfaces for programs, and parts a later section calls.
@@ -3503,6 +3510,34 @@ A closed section is never opened again, so an unfinished item in it happens only
 - [ ] Commit: `"kernel: nothing finished is left switched off"`
 
 **Test checkpoint:** run on the commit before `02-kernel-core/TODO-35` §1 ships, the list names `registry_load_hives`.
+
+## 64. The First Release Is Written Down
+
+**Release:** 1
+
+> **Spawned-by:** root
+
+> **Requested-by:** the operator, 2026-12-23: "Do a full audit of the Impossible OS todo system, todo plan file, todo focus plan, mechanics, mechanisms, and systems and make sure they are optimal"
+
+1,915 sections are open and nobody has said which of them the first release needs, so no date can be worked out. The first release is what a person needs to use a PC every day: install, start, sign in, the desktop, files, network, sound, printing or a plain word that it is missing, updates, the shipped programs, and recovery.
+
+- [x] A `**Release:** 1` or `**Release:** later` line in a section, read by `scripts/todo-plan.py` as `**Needs:**` is; any other value fails `--check`
+- [x] Draft the line for every open section from the list above; a section that a release 1 section depends on is release 1 too, and `--check` refuses the opposite
+  - Drafted 2026-12-24 over 1,971 open sections: 928 are release 1 (689 chosen, 239 because one of those depends on them) and 1,043 are later.
+- [x] The plan's progress line counts release 1 apart: open, done, and what is left
+- [ ] The watcher shows the draft to the operator before it is final; `later` drops nothing, it is built afterwards
+- [x] A new section without the line is refused once the draft is in
+  - `scripts/todo-plan.py --check` refuses it, which lint Check 37 runs at every commit: it reads every open section, so a new file and a reopened section are covered as well. A review follow-up gets its parent's line from `scripts/review_spawn.py`.
+- [x] The plan pass's findings, each with a test that failed first
+  - `scripts/imports.py --file-needs` writes the line: the value of the tier its section completes, else 1
+  - A commit that removes the plan is refused; until now the staged check judged nothing without it
+- [x] Round 1: the plan, the filer and the import tool read the Release line with one reader (`todo_fence.release_of`), never from a fenced example
+- [x] Round 4: an item in a follow-up put off to a later release does not count as filed for a section the first release needs, nor does a full file make it take one
+- [x] Round 3: a follow-up put off to a later release takes no finding of a section the first release needs, in a continuation file too
+- [x] Round 1: a file's own Release line counts only above its table; one under a later heading was taken for every row, also (round 2) when the table's heading has words after it
+- [x] Commit: `"mechanics: review follow-ups converge, and the first release is written down"`
+
+**Test checkpoint:** fixtures: a bad value, a release 1 section that needs a later one, and a missing line are each refused; `--progress` prints the release 1 count.
 
 ## OS Comparison
 

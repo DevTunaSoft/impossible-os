@@ -31,10 +31,18 @@ title: "TODO-12 -- Smart Mechanics"
 | ⭐  |   9   |   §9    | The smart exit sorts nit-picking well enough to act                                                          | §5              |  [ ]   |
 | ⭐  |  10   |   §10   | Spiral detector threshold: rebase, redesign and legacy stop handling -- 5 left when its review chain stopped | §5              |  [ ]   |
 | ⭐  |  11   |   §11   | Review follow-up: Each judge use names its key and its providers -- 2 closing-pass P1s, fixed, to review     | §8              |  [ ]   |
+| ⭐  |  12   |   §12   | The judge's uses replayed on Opus 5.6                                                                        | §2              |  [ ]   |
+| ⭐  |  13   |   §13   | Review follow-ups converge: one open follow-up a file                                                        | --              |  [ ]   |
+| ⭐  |  14   |   §14   | The time a review or a push takes is used                                                                    | --              |  [ ]   |
+| ⭐  |  15   |   §15   | A section too big to finish is split before it starts                                                        | --              |  [ ]   |
+| 💎  |  16   |   §16   | Gemini reviews what Astra's provider refuses                                                                 | --              |  [ ]   |
+| 💎  |  17   |   §17   | A completion review compares with the strongest competitor                                                   | --              |  [ ]   |
 
 Old TODO-08 numbers: §1 was §63, §2 was §76, §3 was §78, §4 was §80, §5 was §81, §6 was §84, §7 was §86, §8 was §95.
 
 ## 1. A repeated finding dispatches a redesign pass
+
+**Release:** later
 
 > **Spawned-by:** root
 > **User impact:** 76% of consecutive round pairs re-flag the same file; patching case by case keeps the chain going.
@@ -244,6 +252,8 @@ Measured 2026-11-29 on receipts that read commits: TODO-06 sections 29 and 41 an
 
 ## 7. Spiral detector: heartbeat round and plan passes still owed
 
+**Release:** later
+
 **Needs:** attended
 
 > **Spawned-by:** section 6 (review)
@@ -352,6 +362,8 @@ The judge stays in Conclave-SDK, shared by every repository (operator, 2026-12-0
 > **Quality reviewed:** 2026-12-09 | Codex: plan 1, round 7, performance 11, completion 2, reconciliation 2 (23 passes: pass_cap 20 plus closing_cap 3) | the round chain was stopped by the spiral detector and its two open findings filed in [§11](#11-review-follow-up-each-judge-use-names-its-key-and-its-providers), both fixed here in `67834846d`; the last reconciliation on `060b29ac6` approves; the closing performance pass on it found the stamp and lock files still opened blocking, fixed for every open in the module in `b75fc346e` and filed at the cap in §11 for its review; every other finding fixed with a regression, except two rejected and documented in `ask()` (a regular-file append stalled by writeback; dropping an answer received in budget whose validation ends late); a `ci-wait.py` finding the performance passes raised about another section's code went to TODO-11 §21 | open, filed in [§11](#11-review-follow-up-each-judge-use-names-its-key-and-its-providers): the two closing-pass P1s, fixed in `b75fc346e` and awaiting that section's review
 
 ## 9. The smart exit sorts nit-picking well enough to act
+
+**Release:** later
 
 > **Spawned-by:** section 5 (split)
 > **User impact:** a stopped review chain whose last findings are nit-picking still files them as a follow-up section, because the judge's sort is not yet trusted to drop them.
@@ -511,6 +523,8 @@ Section 5 built the sort and its `smart-exit` use (`scripts/review_gates.py` `cl
 
 ## 10. Spiral detector threshold: rebase, redesign and legacy stop handling
 
+**Release:** later
+
 > **Spawned-by:** section 5 (review)
 
 > **User impact:** A worker lane whose review chain stopped below its pass cap cannot hand off, and a recurrence of a redesigned finding can hide behind its ticked first occurrence, until this section lands.
@@ -542,6 +556,8 @@ Section 5 (The spiral detector's threshold) stopped its review chain (the spiral
 
 ## 11. Review follow-up: Each judge use names its key and its providers
 
+**Release:** later
+
 > **Spawned-by:** section 8 (review)
 
 > **User impact:** Filed when section 8's chain stopped with two framing defects open (a timeout finalizing an unfinished serving claim, a cap-tag prefix misread as a cap); section 8 fixed both in `67834846d` before it shipped.
@@ -564,3 +580,142 @@ Section 8 (Each judge use names its key and its providers) stopped its review ch
 
 ---
 
+## 12. The judge's uses replayed on Opus 5.6
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> **Requested-by:** cadence/oliver-grant 1797891048986131-28073d (Replay the judge uses on Opus 5.6 so its default can move)
+
+The judge defaults to `claude-opus-5-5` because every use acts on a replay that passed on that model. Its owner moves the default once each use passes on `claude-opus-5-6`. Until then nothing changes.
+
+- [ ] A replay can name the judge's model: the request carries `model`, which `scripts/mechanics.py` does not pass today; a live use never sets it
+- [ ] duplicate-section, park-matcher, item-fate, review-scope, spiral-detector and loop-detect are replayed on `claude-opus-5-6`
+  - The recorded passes in `.conclave/mechanics.json` stay as they are, and the judge's daily cap holds, over two days when needed
+- [ ] The sender has pass or fail and the cost of each use, by `helio answer`
+- [ ] Commit: `"mechanics: a replay names its model, and the judge uses are replayed on Opus 5.6"`
+
+**Test checkpoint:** a replay request with a model carries it and one without is byte for byte today's; each use's replay file names the model, the score and the cost.
+
+## 13. Review Follow-ups Converge
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> **Requested-by:** the operator, 2026-12-23: "Do a full audit of the Impossible OS todo system, todo plan file, todo focus plan, mechanics, mechanisms, and systems and make sure they are optimal"
+
+Finished product sections made 1.42 follow-ups each from 9 to 16 December and 1.14 from 16 to 23 December (51 of 36, 25 of 22). At 1 or more the roadmap never ends, whatever the speed. The samples are small and lean to hard kernel and file system work. The rules of Q115 stand: a parity gap is built, a lineage stays open while it shrinks, a P1 always files.
+
+- [x] One open follow-up for each parent file: `scripts/review_spawn.py` adds a new P2 or P3 to the one that is open; only a P1 or a parity gap gets a section of its own
+- [x] An open follow-up that would pass 8 open items closes to new findings and the next one opens, so joining never makes a section too big to finish
+- [x] A follow-up says whether the first release waits for it (`00-infrastructure/TODO-06` §64); one without the line counts as needed
+- [x] When a file reaches its third generation of follow-ups, the next section must replace the mechanism, and the spawner writes that into it; FAT32 and the native file calls are there now
+- [x] Fold the follow-ups that are open today by the same rule, item by item, and lose none: the count of open items before and after is in the commit
+  - Folded: section 41 of `00-infrastructure/TODO-11` into its 42 and 59, and section 38 of `02-kernel-core/TODO-12` into its 36. Left alone: sections with a P1 or more than 8 items together, sections drafted already, and those written as one capability with its own test
+- [x] A follow-up that the reviewed section waits for does not take its findings, so the two never wait for each other
+- [x] The plan pass's findings on joining, each with a test that failed first
+  - A track takes a shared follow-up when any of its parents is on it, not only the first
+  - A shared follow-up counts for no lineage's shrinking: findings of several sections together say nothing about one
+  - A follow-up with a review pass behind it takes no findings of another section
+  - A finding whose title is already open adds its other file, or that it is a P1 now, to that item
+  - Not changed: a completion gap gets a section of its own, only a P1 passes an ended lineage (Q115), and only equal release values join
+- [x] Round 1: one rule (`_takes`) decides every filing into a shared section, in this file and in a continuation
+  - Before, a second filing and the continuation went past the rules: a P1 or a gap could join, a P1's section could be shared, and a continuation had no limit
+  - What the reviewed section waits for comes from the plan's graph, with ranges and paths through other files
+  - A shared follow-up stands after all its parents on a track, also when a join adds one further down
+  - A repeated finding keeps every file and the highest level, in one batch, in a shared section and in a continuation
+  - Round 2: the rule also reads that the section's work has begun and that it holds a redesign; the command line passes its manifest on
+  - Round 2: a repeated finding records any higher level, compares whole file names, and is updated in a continuation at a stop too
+  - Round 3: a retry after an ended lineage, and a stop after a lifted one, keep the new place and level; a title that begins with Commit counts for the room
+  - Round 4 (the gate asked for a redesign): one function finds the item that holds a finding and updates it there; before, two readings disagreed
+  - Not changed: a P1 whose title already waits in a shared section raises that item and is not filed twice
+  - Not changed: one review with more than 8 findings files them in one section, because the limit is on joining
+- [x] Commit: `"mechanics: review follow-ups converge, and the first release is written down"`
+
+**Test checkpoint:** fixtures show a P2 joining, a P1 and a parity gap filing, a full follow-up handing over, and a third generation asking for a replacement.
+
+## 14. The Time a Review or a Push Takes Is Used
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> **Requested-by:** the operator, 2026-12-23: "Do a full audit of the Impossible OS todo system, todo plan file, todo focus plan, mechanics, mechanisms, and systems and make sure they are optimal"
+
+In 48 hours of the run, about 21 were spent in review commands, 10 in builds and tests and 7 in other waits. Nothing of the next section was ready when they ended.
+
+- [ ] While a review or a push runs, the run prepares the next section outside the tree: its text, its dependencies, the files it edits, and a draft of the plan prompt, kept in the session scratchpad
+- [ ] The preparation names the commit it was read at, and is checked against the tree before use, because the section in hand may still change the same files
+- [ ] No source is edited and no build or suite is started meanwhile; the rules on the tree during a push stand
+  - Sending that plan prompt while CI still runs is not part of this: [TODO-08 section 67](TODO-08-automation-hardening.md#67-the-push-wait-overlaps-the-next-plan-review) owns the phase that allows it
+- [ ] Decide with a replay on three finished sections whether the round and the performance pass can read one candidate at the same time, and change the dispatcher only if no finding is lost
+- [ ] Hours a section spends waiting are in `run-health.json`, before and after
+- [ ] Commit: `"run: the next section is ready when a review ends"`
+
+**Test checkpoint:** two sections in a row start with a prepared plan, and the replay's findings are listed beside the ones found one after the other.
+
+## 15. A Section Too Big to Finish Is Split Before It Starts
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> **Requested-by:** the operator, 2026-12-23: "Do a full audit of the Impossible OS todo system, todo plan file, todo focus plan, mechanics, mechanisms, and systems and make sure they are optimal"
+
+45 open rows have more than 15 items, 17 of them in the focus plan: `03-memory-concurrency/TODO-06` §1 has 356 and `08-graphics-ui/TODO-08` §1 has 114. Many items are done, so the plan's count says little.
+
+- [ ] The plan's Items column shows open items beside all items, and `--next` prints both
+- [ ] `scripts/overnight/section-manifest.py` judges a section by its open items; more than 8 is split before its first edit, or carries the written waiver the tool already checks
+- [ ] Split the focus plan's sections that still have more than 8 open items, each part a section that works by itself, with every item in exactly one part
+- [ ] Tick what the running system already does, with its evidence, before splitting; an item is never ticked because its function exists
+- [ ] Commit: `"todo: big sections are split before they start"`
+
+**Test checkpoint:** no focus row that can start has more than 8 open items without a waiver, and the item count before and after the split is the same.
+
+## 16. Gemini Reviews What Astra's Provider Refuses
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> **Requested-by:** the operator, 2026-12-22: "Build in a special reviewer for jsut this special case."
+
+Three sections are built and wait for a review that Astra's provider refuses by its content rules: `02-kernel-core/TODO-35` §10, `05-storage-filesystems/TODO-06` §1 and `05-storage-filesystems/TODO-04` §26. The operator, 2026-12-22: Gemini 4 Neon at high effort reviews this special case when its usage allows, and when neither can, main signs off "without finishing the review and record the reasons in the records". Astra stays the only reviewer everywhere else.
+
+- [x] After two refusals in a row for one section and candidate, `scripts/codex-dispatch.sh` sends the same prompt and lenses to Gemini 4 Neon at high effort through `agy`, read-only, when `scripts/watcher/usage_left.py` shows usage left
+- [x] An outage, a time-out, a missing verdict or an unwelcome finding never opens it; a test plants each one and shows that it stays shut
+- [x] A pass that Codex ends with its usage limit is read by the fallback in the same dispatch, and the receipt says so (`todo/answers.md` Q188)
+- [x] The receipt names the reviewer, both refusals and the candidate; the stamp gate accepts it for this case only, and the stamp says the same
+- [x] When Gemini cannot either, the section is stamped without the finished review: the stamp and `todo/answers.md` name the missing passes, the commit and the reason, and the gate checks that they do
+- [x] `CLAUDE.md`, the pin, the STOP row of `.claude/skills/three-pass-review.md` and the text of `review_refusal.py` say so in the same commit
+- [x] `REVIEW_AFTER_REFUSALS` reaches a review the broker starts, so a section can ask the first reviewer again (`test_launch_evidence.py`)
+- [ ] Finish the three waiting sections with it and take out their `Needs: third-party` lines
+- [ ] Commit: `"review: Gemini reviews what the first reviewer's provider refuses"`
+
+**Test checkpoint:** a planted double refusal reaches the fallback and stamps, and each other planted failure does not.
+
+---
+
+## 17. A Completion Review Compares With the Strongest Competitor
+
+**Release:** later
+
+> **Spawned-by:** root
+
+> **Requested-by:** cadence/oliver-grant 1798118739439586-3aa8f4, 1798186386356709-b26892
+
+`scripts/review_pin.py` tells the reviewer to use the pinned lenses only, and the completion pass has `plan-delivery` and `record`, so no pass asks whether the section beats what people use today.
+
+- [ ] The completion pass gets the lens `excellence`, with a COMPETITOR line that names the product compared and that the dispatcher checks, as in Conclave SDK `19a48176`
+  - A shortfall is a P3 unless the section's own promise fails, so the lens alone holds no stamp
+  - The line names product and version; for the kernel, Linux or Windows with the figure compared. `COMPETITOR: none, <why>` answers for a section no user or other program meets
+- [ ] The newest stamped section carries the line, and Oliver Grant is told (`helio answer 1798186386356709-b26892`)
+- [ ] The plan pass asks for the same comparison with Windows 11, macOS and Linux, before the code
+- [ ] Tests that failed first: a completion without the line is incomplete, and the older passes stay valid
+- [ ] Commit: `"mechanics: a completion review names the strongest competitor"`
+
+**Test checkpoint:** a completion pass on a product section names a competitor and what it does better or worse; one without the line is refused.
+
+---

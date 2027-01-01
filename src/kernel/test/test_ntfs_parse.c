@@ -8,8 +8,11 @@
 #ifdef KERNEL_TESTS
 
 #include "kernel/test/test.h"
+#include "kernel/test/klog_suppress.h"
+#include "kernel/mm/heap.h"
 #include "kernel/fs/ntfs.h"
 #include "kernel/drivers/blkdev.h"
+#include "kernel/mm/pmm.h"
 #include "kernel/fs/vfs.h"
 #include "libc/string.h"
 #include "kernel/fs/vfs.h"
@@ -420,6 +423,731 @@ static void s49_ntfs_vol(struct ntfs_volume *vol, struct blkdev *dev)
     vol->bitmap_loaded = 1;
 }
 
+/* A device whose every byte is its sector's number, noting whether a frame past the first that
+ * the read would fill belongs to nobody. It writes one frame, so a short buffer is not overrun. */
+static uint32_t s_ntfs_unowned;
+static int ntfs_numbered_read(uint64_t lba, uint32_t count, void *buf, void *data)
+{
+    uint32_t i;
+
+    (void)data;
+    if (mm_hhdm_to_phys(buf) != 0)
+        for (i = 8u; i < count; i += 8u)
+            s_ntfs_unowned += pmm_frame_is_free(mm_hhdm_to_phys(buf) + i * 512u) ? 1u : 0u;
+    for (i = 0; i < count && i < 8u; i++)
+        memset((uint8_t *)buf + i * 512u, (int)((lba + i) & 0xFFu), 512u);
+    return 0;
+}
+
+/* A read that ends or starts inside an 8 KiB cluster reads that cluster whole, into a buffer
+ * that holds it. */
+static void test_ntfs_partial_read_of_large_cluster(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t out[8192 + 1];
+    struct ntfs_data_run run;
+    int64_t got_tail, got_inner;
+
+    s49_ntfs_vol(&vol, &dev);
+    dev.read = ntfs_numbered_read;
+    vol.sectors_per_cluster = 16u;
+    vol.cluster_size = 8192u;
+    memset(&run, 0, sizeof(run));
+    run.lcn = 2u;
+    run.length = 4u;
+    s_ntfs_unowned = 0;
+    got_tail = ntfs_read_data(&vol, &run, 1, 8193u, 0, 8193u, out);
+    got_inner = ntfs_read_data(&vol, &run, 1, 32768u, 512u, 100u, out);
+    TEST_ASSERT_EQ((uint64_t)got_tail, 8193ull, "a read one byte into the second cluster is whole");
+    TEST_ASSERT_EQ(out[8192], 48u, "with that cluster's first byte");
+    TEST_ASSERT_EQ((uint64_t)got_inner, 100ull, "a read inside a cluster is whole");
+    TEST_ASSERT_EQ(out[0], 33u, "from its own sector");
+    TEST_ASSERT_EQ(s_ntfs_unowned, 0u, "each through a buffer of a whole cluster");
+}
+
+static void test_ntfs_log_restart_area(void)
+{
+    static uint8_t page[4096];
+
+    memset(page, 0, sizeof(page));
+    ntfs_put32(page + 0x10, 4096u);
+    ntfs_put32(page + 0x14, 4096u);
+    ntfs_put16(page + 0x18, 0x30u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), 0x30, "the area is where the header says");
+    ntfs_put32(page + 0x14, 8192u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), -1, "a log page past the buffer is refused");
+    ntfs_put32(page + 0x14, 4096u);
+    ntfs_put32(page + 0x10, 65536u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), -1, "so is a restart page past it");
+    ntfs_put32(page + 0x10, 4096u);
+    ntfs_put16(page + 0x18, 0xFF8u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), -1, "an area that runs out of the page");
+    ntfs_put16(page + 0x18, 0x10u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), -1, "and one inside the header");
+}
+
+/* A non-resident attribute of one run: `len_bytes` bytes of `length`, at cluster `lcn`. */
+static void ntfs_t_run_attr(uint8_t *a, uint64_t start_vcn, uint8_t len_bytes, uint64_t length, uint8_t lcn)
+{
+    uint32_t i;
+
+    memset(a, 0, 0x60);
+    ntfs_put32(a, 0x80u);
+    ntfs_put32(a + 0x04, 0x60u);
+    a[0x08] = 1;
+    ntfs_put32(a + 0x10, (uint32_t)start_vcn);
+    ntfs_put32(a + 0x14, (uint32_t)(start_vcn >> 32));
+    ntfs_put32(a + 0x18, (uint32_t)(start_vcn + length - 1u));
+    ntfs_put32(a + 0x1C, (uint32_t)((start_vcn + length - 1u) >> 32));
+    ntfs_put16(a + 0x20, 0x40u);
+    a[0x40] = (uint8_t)(0x10u | len_bytes);
+    for (i = 0; i < len_bytes; i++)
+        a[0x41 + i] = (uint8_t)(length >> (i * 8u));
+    a[0x41 + len_bytes] = lcn;
+}
+
+/* A run no volume can have once kept a reader going round for ever: its bytes came to zero. */
+static void test_ntfs_damaged_run_is_refused(void)
+{
+    static uint8_t a[0x60];
+    struct ntfs_data_run runs[4];
+
+    ntfs_t_run_attr(a, 0, 1, 4, 2);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), 1, "a sound run is read");
+    TEST_ASSERT_EQ(runs[0].length, 4ull, "with its length");
+    ntfs_t_run_attr(a, 0, 8, 1ull << 52, 2);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "a run of more bytes than 64 bits hold is refused");
+    ntfs_t_run_attr(a, 0, 1, 0, 2);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "so is one of no clusters");
+    ntfs_t_run_attr(a, 1ull << 63, 1, 4, 2);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "one that starts past any volume");
+    ntfs_t_run_attr(a, 0, 1, 4, 0x80u);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "one before the volume's start");
+    ntfs_t_run_attr(a, 0, 1, 4, 2);
+    ntfs_put32(a + 0x04, 0x42u);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "and one cut short by its attribute's end");
+    ntfs_put32(a + 0x04, 0x43u);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "a list with no end mark is refused");
+    ntfs_t_run_attr(a, 0, 1, 4, 2);
+    a[0x43] = 0x19;
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "so is a sound run with damage after it");
+    a[0x43] = 0;
+    ntfs_put32(a + 0x18, 5);
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 4, NULL), -1, "one that covers less than it says");
+    a[0x43] = 0x11;
+    a[0x44] = 2;
+    a[0x45] = 9;
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 2, NULL), 2, "two runs fit room for two");
+    TEST_ASSERT_EQ(ntfs_decode_data_runs(a, runs, 1, NULL), -1, "and are refused with room for one");
+}
+
+/* A disk in memory: 4 clusters of file data after 4 of file records, all 0xAA at first. */
+static uint8_t s_ntfs_disk[12 * 4096];
+static uint32_t s_ntfs_reads_left = 0xFFFFFFFFu;      /* reads until the disk stops answering */
+static uint32_t s_ntfs_tear_read;                     /* the read, counted from 1, that comes back torn */
+static struct ntfs_volume *s_ntfs_race;               /* its record 5 is written during a read */
+static int ntfs_t_disk_read(uint64_t lba, uint32_t count, void *buf, void *data)
+{
+    (void)data;
+    if (lba + count > sizeof(s_ntfs_disk) / 512u)
+        return -1;
+    if (s_ntfs_reads_left == 0)
+        return -1;
+    s_ntfs_reads_left--;
+    memcpy(buf, s_ntfs_disk + lba * 512u, count * 512u);
+    if (s_ntfs_tear_read != 0 && --s_ntfs_tear_read == 0)
+        ((uint8_t *)buf)[1022] ^= 0xFFu;
+    if (s_ntfs_race)
+        ntfs_cache_invalidate(s_ntfs_race, 5);
+    return 0;
+}
+static uint32_t s_ntfs_writes_left = 0xFFFFFFFFu;     /* sectors until the power goes */
+static int ntfs_t_disk_write(uint64_t lba, uint32_t count, const void *buf, void *data)
+{
+    (void)data;
+    if (lba + count > sizeof(s_ntfs_disk) / 512u)
+        return -1;
+    if (count > s_ntfs_writes_left) {
+        memcpy(s_ntfs_disk + lba * 512u, buf, s_ntfs_writes_left * 512u);
+        s_ntfs_writes_left = 0;
+        return -1;
+    }
+    s_ntfs_writes_left -= count;
+    memcpy(s_ntfs_disk + lba * 512u, buf, count * 512u);
+    return 0;
+}
+
+/* How many of n bytes are not v. */
+static uint32_t ntfs_t_others(const uint8_t *b, uint8_t v, uint32_t n)
+{
+    uint32_t i, k = 0;
+
+    for (i = 0; i < n; i++)
+        k += b[i] != v ? 1u : 0u;
+    return k;
+}
+
+/* A file of 16000 bytes in two runs, 100 of them written: the rest reads as zeros, before and
+ * after a write past it, which no byte is lost of though it lies in both runs. */
+static void test_ntfs_unwritten_part_reads_zero(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t rec[1024], out[16384], in[6000];
+    struct ntfs_data_run mft;
+    struct ntfs_mft_header hdr;
+    uint8_t *r = s_ntfs_disk + 5u * 1024u, *a = r + 0x38;
+    int64_t got;
+
+    s49_ntfs_vol(&vol, &dev);
+    dev.read = ntfs_t_disk_read;
+    dev.write = ntfs_t_disk_write;
+    vol.frs_size = 1024u;
+    vol.mft_data_run_count = 1;
+    memset(&mft, 0, sizeof(mft));
+    mft.length = 4u;
+    vol.mft_data_runs = &mft;
+    memset(s_ntfs_disk, 0xAA, sizeof(s_ntfs_disk));
+    memset(r, 0, 1024);
+    memcpy(r, "FILE", 4);
+    ntfs_put16(r + 0x04, 0x30);
+    ntfs_put16(r + 0x06, 3);
+    ntfs_put16(r + 0x14, 0x38);
+    ntfs_put16(r + 0x16, 1);
+    ntfs_put32(r + 0x18, 0x38 + 0x68);
+    ntfs_put32(r + 0x1C, 1024);
+    ntfs_t_run_attr(a, 0, 1, 2, 6);
+    a[0x43] = 0x11;                                   /* then two clusters before them */
+    a[0x44] = 2;
+    a[0x45] = 0xFE;
+    ntfs_put32(a + 0x18, 3);
+    ntfs_put32(a + 0x28, 16384);
+    ntfs_put32(a + 0x30, 16000);
+    ntfs_put32(a + 0x38, 100);
+    ntfs_put32(a + 0x60, 0xFFFFFFFFu);
+
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "the record reads");
+    memset(out, 0x55, sizeof(out));
+    got = ntfs_read_file_data(rec, &hdr, &vol, 0, sizeof(out), out);
+    TEST_ASSERT_EQ((uint64_t)got, 16000ull, "the file is read to its size");
+    TEST_ASSERT_EQ(ntfs_t_others(out, 0xAA, 100), 0u, "what was written is the disk's");
+    TEST_ASSERT_EQ(ntfs_t_others(out + 100, 0, 15900), 0u, "the rest is zeros");
+    TEST_ASSERT_EQ(ntfs_t_others(out + 16000, 0x55, 384), 0u, "and nothing past the size is touched");
+    got = ntfs_read_file_data(rec, &hdr, &vol, 9000, 50, out);
+    TEST_ASSERT_EQ((uint64_t)got, 50ull, "a read wholly past what was written is whole");
+    TEST_ASSERT_EQ(ntfs_t_others(out, 0, 50), 0u, "and zeros");
+
+    memset(in, 0x77, sizeof(in));
+    TEST_ASSERT_EQ(ntfs_write_data(&vol, 5, 5000, sizeof(in), in), NTFS_OK, "a write past it succeeds");
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "the record reads again");
+    got = ntfs_read_file_data(rec, &hdr, &vol, 0, sizeof(out), out);
+    TEST_ASSERT_EQ((uint64_t)got, 16000ull, "the file keeps its size");
+    TEST_ASSERT_EQ(ntfs_t_others(out, 0xAA, 100), 0u, "its start is as it was");
+    TEST_ASSERT_EQ(ntfs_t_others(out + 100, 0, 4900), 0u, "the gap is zeros");
+    TEST_ASSERT_EQ(ntfs_t_others(out + 5000, 0x77, 6000), 0u, "every byte written is read back");
+    TEST_ASSERT_EQ(ntfs_t_others(out + 11000, 0, 5000), 0u, "and what follows is still zeros");
+    TEST_ASSERT_EQ(ntfs_truncate(&vol, 5, 16384), NTFS_OK, "a file grows inside its last cluster");
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "and reads once more");
+    got = ntfs_read_file_data(rec, &hdr, &vol, 0, sizeof(out), out);
+    TEST_ASSERT_EQ((uint64_t)got, 16384ull, "at its new size");
+    TEST_ASSERT_EQ(ntfs_t_others(out + 11000, 0, 5384), 0u, "with zeros to the end");
+}
+
+/* Closing the journal puts its last LSN in both restart pages, and leaves damaged ones as they are. */
+static void test_ntfs_journal_close(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t page[4096];
+    struct ntfs_data_run run;
+    uint8_t *disk = s_ntfs_disk + 4u * 4096u;
+    uint32_t round, i;
+
+    for (round = 0; round < 4; round++) {
+        s49_ntfs_vol(&vol, &dev);
+        dev.read = ntfs_t_disk_read;
+        dev.write = ntfs_t_disk_write;
+        vol.log_runs = kmalloc(sizeof(*vol.log_runs));
+        TEST_ASSERT(vol.log_runs != NULL, "the run is allocated");
+        if (!vol.log_runs)
+            return;
+        memset(vol.log_runs, 0, sizeof(*vol.log_runs));
+        vol.log_runs->lcn = 4u;
+        vol.log_runs->length = 2u;
+        vol.log_run_count = 1;
+        run = *vol.log_runs;
+        vol.log_size = 8192u;
+        vol.log_page_size = 4096u;
+        vol.log_current_lsn = 0x1122334455667788ull;
+        vol.journal_loaded = 1;
+
+        memset(page, 0, sizeof(page));
+        memcpy(page, "RSTR", 4);
+        ntfs_put16(page + 0x04, 0x1E);
+        ntfs_put16(page + 0x06, 9);
+        ntfs_put32(page + 0x10, 4096u);
+        ntfs_put32(page + 0x14, round == 1 ? 8192u : 4096u);
+        ntfs_put16(page + 0x18, 0x30u);
+        ntfs_put16(page + 0x38, 1);                   /* one client, 0x40 after the area's start */
+        ntfs_put16(page + 0x46, 0x40u);
+        TEST_ASSERT_EQ(ntfs_regenerate_fixup(page, 4096u, 512u), NTFS_OK, "the page is made");
+        if (round == 2)
+            page[1022] ^= 0xFFu;                      /* a sector of an older write */
+        memcpy(disk, page, 4096);
+        memset(disk + 4096, 0, 4096);
+        if (round == 3) {                             /* only the second is whole */
+            memcpy(disk + 4096, page, 4096);
+            disk[1022] ^= 0xFFu;
+        }
+        ntfs_journal_shutdown(&vol);
+        if (round == 1 || round == 2) {
+            for (i = 0; i < 4096u && disk[i] == page[i]; i++)
+                ;
+            TEST_ASSERT_EQ(i, 4096u, "a damaged page is left as it is");
+            TEST_ASSERT_EQ(ntfs_t_others(disk + 4096, 0, 4096), 0u, "and is not copied to the second");
+            continue;
+        }
+        for (i = 0; i < 2; i++) {
+            memcpy(page, disk + i * 4096u, 4096);
+            TEST_ASSERT_EQ(ntfs_apply_fixup(page, 4096u, 512u), NTFS_OK, "a restart page is sound");
+            TEST_ASSERT_EQ(*(uint64_t *)(page + 0x30), 0x1122334455667788ull, "and has the last LSN");
+            TEST_ASSERT_EQ(*(uint64_t *)(page + 0x70), 0ull, "and its client's own is kept");
+        }
+        vol.log_runs = &run;
+        vol.log_run_count = 1;
+        TEST_ASSERT_EQ(ntfs_log_set_restart(&vol, 0x99u, 1), NTFS_OK, "the log is forgotten up to an LSN");
+        memcpy(page, disk, 4096);
+        TEST_ASSERT_EQ(ntfs_apply_fixup(page, 4096u, 512u), NTFS_OK, "the page is still sound");
+        TEST_ASSERT_EQ(*(uint64_t *)(page + 0x70), 0x99ull, "the oldest that recovery needs is that one");
+        TEST_ASSERT_EQ(*(uint64_t *)(page + 0x78), 0x99ull, "and so is where it starts");
+    }
+}
+
+/* The parts of a file record and of its clusters that only a damaged or a fragmented volume shows. */
+static void test_ntfs_damage_is_an_error(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t rec[1024], out[4096];
+    struct ntfs_data_run mft, runs[3];
+    struct ntfs_mft_header hdr;
+    uint8_t *r = s_ntfs_disk + 5u * 1024u, *a = r + 0x38;
+
+    s49_ntfs_vol(&vol, &dev);
+    dev.read = ntfs_t_disk_read;
+    dev.write = ntfs_t_disk_write;
+    memset(s_ntfs_disk, 0x31, sizeof(s_ntfs_disk));
+    memset(r, 0, 1024);
+    memcpy(r, "FILE", 4);
+    ntfs_put16(r + 0x04, 0x30);
+    ntfs_put16(r + 0x06, 3);
+    ntfs_put16(r + 0x14, 0x38);
+    ntfs_put16(r + 0x16, 1);
+    ntfs_put32(r + 0x18, 0x38 + 0x68);
+    ntfs_put32(r + 0x1C, 1024);
+    ntfs_t_run_attr(a, 0, 1, 1, 6);
+    ntfs_put32(a + 0x30, 8192);
+    ntfs_put32(a + 0x38, 8192);
+    ntfs_put32(a + 0x60, 0xFFFFFFFFu);
+
+    TEST_ASSERT_EQ(ntfs_read_mft_record_raw(&vol, 5, rec, &hdr), NTFS_OK, "one of the first records needs no map");
+    memcpy(s_ntfs_disk + 16u * 1024u, r, 1024);
+    TEST_ASSERT_EQ(ntfs_read_mft_record_raw(&vol, 16, rec, &hdr), NTFS_ERR_IO, "a later one is not guessed at");
+    memset(&mft, 0, sizeof(mft));
+    mft.length = 4u;
+    vol.mft_data_runs = &mft;
+    vol.mft_data_run_count = 1;
+
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "the record reads");
+    TEST_ASSERT_EQ(ntfs_read_file_data(rec, &hdr, &vol, 0, 4096, out), 4096, "the part with a cluster reads");
+    TEST_ASSERT_EQ(ntfs_read_file_data(rec, &hdr, &vol, 4096, 4096, out), -1, "the part with none is an error");
+    hdr.used_size = 0x38 + 0x44;
+    TEST_ASSERT(ntfs_attr_find(rec, &hdr, NTFS_ATTR_DATA, NULL) == NULL, "an attribute past the used part is refused");
+    ntfs_put32(r + 0x18, 1025);
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_ERR_BAD_RECORD, "so is a used part past the record");
+
+    /* A compressed unit in clusters 5 and 7: one block, stored as it is, that crosses them. */
+    memset(s_ntfs_disk + 5u * 4096u, 0x77, 4096);
+    ntfs_put16(s_ntfs_disk + 5u * 4096u, 0x3FFF);
+    memset(s_ntfs_disk + 7u * 4096u, 0, 4096);
+    s_ntfs_disk[7u * 4096u] = s_ntfs_disk[7u * 4096u + 1u] = 0x77;
+    memset(runs, 0, sizeof(runs));
+    runs[0].lcn = 5;
+    runs[0].length = 1;
+    runs[1].vcn_start = 1;
+    runs[1].lcn = 7;
+    runs[1].length = 1;
+    runs[2].vcn_start = 2;
+    runs[2].lcn = NTFS_LCN_SPARSE;
+    runs[2].length = 14;
+    TEST_ASSERT_EQ(ntfs_read_compressed_data(&vol, runs, 3, 65536, 4, 0, 4096, out), 4096, "a compressed block reads");
+    TEST_ASSERT_EQ(ntfs_t_others(out, 0x77, 4096), 0u, "each part from its own cluster");
+    TEST_ASSERT_EQ(ntfs_read_compressed_data(&vol, runs, 3, 131072, 4, 65536, 4096, out), -1,
+                   "a unit that no run names is damage, not zeros");
+
+    memset(out, 0x55, sizeof(out));
+    TEST_ASSERT_EQ(ntfs_write_clusters(&vol, runs + 1, 1, 4096, 100, out), NTFS_OK, "later runs take a write");
+    TEST_ASSERT_EQ(ntfs_t_others(s_ntfs_disk + 7u * 4096u, 0x55, 100), 0u, "in the cluster they name");
+    TEST_ASSERT(ntfs_write_clusters(&vol, runs + 1, 1, 0, 100, out) != NTFS_OK, "and none before their start");
+}
+
+static void ntfs_t_restart_page(uint8_t *page, uint8_t lsn)
+{
+    memset(page, 0, 4096);
+    memcpy(page, "RSTR", 4);
+    ntfs_put16(page + 0x04, 0x1E);
+    ntfs_put16(page + 0x06, 9);
+    ntfs_put32(page + 0x10, 4096u);
+    ntfs_put32(page + 0x14, 4096u);
+    ntfs_put16(page + 0x18, 0x30u);
+    page[0x30] = lsn;
+    TEST_ASSERT_EQ(ntfs_regenerate_fixup(page, 4096u, 512u), NTFS_OK, "a restart page is made");
+}
+
+/* The restart pages through a power cut, a page in two places, and a log that recovery cannot read. */
+static void test_ntfs_restart_survives_a_cut(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t page[4096], image[8192];
+    struct ntfs_data_run runs[2];
+    uint8_t *disk = s_ntfs_disk + 4u * 4096u;
+    uint32_t cut, torn, whole, i;
+
+    s49_ntfs_vol(&vol, &dev);
+    dev.read = ntfs_t_disk_read;
+    dev.write = ntfs_t_disk_write;
+    memset(runs, 0, sizeof(runs));
+    runs[0].lcn = 4;
+    runs[0].length = 2;
+    vol.log_runs = runs;
+    vol.log_run_count = 1;
+    vol.log_size = 8192;
+    vol.log_page_size = 4096;
+    vol.log_data_start = 8192;
+
+    for (torn = 0; torn < 3; torn++)                  /* neither, the first, the second */
+        for (cut = 0; cut <= 16u; cut++) {
+            ntfs_t_restart_page(image, 7);
+            memcpy(image + 4096, image, 4096);
+            if (torn != 0)
+                image[(torn - 1u) * 4096u + 1022u] ^= 0xFFu;
+            memcpy(disk, image, 8192);
+            s_ntfs_writes_left = cut;
+            (void)ntfs_log_set_restart(&vol, 9, 0);
+            s_ntfs_writes_left = 0xFFFFFFFFu;
+            for (i = 0, whole = 0; i < 2; i++) {
+                memcpy(page, disk + i * 4096u, 4096);
+                whole += ntfs_apply_fixup(page, 4096u, 512u) == NTFS_OK;
+            }
+            if (whole == 0)
+                break;
+        }
+    TEST_ASSERT_EQ(torn * 100u + cut, 317u, "a whole restart page is left wherever the power goes");
+
+    /* The first page in two places, with somebody else's cluster between them. */
+    memset(s_ntfs_disk, 0xAA, sizeof(s_ntfs_disk));
+    vol.cluster_size = 1024;
+    vol.sectors_per_cluster = 2;
+    runs[0].lcn = 16;
+    runs[0].length = 1;
+    runs[1].vcn_start = 1;
+    runs[1].lcn = 20;
+    runs[1].length = 7;
+    vol.log_run_count = 2;
+    ntfs_t_restart_page(page, 7);
+    memcpy(disk, page, 1024);
+    memcpy(disk + 4096, page + 1024, 3072);
+    TEST_ASSERT_EQ(ntfs_log_set_restart(&vol, 9, 0), NTFS_OK, "a page in two places is updated");
+    TEST_ASSERT_EQ(ntfs_t_others(disk + 1024, 0xAA, 3072), 0u, "and nothing between them");
+    memcpy(page, disk, 1024);
+    memcpy(page + 1024, disk + 4096, 3072);
+    TEST_ASSERT_EQ(ntfs_apply_fixup(page, 4096u, 512u), NTFS_OK, "it is whole");
+    TEST_ASSERT_EQ(page[0x30], 9u, "with the new LSN");
+
+    ntfs_t_restart_page(page, 7);
+    ntfs_put16(page + 0x18, 0x28u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), -1, "a restart area over the fixups is refused");
+    ntfs_put16(page + 0x18, 0x30u);
+    ntfs_put16(page + 0x38, 1);
+    ntfs_put16(page + 0x46, 0xFF0u);
+    TEST_ASSERT_EQ(ntfs_log_restart_area(page), -1, "so is one whose client lies past the page");
+
+    /* Both copies sound, and the second read of the better one torn. */
+    vol.log_run_count = 1;
+    runs[0].length = 8;
+    for (i = 0; i < 2; i++)
+        ntfs_t_restart_page(disk + i * 4096u, 7);
+    memcpy(image, disk, 8192);
+    s_ntfs_tear_read = 3;
+    TEST_ASSERT_EQ(ntfs_log_set_restart(&vol, 9, 0), NTFS_ERR_BAD_MAGIC, "a torn second read is not used");
+    s_ntfs_tear_read = 0;
+    TEST_ASSERT(__builtin_memcmp(image, disk, 8192) == 0, "and changes neither copy");
+    memset(disk, 0xFF, 4);
+    memset(disk + 4096, 0xFF, 4);
+    TEST_ASSERT_EQ(ntfs_log_set_restart(&vol, 9, 0), NTFS_ERR_BAD_MAGIC, "two lost signatures are not an empty log");
+
+    memset(s_ntfs_disk, 0xFF, sizeof(s_ntfs_disk));
+    TEST_ASSERT_EQ(ntfs_log_set_restart(&vol, 9, 0), NTFS_ERR_NOT_FOUND, "an emptied log has no restart page");
+    dev.read = ntfs_t_read_fails;
+    TEST_ASSERT_EQ(ntfs_log_set_restart(&vol, 9, 0), NTFS_ERR_IO, "which is not what an unreadable one says");
+
+    vol.journal_loaded = 1;
+    vol.volume_dirty = 1;
+    TEST_KLOG_SUPPRESS("ntfs");
+    TEST_ASSERT_EQ(ntfs_recovery_replay(&vol), NTFS_ERR_BAD_MAGIC, "a log with no room for records is not scanned");
+    vol.log_size = 12288;
+    TEST_ASSERT_EQ(ntfs_recovery_replay(&vol), NTFS_ERR_IO, "recovery from an unreadable log fails");
+    TEST_ASSERT_EQ(vol.volume_dirty, 1, "and the volume stays dirty");
+}
+
+static uint32_t ntfs_t_le32(const uint8_t *p)
+{
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A 1 KiB file record at `r`, in use, with its attributes up to `used`. */
+static void ntfs_t_record(uint8_t *r, uint32_t used)
+{
+    memcpy(r, "FILE", 4);
+    ntfs_put16(r + 0x04, 0x30);
+    ntfs_put16(r + 0x06, 3);
+    ntfs_put16(r + 0x14, 0x38);
+    ntfs_put16(r + 0x16, 1);
+    ntfs_put32(r + 0x18, used);
+    ntfs_put32(r + 0x1C, 1024);
+    TEST_ASSERT_EQ(ntfs_regenerate_fixup(r, 1024u, 512u), NTFS_OK, "a file record is made");
+}
+
+/* The record cache, and reads without it. */
+static void test_ntfs_record_cache(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t rec[1024];
+    struct ntfs_mft_header hdr;
+    uint8_t *r = s_ntfs_disk + 5u * 1024u;
+    uint64_t misses;
+    int i;
+
+    s49_ntfs_vol(&vol, &dev);
+    dev.read = ntfs_t_disk_read;
+    dev.write = ntfs_t_disk_write;
+    memset(s_ntfs_disk, 0, sizeof(s_ntfs_disk));
+    for (i = 0; i < 2; i++) {
+        memset(r + i * 1024, 0x50 + i, 1024);
+        ntfs_t_record(r + i * 1024, 0x200);
+    }
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "a record reads with no cache");
+    TEST_ASSERT_EQ(ntfs_t_others(rec + 0x40, 0x50, 0x3C0), 0u, "with the ends of its sectors put back");
+    r[1022] ^= 0xFFu;
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_ERR_FIXUP, "a torn one is refused with no cache");
+    r[1022] ^= 0xFFu;
+
+    TEST_ASSERT_EQ(ntfs_cache_init(&vol, 1), NTFS_OK, "a cache of one record");
+    s_ntfs_race = &vol;
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "a read during a write succeeds");
+    s_ntfs_race = NULL;
+    misses = vol.mft_cache_misses;
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "the next read succeeds");
+    TEST_ASSERT_EQ(vol.mft_cache_misses, misses + 1u, "and goes to the disk: the old copy was not kept");
+    TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "one more read succeeds");
+    TEST_ASSERT_EQ(vol.mft_cache_misses, misses + 1u, "from the cache");
+
+    ntfs_cache_free(&vol);
+}
+
+/* The MFT's own map: which are used, how it grows, and that a refused volume leaves nothing behind. */
+static void test_ntfs_mft_map(void)
+{
+    struct ntfs_volume *vol = kmalloc(sizeof(*vol));
+    static struct blkdev dev;
+    uint8_t *a = s_ntfs_disk + 0x38;
+    struct ntfs_data_run bits;
+    uint64_t lba = 0, before, inode;
+    uint32_t round;
+
+    TEST_ASSERT(vol != NULL, "a volume is allocated");
+    if (!vol)
+        return;
+    TEST_KLOG_SUPPRESS("ntfs");
+    memset(&bits, 0, sizeof(bits));
+    bits.lcn = 95;                                    /* the volume's own bitmap, in the last cluster */
+    bits.length = 1;
+    for (round = 0; round < 5; round++) {
+        s49_ntfs_vol(vol, &dev);
+        dev.read = ntfs_t_disk_read;
+        dev.write = ntfs_t_disk_write;
+        vol->cluster_size = 512;
+        vol->sectors_per_cluster = 1;
+        vol->total_clusters = 96;
+        vol->total_sectors = 96;
+        vol->bitmap_size = 12;
+        vol->bitmap_runs = &bits;
+        vol->bitmap_run_count = 1;
+        memset(s49_ntfs_bitmap, 0, sizeof(s49_ntfs_bitmap));
+        memset(s49_ntfs_bitmap, 0xFF, 7);             /* 56 of the 96 clusters are in use */
+        memset(s_ntfs_disk, 0, sizeof(s_ntfs_disk));
+        memset(s_ntfs_disk + 50u * 512u, 0xFF, 3);    /* the bits of 24 records, all taken */
+
+        /* 24 records in clusters 0 to 47, or a map that starts at cluster 1, or one with a hole. */
+        ntfs_t_run_attr(a, round == 0 ? 1 : 0, 1, 48, round == 0 ? 1 : 0);
+        ntfs_put32(a + 0x04, round == 3 ? 0x44 : 0x48);
+        ntfs_put32(a + 0x28, 48u * 512u);
+        ntfs_put32(a + 0x30, 48u * 512u);
+        ntfs_put32(a + 0x38, 48u * 512u);
+        if (round == 1) {
+            a[0x40] = 0x01;
+            a[0x42] = 0;
+        } else if (round != 0) {
+            a[0x42] = 0;
+        }
+        a += ntfs_t_le32(a + 0x04);
+        ntfs_t_run_attr(a, 0, 1, 1, 50);
+        a[0] = 0xB0;
+        ntfs_put32(a + 0x30, 3);
+        ntfs_put32(a + 0x38, 3);
+        ntfs_put32(a + ntfs_t_le32(a + 0x04), 0xFFFFFFFFu);
+        ntfs_t_record(s_ntfs_disk, (uint32_t)(a - s_ntfs_disk) + ntfs_t_le32(a + 0x04) + 8u);
+        a = s_ntfs_disk + 0x38;
+
+        if (round < 2) {
+            TEST_ASSERT(ntfs_mft_alloc_load(vol) != NTFS_OK, "a map that is not the MFT's start is refused");
+            TEST_ASSERT_EQ(vol->mft_data_run_count, 0, "and is not used");
+            continue;
+        }
+        TEST_ASSERT_EQ(ntfs_mft_alloc_load(vol), NTFS_OK, "a sound map loads");
+        TEST_ASSERT_EQ(ntfs_mft_inode_to_lba(vol, 23, &lba), 0, "its last record is found");
+        TEST_ASSERT_EQ(lba, 46ull, "in its place");
+        TEST_ASSERT(ntfs_mft_inode_to_lba(vol, 24, &lba) != 0, "and none after it");
+        s_ntfs_writes_left = round == 4 ? 18u : 0xFFFFFFFFu; /* the new records are written, the map is not */
+        inode = ntfs_alloc_mft_record(vol, 0);
+        s_ntfs_writes_left = 0xFFFFFFFFu;
+        TEST_ASSERT_EQ(inode, round == 2 ? 24ull : 0ull, "a new record only when the new map is on the disk");
+        TEST_ASSERT_EQ(vol->mft_total_records, round == 2 ? 32ull : 24ull, "the count follows the map");
+        TEST_ASSERT_EQ(ntfs_mft_inode_to_lba(vol, 24, &lba) == 0, round == 2, "and so does the place of record 24");
+        TEST_ASSERT_EQ(s49_ntfs_bitmap[7], round == 3 ? 0u : 0xFFu, "clusters the disk may name stay taken");
+        kfree(vol->mft_data_runs);
+        kfree(vol->mft_bitmap_runs);
+        vol->mft_data_runs = NULL;
+        vol->mft_bitmap_runs = NULL;
+        vol->mft_data_run_count = 0;
+        if (round == 2) {
+            TEST_ASSERT_EQ(ntfs_mft_alloc_load(vol), NTFS_OK, "the grown map loads from the disk");
+            TEST_ASSERT_EQ(vol->mft_total_records, 32ull, "with every record");
+            kfree(vol->mft_data_runs);
+            kfree(vol->mft_bitmap_runs);
+        }
+    }
+
+    s49_ntfs_vol(vol, &dev);
+    TEST_ASSERT_EQ(ntfs_cache_init(vol, 4), NTFS_OK, "a cache");
+    vol->mft_data_runs = kmalloc(64);
+    vol->mft_bitmap_runs = kmalloc(64);
+    vol->bitmap_runs = kmalloc(64);
+    vol->log_runs = kmalloc(64);
+    before = pmm_get_free_frames();
+    vol->bitmap_data_pages = 40;
+    vol->bitmap_data = mm_phys_to_hhdm(pmm_alloc_contiguous(40));
+    vol->upcase_table = mm_phys_to_hhdm(pmm_alloc_contiguous(32));
+    ntfs_volume_free(vol);
+    TEST_ASSERT(pmm_get_free_frames() + 8u > before, "a volume given up gives back its 72 pages");
+}
+
+/* Recovery of one change to file record 5: its log page, the change and what became of it. */
+static void test_ntfs_recovery_all_or_dirty(void)
+{
+    static struct ntfs_volume vol;
+    static struct blkdev dev;
+    static uint8_t rec[1024], before[1024];
+    struct ntfs_data_run mft, log;
+    struct ntfs_mft_header hdr;
+    uint8_t *page = s_ntfs_disk + 6u * 4096u, *r = page + 0x40, *c = r + 0x50 + 0x190, *v = s_ntfs_disk + 3u * 1024u;
+    uint32_t round, reads;
+    int want, rc;
+
+    TEST_KLOG_SUPPRESS("ntfs");
+    for (round = 0; round < 6; round++) {
+        s49_ntfs_vol(&vol, &dev);
+        dev.read = ntfs_t_disk_read;
+        dev.write = ntfs_t_disk_write;
+        memset(&mft, 0, sizeof(mft));
+        mft.length = 4;
+        log = mft;
+        log.lcn = 4;
+        log.length = 3;
+        vol.mft_data_runs = &mft;
+        vol.mft_data_run_count = 1;
+        vol.log_runs = &log;
+        vol.log_run_count = 1;
+        vol.log_size = 12288;
+        vol.log_page_size = 4096;
+        vol.log_data_start = 8192;
+        vol.log_current_lsn = 9;
+        vol.journal_loaded = 1;
+        vol.volume_dirty = 1;
+
+        memset(s_ntfs_disk, 0, sizeof(s_ntfs_disk));
+        ntfs_t_restart_page(s_ntfs_disk + 4u * 4096u, 7);
+        ntfs_t_restart_page(s_ntfs_disk + 5u * 4096u, 7);
+        v[0x38] = 0x70;                               /* the volume's record says it is dirty */
+        ntfs_put32(v + 0x3C, 0x28);
+        ntfs_put32(v + 0x48, 12);
+        ntfs_put16(v + 0x4C, 0x18);
+        ntfs_put16(v + 0x5A, 1);
+        ntfs_put32(v + 0x60, 0xFFFFFFFFu);
+        ntfs_t_record(v, 0x68);
+        ntfs_put32(s_ntfs_disk + 5u * 1024u + 0x38, 0xFFFFFFFFu);
+        ntfs_t_record(s_ntfs_disk + 5u * 1024u, 0x40);
+
+        memcpy(page, "RCRD", 4);
+        ntfs_put16(page + 0x04, 0x28);
+        ntfs_put16(page + 0x06, 9);
+        r[0] = 8;                                     /* 400 bytes at 0x80 of record 5, over a sector's end */
+        ntfs_put32(r + 0x18, 0x190);
+        ntfs_put16(r + 0x1E, 1);
+        r[0x20] = 1;
+        ntfs_put16(r + 0x28, round == 4 ? 0x13 : 0x07);
+        ntfs_put16(r + 0x2A, 0x07);
+        ntfs_put16(r + 0x2C, 0x50);
+        ntfs_put16(r + 0x2E, 0x190);
+        ntfs_put16(r + 0x30, 0x50);
+        ntfs_put16(r + 0x32, 0x190);
+        ntfs_put16(r + 0x38, 0x80);
+        r[0x48] = 5;
+        memset(r + 0x50, 0x66, 0x190);
+        if (round != 1) {                             /* round 1: never committed, so it is undone */
+            c[0] = 9;
+            ntfs_put16(c + 0x1E, 1);
+            c[0x20] = 1;
+        }
+        TEST_ASSERT_EQ(ntfs_regenerate_fixup(page, 4096u, 512u), NTFS_OK, "the log page is made");
+        if (round == 2)
+            page[1022] ^= 0xFFu;
+        memcpy(before, s_ntfs_disk + 4u * 4096u, 1024);
+
+        reads = round == 3 ? 1u : 0xFFFFFFFFu;        /* the scan reads its page, the change cannot */
+        s_ntfs_reads_left = reads;
+        s_ntfs_writes_left = round == 5 ? 0u : 0xFFFFFFFFu;
+        rc = ntfs_recovery_replay(&vol);
+        s_ntfs_reads_left = 0xFFFFFFFFu;
+        s_ntfs_writes_left = 0xFFFFFFFFu;
+        want = round < 2 ? NTFS_OK : round == 2 ? NTFS_ERR_FIXUP : round == 4 ? NTFS_ERR_BAD_RECORD : NTFS_ERR_IO;
+        TEST_ASSERT_EQ(rc, want, "recovery succeeds only when all of it did");
+        TEST_ASSERT_EQ(vol.volume_dirty, round < 2 ? 0 : 1, "and only then is the volume clean");
+        TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 3, rec, &hdr), NTFS_OK, "the volume's record is whole");
+        TEST_ASSERT_EQ(rec[0x5A], round < 2 ? 0u : 1u, "and says the same");
+        TEST_ASSERT_EQ(rec[0x1FE] | rec[0x1FF], 0u, "with its own bytes at the end of a sector");
+        TEST_ASSERT_EQ(__builtin_memcmp(before, s_ntfs_disk + 4u * 4096u, 1024) != 0, round < 2,
+                       "the log is reset only then");
+        if (round < 2) {
+            TEST_ASSERT_EQ(ntfs_read_mft_record(&vol, 5, rec, &hdr), NTFS_OK, "the changed record is whole");
+            TEST_ASSERT_EQ(ntfs_t_others(rec + 0x80, 0x66, 0x190), 0u, "with every logged byte");
+        }
+    }
+}
+
 /* What a read-only NTFS volume says of itself: its serial, flags and name.
  * Its bitmap counts 920 free clusters whole, but the sizes are refused until
  * the loader proves that bitmap is the volume's (05-storage-filesystems TODO-02). */
@@ -490,6 +1218,18 @@ void test_register_ntfs_parse(void)
                             test_ntfs_listing_metadata_without_nodes, TEST_CAT_FS);
     test_suite_register_cat("ntfs: extension lookup without an owner",
                             test_ntfs_attr_find_ext_without_owner, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: a partial read of a large cluster",
+                            test_ntfs_partial_read_of_large_cluster, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: a restart page fits its buffer", test_ntfs_log_restart_area, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: closing the journal keeps damage", test_ntfs_journal_close, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: damage is an error, not an end", test_ntfs_damage_is_an_error, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: a restart page survives a cut", test_ntfs_restart_survives_a_cut, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: the record cache keeps records apart", test_ntfs_record_cache, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: the MFT map is whole or unused", test_ntfs_mft_map, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: recovery is whole or stays dirty", test_ntfs_recovery_all_or_dirty, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: a damaged run is refused", test_ntfs_damaged_run_is_refused, TEST_CAT_FS);
+    test_suite_register_cat("ntfs: an unwritten part reads as zeros",
+        test_ntfs_unwritten_part_reads_zero, TEST_CAT_FS);
     test_suite_register_cat("ntfs: index entry short stream",
                             test_ntfs_index_entry_short_stream, TEST_CAT_FS);
     test_suite_register_cat("ntfs: index entry sentinel",

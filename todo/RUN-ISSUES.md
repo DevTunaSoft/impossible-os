@@ -8,8 +8,8 @@ Scheduled work is not kept here. On 2026-11-11 nine items moved to `00-infrastru
 
 ### Attended only: these edit the frozen launch files, which the run never touches
 
-- [ ] The run transcript grows about 50 MB a day and a restart resumes the same session id
-  - `run_launch` in `scripts/overnight/run-common.sh` falls back to a fresh session only when the transcript file is missing. Done when a failed resume, or a transcript over a set size, starts a fresh session from the cursor.
+- [ ] A resume that fails is tried again with the same session id
+  - `run_launch` in `scripts/overnight/run-common.sh` starts fresh when the transcript is missing or over `RUN_RESUME_MAX_BYTES` (200 MB). Done when a resume that ends at once also starts a fresh session from the cursor.
 - [ ] Nothing restarts the heartbeat if it dies, and a busy session that ships nothing is never nudged
   - Done when the boot service or a timer respawns a dead `heartbeat.sh`, and the alert in `supervisor.py` keys on sections shipped per day, not on idleness.
 - [ ] An expired Codex, Claude or `gh` login stalls every section with no distinct signal
@@ -20,11 +20,6 @@ Scheduled work is not kept here. On 2026-11-11 nine items moved to `00-infrastru
 - [ ] The heartbeat's ownership check and liveness probe have six open review findings
   - Listed in `00-infrastructure/TODO-12-smart-mechanics.md` section 7 (P1: unbounded first probe, `mktemp` before the deadline). Done when an attended session fixes them in `heartbeat.sh` and `run-common.sh` with regressions and section 7's round and performance pass are clean.
 
-### Operator only: repository settings on GitHub, which the run never changes
-
-- [ ] `docs-release.yml` cannot publish: a repository ruleset forbids creating refs, so its first push of `docs-releases` and tag `docs-releases-root` is refused (GH013, "creations being restricted", runs 44516180310, 44728573543, 44896771652)
-  - Done when the ruleset excludes those two refs from its creation restriction (or the operator picks another home for frozen release docs) and the workflow's next run is green.
-
 ### Watch: questions a number answers, not tasks
 
 - [ ] Sections shipped per day. About 7 a day on 2026-11-11, against 1,649 open sections and a plan that grows; one push per section with a CI wait adds about 25 minutes a section. Read `supervisor-state.json` after a week before tuning anything.
@@ -33,6 +28,8 @@ Scheduled work is not kept here. On 2026-11-11 nine items moved to `00-infrastru
 - [ ] Context growth is still the dominant token use.
 - [ ] The first section reviewed as passes of the reviewer pin, and the first pushed once and watched to green, have not been watched end to end. Fix what they trip on in the skill or the gate.
 - [ ] `test-tooling.sh` install-hooks lifecycle failed once in a pre-push run (2026-11-08, `pre-push status not ENABLED` with the sentinel present). If it recurs, capture `install-hooks.sh --status` and the sentinel path inside the test.
+- [ ] Attended: add `"env": {"BOSUN_LANE": "OS"}` to `.claude/settings.json`, a frozen launch file, so scratch-folder jobs use the OS lane.
+  - Asked by `cadence/oliver-grant` (message `1798147622380788-adcbc7`). Until then the run writes `BOSUN_LANE=OS` before such a job.
 
 ## Closed
 

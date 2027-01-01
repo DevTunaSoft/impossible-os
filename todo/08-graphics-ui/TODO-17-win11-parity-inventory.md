@@ -30,7 +30,7 @@ title: "TODO-17 -- Windows 11 Parity Inventory"
 - Windows UI Automation (UIA): names, control types, automation ids, class names and bounding rectangles of every element.
 - [`docs/design/shell.md`](../../docs/design/shell.md), [`docs/design/controls.md`](../../docs/design/controls.md), [`docs/design/tokens.json`](../../docs/design/tokens.json): the spec the inventory corrects in §17.
 - [`scripts/test-tooling.sh`](../../scripts/test-tooling.sh): the pack the host tests of §1, §3 and §7 join as a nested suite.
-- Legal boundary: the inventory records names, positions, types, ids, shortcuts and numbers, with behaviour written in our own words. It never commits Microsoft icons, screenshots, sounds, fonts, wallpaper or help text; screenshots stay outside the repository in `D:\11\ref-shots\` (§3), with only their hash manifest committed. The rule and its checker are §4.
+- Legal boundary: the inventory records names, positions, types, ids, shortcuts and numbers, with behaviour written in our own words. It never commits Microsoft icons, screenshots, sounds, fonts, wallpaper or help text; screenshots stay outside the repository in `G:\11\ref-shots\` (§3), with only their hash manifest committed. The rule and its checker are §4.
 - Vendor verdict: the capture tool is a new host script on the `comtypes` UIA bindings (MIT). The completeness baselines of §5 are read from the reference machine's own files and Registry, plus the control list of the WinUI Gallery (MIT; read its LICENSE file before importing). Nothing else is vendored.
 - -> XREF: `TODO-07-ui-accessibility-automation-ime.md §1,§6` -- the semantic tree and automation transport that §16 reads to compare the built OS against the inventory
 - -> XREF: `TODO-18-ui-framework-engines.md §1` -- the engines the inventoried surfaces are built on; §15 assigns records to them
@@ -94,10 +94,11 @@ title: "TODO-17 -- Windows 11 Parity Inventory"
 | 💎  |  26   | §26 Service-State Fixtures: Network Switch and Page States                                  | §2, §20, §23                |  [ ]   |
 | 💎  |  27   | §27 Host Captures                                                                           | §2, §24                     |  [x]   |
 | 💎  |  28   | §28 Recovery Branches: Reset This PC and Automatic Repair                                   | §9                          |  [ ]   |
-| 💎  |  29   | §29 Host Captures: GPU Preferences and the Radio Flyouts                                    | §8, §27                     |  [ ]   |
+| 💎  |  29   | §29 Host Captures: GPU Preferences and the Radio Flyouts                                    | §8, §27, §33                |  [ ]   |
 | ⭐  |  30   | §30 Take turns with the SDK's test machine                                                  | §2, §24                     |  [ ]   |
 | 💎  |  31   | §31 Build Guards of the Reference Machine                                                   | §2, §30                     |  [ ]   |
 | 💎  |  32   | §32 Section 10's open findings -- 3 captures and 3 capture-speed items left                 | §10                         |  [ ]   |
+| 💎  |  33   | §33 The Reference Moves to the Host's New Build                                             | §2, §24                     |  [ ]   |
 
 > 💎 = parity work: it measures what Windows 11 already does.
 > ⭐ = exclusive work: the consistency ledger, the 1:1 ownership proof and the built-OS check have no Windows or Linux counterpart.
@@ -491,6 +492,8 @@ One item is one surface: write its capture module, run it in the reference VM, h
 
 ## 10. Settings Inventory: Frame, System, Devices, Network and Personalization
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- records the reference, draws nothing
@@ -730,6 +733,8 @@ One item is one surface: write its capture module, run it in the reference VM, h
 
 ## 11. Settings Inventory: Apps, Accounts, Language, Gaming, Accessibility, Privacy and Update
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- records the reference, draws nothing
@@ -825,6 +830,8 @@ One item is one surface: write its capture module, run it in the reference VM, h
 
 ## 12. File Explorer and Common Dialogs Inventory
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- records the reference, draws nothing
@@ -894,6 +901,8 @@ One item is one surface: write its capture module, run it in the reference VM, h
 ---
 
 ## 13. Control Panel, System Tools and Inbox Apps Inventory
+
+**Release:** later
 
 > **Spawned-by:** root
 
@@ -1016,6 +1025,8 @@ One item is one surface: write its capture module, run it in the reference VM, h
 
 ## 14. Shortcut, Gesture, Metric, Motion and State Catalogues
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- records the reference, draws nothing
@@ -1081,6 +1092,8 @@ One item is one surface: write its capture module, run it in the reference VM, h
 
 ## 15. Inventory-to-Roadmap Authoring
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- writes roadmap sections, it draws nothing
@@ -1116,6 +1129,8 @@ The step that turns records into precise work: every record ends up owned by exa
 
 ## 16. Built-OS Layout Check
 
+**Release:** later
+
 > **Spawned-by:** root
 
 **Design:** n/a -- a comparison tool, it draws nothing
@@ -1138,6 +1153,8 @@ The inventory measures the reference; this measures Impossible OS against it, so
 ---
 
 ## 17. Design Spec Reconciliation
+
+**Release:** later
 
 > **Spawned-by:** root
 
@@ -1163,6 +1180,8 @@ The spec was written before the reference was measured. This section makes it ag
 
 
 ## 18. Pixel Comparison Against Reference Screenshots
+
+**Release:** later
 
 > **Spawned-by:** root
 
@@ -1315,6 +1334,8 @@ The host captures (§27) must share the reference VM's build, so the VM follows 
 
 ## 25. Service-State Fixtures: Delivered Updates
 
+**Release:** later
+
 > **Spawned-by:** section 23 (split)
 
 **Design:** n/a -- prepares the reference machine's service states, it draws nothing
@@ -1333,6 +1354,8 @@ Downloading, installing and restart required need an update Windows actually rec
 ---
 
 ## 26. Service-State Fixtures: Network Switch and Page States
+
+**Release:** later
 
 > **Spawned-by:** section 23 (split)
 
@@ -1382,6 +1405,8 @@ What the VM cannot show and the operator's Windows host has, captured on the hos
 
 ## 28. Recovery Branches: Reset This PC and Automatic Repair
 
+**Release:** later
+
 > **Spawned-by:** section 9 (review)
 
 **Design:** n/a -- records the reference, draws nothing
@@ -1404,6 +1429,8 @@ What the VM cannot show and the operator's Windows host has, captured on the hos
 
 ## 29. Host Captures: GPU Preferences and the Radio Flyouts
 
+**Release:** later
+
 > **Spawned-by:** section 27 (review)
 
 **Needs:** operator
@@ -1416,13 +1443,18 @@ What the VM cannot show and the operator's Windows host has, captured on the hos
 
 §27 captured the four Settings pages on the operator's host. This section captures, with the same host tooling, what those pages and the shell show behind one more click; it re-covers none of §27's records.
 
+> **State (2026-12-23):** all four states are captured raw on the host, none is published. They were read at build 26300.10253 and the reference is 26300.9974, and records of two builds never mix, so publishing waits for [the reference to move](#33-the-reference-moves-to-the-hosts-new-build). The raw run is the private folder `operator-20261223-041016-raw` beside the other captures: a UI Automation tree and a shot for each state, and a copy with every network, device, app and account name blanked.
+> - Graphics: Advanced graphics settings holds one switch, hardware-accelerated GPU scheduling. An app's card holds a GPU preference list (let Windows decide, power saving, high performance), a windowed-games switch and a reset button.
+> - The host was left in its own dark theme, so the Graphics states match `fhd-100-dark`, not `fhd-100`. The flyouts were read on the main monitor, dark at 150%, which no profile describes yet.
+
 - [ ] Graphics GPU preferences captured: Advanced graphics settings expanded (`graphics-advanced`) and the first app's options open (`graphics-app-options`), each with its choices recorded; or the host's lack of a GPU choice recorded as observed
 - [ ] GPU states published to their own record file, `settings/host-gpu.json`: a §27 retake replaces `settings/host.json` whole and would drop them (filed from section 27 plan pass, 2026-11-20)
   - Done when a four-page §27 retake leaves both GPU states with their records and shots
 - [ ] Quick Settings Wi-Fi and Bluetooth flyouts captured on the host (`flyouts/quick-settings-wifi`, `flyouts/quick-settings-bluetooth`), every network and device name blanked as in §27
   - Replaces §8's `absent-wifi` and `absent-bluetooth` equivalent records in `flyouts/quick-settings.json` with the captured tiles
-- [ ] Campaign rows matched to records by state: `inventory-report.py --campaign` accepts a row's `records` need only from records captured in that state, with a regression where the four shots exist and their records do not
-- [ ] Host polling deadlines measured on a `Stopwatch` instead of the wall clock, so a clock change cannot stretch a wait (filed from section 27 performance review)
+- [x] Campaign rows matched to records by state: `inventory-report.py --campaign` accepts a row's `records` need only from a file named for the state or an id that holds it
+  - `record` in a row names the start of records the id says otherwise (`setup-local-account`); `test_a_row_is_met_only_by_records_of_its_state` has the four shots without their records
+- [x] Host polling deadlines measured on a `Stopwatch` instead of the wall clock, so a clock change cannot stretch a wait (filed from section 27 performance review); `Wait-Until` and the KVP wait of `ref-common.ps1` too
 - [ ] Commit: `"inventory: host captures, GPU preferences and radio flyouts"`
 
 **Test checkpoint:** each of the four states has its own records: the GPU choices (or the recorded observation that the host offers none) in `settings/host-gpu.json` for graphics-advanced and graphics-app-options, still there after a §27 retake, and the Wi-Fi network list and Bluetooth device list tiles in `flyouts/host.json`; with the state-matched campaign check, `inventory-report.py --campaign --check` reports none of the four rows, and `check-inventory.py` passes.
@@ -1431,13 +1463,15 @@ What the VM cannot show and the operator's Windows host has, captured on the hos
 
 ## 30. Take turns with the SDK's test machine
 
+**Release:** later
+
 > **Spawned-by:** root (operator request, 2026-11-24)
 
 **Design:** n/a -- host tooling, it draws nothing
 
 > **User impact:** two 4 GB virtual machines started at once leave the host short of memory, and a capture of the reference then runs slowly, times out or fails.
 
-Impossible SDK has its own Hyper-V machine, `ui-test-win11`, in `D:\11\ui-test-win11`. It shares no disk, checkpoint, lock or password with `ios-win11-ref`, and it does not start while `ios-win11-ref` is anything but Off. Its jobs queue under `bosun run --ns Bosun.VM --slots 1`. Our scripts never start, stop, change or delete it, or anything in its folder.
+Impossible SDK has its own Hyper-V machine, `ui-test-win11`, in `G:\11\ui-test-win11`. It shares no disk, checkpoint, lock or password with `ios-win11-ref`, and it does not start while `ios-win11-ref` is anything but Off. Its jobs queue under `bosun run --ns Bosun.VM --slots 1`. Our scripts never start, stop, change or delete it, or anything in its folder.
 
 The place is the one `bosun run --ns Bosun.VM --slots 1 --max-wait 360 -- <command>` gives (Bosun `8d5f318` or later). The command is a holder, `cmd.exe /d /c set BOSUN_& sort >nul`: it prints the place Bosun gave and then reads its standard input, a pipe the script holds, until the script ends for any reason. The script itself is not started again under `bosun run`: that would pass `-Command` through a second round of Windows PowerShell 5.1 quoting, and a run killed by its caller would leave its child holding the VM lock, which `-Stop` could then not take over (todo/answers.md Q63).
 
@@ -1481,6 +1515,8 @@ The place is the one `bosun run --ns Bosun.VM --slots 1 --max-wait 360 -- <comma
 
 ## 31. Build Guards of the Reference Machine
 
+**Release:** later
+
 > **Spawned-by:** section 30 (review)
 
 **Design:** n/a -- host tooling, it draws nothing
@@ -1499,6 +1535,8 @@ The place is the one `bosun run --ns Bosun.VM --slots 1 --max-wait 360 -- <comma
 ---
 
 ## 32. Section 10's open findings
+
+**Release:** later
 
 > **Spawned-by:** section 10 (review)
 
@@ -1528,6 +1566,29 @@ Section 10 (Settings Inventory: Frame, System, Devices, Network and Personalizat
 - [ ] Subpage callbacks stop after navigation and leave the one destination sweep to `page_scene`
   - P2, closing performance pass at `0687277c3`, `scripts/inventory/surfaces/shared/settings_page.py:994-1000`
   - The Advanced sharing and Text input callbacks verify the destination marker instead of sweeping it themselves.
+---
+
+## 33. The Reference Moves to the Host's New Build
+
+**Release:** later
+
+> **Spawned-by:** root
+
+**Design:** n/a -- prepares captures, it draws nothing
+
+> **User impact:** none today. Without it nothing new can be captured on the host, so the GPU choices and the Wi-Fi and Bluetooth lists stay a guess.
+
+The host updated itself from 26300.9974 to 26300.10253 (seen 2026-12-23). The host captures and the reference VM must share one build, so the reference follows it, as §24 did for the build before. The check that refuses a mixed build stays as it is.
+
+- [ ] The install image holds the host's build at that time: `update-iso.ps1` with that build's cumulative update, about two and a half hours
+- [ ] The reference VM is rebuilt from that image and `ref-vm.ps1 -Verify -Profile all` passes; `reference.json` and `REFERENCE.md` name the build
+- [ ] The baselines and `ms-hashes.txt` are read again, and every record of the older build is captured again or reported as stale, never relabelled
+- [ ] A profile for the host's main monitor, dark at 150%, so its flyout captures have one to be checked against
+- [ ] The raw host run of 2026-12-23 is published by section 29 if the host is still on 26300.10253 then; if not, its four states are captured again
+- [ ] Commit: `"inventory: reference machine on the host's new build"`
+
+**Test checkpoint:** `ref-vm.ps1 -Verify -Profile all` exits 0 at the build `reference.json` names, that build is the host's, and `check-inventory.py` counts no record of another build as current.
+
 ---
 
 ## OS Comparison

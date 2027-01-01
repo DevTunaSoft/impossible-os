@@ -272,12 +272,13 @@ def test_the_broker_ends_a_review_past_its_runtime_limit(tmp_path):
     import time
     repo = _repo(tmp_path / "r")
     fake = tmp_path / "companion.js"
-    # Prints and does not end on its own within the limit; bounded at 20 s so a
+    # Prints and does not end on its own within the limit; bounded at 60 s so a
     # broken limit cannot leave it running.
     fake.write_text("setInterval(() => process.stdout.write('.'), 200);\n"
-                    "setTimeout(() => process.exit(0), 20000);\n")
+                    "setTimeout(() => process.exit(0), 60000);\n")
+    # The limit covers reading the candidate too, which took over 2 s on a loaded host (2026-12-22).
     env = {**os.environ, "CODEX_COMPANION_PATH": str(fake), "CODEX_OUTAGE_OVERRIDE": "1",
-           "CODEX_REVIEW_MAX_SECS": "2"}
+           "CODEX_REVIEW_MAX_SECS": "12"}
     r = subprocess.run(["bash", str(REPO / "scripts/overnight/review-broker-codex-dispatch.sh"),
                         f"[review-kind: adversarial] {TODO} section 1 body"],
                        capture_output=True, text=True, timeout=60, cwd=repo, env=env)
@@ -285,7 +286,7 @@ def test_the_broker_ends_a_review_past_its_runtime_limit(tmp_path):
     log = pathlib.Path(json.loads(r.stdout.strip().splitlines()[-1])["logFile"])
     done = pathlib.Path(str(log) + ".done")
     t = time.monotonic()
-    while not done.exists() and time.monotonic() - t < 45:
+    while not done.exists() and time.monotonic() - t < 80:
         time.sleep(0.5)
     assert done.exists() and done.read_text().strip() == "124", (done.exists(), log.read_text()[-200:])
 
@@ -1234,6 +1235,31 @@ def test_a_prompt_larger_than_one_argument_once_quoted_is_dispatched(tmp_path):
     assert pathlib.Path(f"{log}.done").exists()
 
 
+def test_the_request_for_the_first_reviewer_reaches_the_detached_pass(tmp_path):
+    """The job gets a fresh environment. REVIEW_AFTER_REFUSALS was not named in it, so three passes that asked
+    for the pinned reviewer went to the fallback (2026-12-23)."""
+    import json
+    import sys
+    sys.path.insert(0, str(REPO / "scripts/overnight/tests"))
+    from test_review_pin import _tmp_repo
+    repo, _git = _tmp_repo(tmp_path)
+    got, fake = tmp_path / "got", tmp_path / "c.js"
+    fake.write_text("require('fs').writeFileSync(%r, String(process.env.REVIEW_AFTER_REFUSALS));\n"
+                    "process.stdout.write('# Codex Adversarial Review\\n\\nHIGHEST: none\\n');\n" % str(got))
+    env = {**os.environ, "CODEX_COMPANION_PATH": str(fake), "CODEX_OUTAGE_OVERRIDE": "1", "REVIEW_BASE": "HEAD",
+           "REVIEW_AFTER_REFUSALS": "2026-12-23"}
+    r = subprocess.run(["bash", str(REPO / "scripts/overnight/review-broker-codex-dispatch.sh"),
+                        "[review-kind: round] todo/x.md section 9 look"],
+                       capture_output=True, text=True, timeout=60, cwd=str(repo), env=env)
+    assert r.returncode == 0, r.stderr[-2000:]
+    log = pathlib.Path(json.loads(r.stdout.strip().splitlines()[-1])["logFile"])
+    t = time.monotonic()
+    while not pathlib.Path(f"{log}.done").exists() and time.monotonic() - t < 60:
+        time.sleep(0.1)
+    assert got.exists(), log.read_text()[-2000:]
+    assert got.read_text() == "2026-12-23"
+
+
 def test_a_recovery_cut_short_after_its_note_completes_the_same_note(tmp_path):
     """A recovery that ended after recording where its note goes and writing part of it: the next one writes
     the same bytes at the same place, so the log holds one note and the status is 1."""
@@ -1601,20 +1627,14 @@ def test_a_prompt_reader_whose_start_is_held_is_given_up_on_by_the_deadline(monk
     assert fd is None and failed[0] == 124 and time.monotonic() - began < 0.4 + 0.5, failed
 
 
-def tmp_path_prompt():
-    import tempfile
-    return pathlib.Path(tempfile.mkdtemp()) / "prompt"
-
-
-def test_a_checked_prompt_reaches_the_attempt_through_its_reader():
+def test_a_checked_prompt_reaches_the_attempt_through_its_reader(tmp_path):
     """The reader child checks the prompt and hands it over whole: the attempt's descriptor reads it back."""
     import sys
     import types
     import hashlib
-    import tempfile
     sys.path.insert(0, str(REPO / "scripts/overnight"))
     import review_runtime_limit as rl
-    p = pathlib.Path(tempfile.mkdtemp()) / "prompt"
+    p = tmp_path / "prompt"
     text = b"[review-kind: design] todo/x.md section 9\nReview it.\n\n"
     p.write_bytes(text)
     fd, failed = rl._prompt_under_deadline(str(p), hashlib.sha256(text).hexdigest(), len(text), rl.now_cs() + 500,

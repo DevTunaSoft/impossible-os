@@ -215,6 +215,63 @@ def test_a_needs_or_items_change_makes_the_plan_stale():
         assert run(root, "--check").returncode == 0
 
 
+def release_repo(d, base, top):
+    """A repository where Beta 2 (`top`) waits on Beta 1 (`base`); Alpha's two open sections are `later`."""
+    root = make_repo(d, beta_bodies={1: ("Base Layer", base), 2: ("Top Layer", top)})
+    alpha = root / "todo" / "00-alpha" / "TODO-01-alpha.md"
+    text = alpha.read_text()
+    for heading in ("## 2. Second Thing\n", "## 3. Third Thing\n"):
+        assert text.count(heading) == 1
+        text = text.replace(heading, heading + "\n**Release:** later\n")
+    alpha.write_text(text)
+    assert run(root, "--seed").returncode == 0
+    return root
+
+
+def test_the_first_release_is_checked_and_counted():
+    one, later = "**Release:** 1", "**Release:** later"
+    refused = [("**Release:** soon", later, "names soon"), ("**Release:**", later, "(empty)"),
+               (one + "\n\n" + later, later, "more than one"), (later, one, f"waits for D01 T01 {S}1"),
+               ("", later, f"D01 T01 {S}1 (todo/01-beta/TODO-01-beta.md) has no **Release:** line")]
+    for base, top, said in refused:
+        with tempfile.TemporaryDirectory() as d:
+            r = run(release_repo(d, base, top), "--check")
+            assert r.returncode == 1 and said in r.stderr, (base, top, r.stderr)
+    with tempfile.TemporaryDirectory() as d:
+        root = release_repo(d, one, one)
+        r = run(root, "--check")
+        assert r.returncode == 0, r.stderr
+        assert "**The first release:** 2 of its 2 sections left, 0 done and 0 in progress." in run(root, "--progress").stdout
+
+
+def test_rows_with_no_section_of_their_own_take_the_files_line():
+    """An export table's rows have no `## N.` body to carry the line: the file says it once, above its table."""
+    with tempfile.TemporaryDirectory() as d:
+        root = release_repo(d, "**Release:** 1", "**Release:** 1")
+        beta = root / "todo" / "01-beta" / "TODO-01-beta.md"
+        text = beta.read_text()
+        for heading in ("## 1. Base Layer", "## 2. Top Layer"):
+            assert text.count(heading) == 1
+            text = text.replace(heading, "## " + heading.split(". ")[1])
+        text = text.replace("**Release:** 1\n", "")
+        beta.write_text(text)
+        assert "has no **Release:** line" in run(root, "--check").stderr
+        beta.write_text(text.replace("## Implementation Order\n", "## Implementation Order\n\n**Release:** later\n"))
+        assert "Release:" not in run(root, "--check").stderr
+        beta.write_text(text.replace("## Base Layer\n", "## Base Layer\n\n**Release:** later\n"))     # some prose, not the file
+        assert "has no **Release:** line" in run(root, "--check").stderr
+        beta.write_text(beta.read_text().replace("## Implementation Order\n", "## Implementation Order (exports)\n"))
+        assert "has no **Release:** line" in run(root, "--check").stderr
+
+
+def test_a_roadmap_with_no_release_line_is_not_asked_for_one():
+    with tempfile.TemporaryDirectory() as d:
+        root = make_repo(d)
+        assert run(root, "--seed").returncode == 0
+        assert run(root, "--check").returncode == 0
+        assert "first release" not in run(root, "--progress").stdout
+
+
 def test_a_needs_value_outside_the_list_fails_the_check():
     for value, said in (("a-fast-machine", "names a-fast-machine"), ("operator, operator", "twice"),
                         ("none, operator", "names none"), ("", "(empty)")):
@@ -416,6 +473,19 @@ def test_staged_check_judges_the_index_not_the_working_tree():
         assert run(root, "--check", "--staged").returncode == 1
 
 
+def test_a_commit_that_removes_the_plan_is_refused():
+    """Without the plan the staged check judged nothing, a missing Release line included."""
+    with tempfile.TemporaryDirectory() as d:
+        root = make_repo(d)
+        assert run(root, "--seed").returncode == 0
+        git(root, "init", "-q")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "fixture")
+        git(root, "rm", "-q", "--cached", PLAN)
+        r = run(root, "--check", "--staged")
+        assert r.returncode == 2 and "removes" in r.stderr, r.stderr
+
+
 def test_staged_check_passes_inside_a_linked_worktree_hook():
     """Live 2026-11-11: a hook in a linked worktree exports GIT_DIR, and the build of the staged export read the
     real repository's history from the export's directory, refusing every commit made in a repair worktree."""
@@ -599,6 +669,29 @@ def test_a_track_that_builds_first_decides_the_run_order():
         assert run(root, "--sync").returncode == 0 and (root / PLAN).read_text() == before, "a second sync moved rows"
 
 
+def test_a_new_dependency_of_a_pinned_section_is_pinned_before_it():
+    """2026-12-24: the needs job filed a section that a pinned one waits for. It stayed behind the pins, so the order
+    check refused the plan, and the job failed every 3 minutes."""
+    names = {n: (f"Beta {n}", "") for n in range(1, 7)}
+    with tempfile.TemporaryDirectory() as d:
+        root = make_repo(d, beta_rows=[(n, f"b{n}", "--", " ") for n in (1, 2, 3)], beta_bodies={n: names[n] for n in (1, 2, 3)})
+        assert run(root, "--seed").returncode == 0
+        builds_first(root, f"D01 T01 {S}3", f"D01 T01 {S}2")
+        assert run(root, "--sync").returncode == 0
+        # Section 2 now waits for 5, which waits for 6; section 4 is nobody's dependency.
+        (root / "todo/01-beta/TODO-01-beta.md").write_text(todo(
+            "beta", "01-beta", "TODO-01 -- Beta",
+            [(1, "b1", "--", " "), (2, "b2", S + "5", " "), (3, "b3", "--", " "), (4, "b4", "--", " "), (5, "b5", S + "6", " "),
+             (6, "b6", "--", " ")], names))
+        r = run(root, "--sync")
+        assert r.returncode == 0, r.stderr
+        text = (root / PLAN).read_text()
+        assert "> **Pinned first:** " + ", ".join(f"`D01 T01 {S}{n}`" for n in (3, 6, 5, 2)) + "\n" in text, text
+        assert next_refs(root)[:2] == [f"D01 T01 {S}3", f"D01 T01 {S}6"], next_refs(root)
+        assert run(root, "--sync").returncode == 0 and (root / PLAN).read_text() == text, "a second sync moved rows"
+        assert run(root, "--check").returncode == 0
+
+
 def test_a_follow_up_of_a_track_section_joins_the_track_after_it():
     """A review that files a follow-up (2026-12-10: section 24 of the time file) must not leave it outside the order
     its parent was built in. A finished one is not added; one spawned by a finished follow-up still is."""
@@ -618,6 +711,36 @@ def test_a_follow_up_of_a_track_section_joins_the_track_after_it():
         rows = [ln.split("`")[1] for ln in (root / TRACK).read_text().splitlines() if ln.startswith("| [")]
         assert rows == [f"D01 T01 {S}1", f"D01 T01 {S}2", f"D01 T01 {S}4"], rows
         assert run(root, "--check").returncode == 0
+
+
+def test_a_shared_follow_up_joins_the_track_of_any_section_it_holds_findings_of():
+    spawn = "\n> **Spawned-by:** section 1 (review)\n> **Spawned-by:** section 2 (review)\n"
+    with tempfile.TemporaryDirectory() as d:
+        root = make_repo(d, beta_rows=[(n, f"b{n}", "--", " ") for n in (1, 2, 3)],
+                         beta_bodies={1: ("Beta 1", ""), 2: ("Beta 2", ""), 3: ("Beta 3", spawn)})
+        assert run(root, "--seed").returncode == 0
+        builds_first(root, f"D01 T01 {S}2")                  # only the second of its parents is on the track
+        assert run(root, "--sync").returncode == 0, run(root, "--check").stderr
+        rows = [ln.split("`")[1] for ln in (root / TRACK).read_text().splitlines() if ln.startswith("| [")]
+        assert rows == [f"D01 T01 {S}2", f"D01 T01 {S}3"], rows
+
+
+def test_a_shared_follow_up_stands_after_every_section_it_holds_findings_of():
+    """A join can add a parent that stands further down, on a track that has the follow-up already."""
+    first = "\n> **Spawned-by:** section 1 (review)\n"
+    with tempfile.TemporaryDirectory() as d:
+        root = make_repo(d, beta_rows=[(n, f"b{n}", dep, " ") for n, dep in ((1, "--"), (2, "--"), (3, f"{S}1"))],
+                         beta_bodies={1: ("Beta 1", ""), 2: ("Beta 2", ""), 3: ("Beta 3", first)})
+        assert run(root, "--seed").returncode == 0
+        builds_first(root, f"D01 T01 {S}1", f"D01 T01 {S}2")
+        beta = root / "todo" / "01-beta" / "TODO-01-beta.md"
+        for order in ((1, 3, 2), (1, 2, 3)):
+            assert run(root, "--sync").returncode == 0, run(root, "--check").stderr
+            rows = [ln.split("`")[1] for ln in (root / TRACK).read_text().splitlines() if ln.startswith("| [")]
+            assert rows == [f"D01 T01 {S}{n}" for n in order], rows
+            assert run(root, "--check").returncode == 0, run(root, "--check").stderr
+            text = beta.read_text().replace(first, first + "> **Spawned-by:** section 2 (review)\n")
+            beta.write_text(text.replace(f"| {S}1 |", f"| {S}1, {S}2 |"))
 
 
 def test_a_follow_up_filed_in_a_continuation_file_joins_the_track_after_its_parent():

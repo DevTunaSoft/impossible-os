@@ -70,7 +70,7 @@ int64_t ntfs_read_data(struct ntfs_volume *vol,
                        void *buffer)
 {
     uint8_t *buf = (uint8_t *)buffer;
-    uint64_t cluster_size;
+    uint64_t cluster_size, cluster_frames;     /* a bounce buffer takes a whole cluster */
     uint64_t bytes_read = 0;
     int i;
 
@@ -78,11 +78,12 @@ int64_t ntfs_read_data(struct ntfs_volume *vol,
         return -1;
 
     cluster_size = vol->cluster_size;
+    cluster_frames = (cluster_size + 4095u) / 4096u;
 
     /* Cap read at real_size */
     if (file_offset >= real_size)
         return 0;
-    if (file_offset + length > real_size)
+    if (length > real_size - file_offset)
         length = real_size - file_offset;
 
     while (bytes_read < length) {
@@ -132,8 +133,7 @@ int64_t ntfs_read_data(struct ntfs_volume *vol,
                 /* Handle trailing partial cluster */
                 if (full_bytes < chunk) {
                     /* Read one more cluster into a bounce buffer */
-                    uintptr_t bounce_phys = pmm_alloc_contiguous(1);
-                    uint8_t *bounce = (uint8_t *)mm_phys_to_hhdm(bounce_phys);
+                    uint8_t *bounce = (uint8_t *)pmm_alloc_run(cluster_frames);
                     uint64_t trail_lba;
                     if (!bounce)
                         return -1;
@@ -143,17 +143,16 @@ int64_t ntfs_read_data(struct ntfs_volume *vol,
                     if (blkdev_read(vol->dev, trail_lba,
                                     vol->sectors_per_cluster,
                                     bounce) != 0) {
-                        pmm_free_frame(bounce_phys);
+                        pmm_free_run(bounce, cluster_frames);
                         return -1;
                     }
                     ntfs_memcpy(buf + bytes_read + full_bytes, bounce,
                                 chunk - full_bytes);
-                    pmm_free_frame(bounce_phys);
+                    pmm_free_run(bounce, cluster_frames);
                 }
             } else {
                 /* Partial cluster read -- use bounce buffer */
-                uintptr_t bounce_phys = pmm_alloc_contiguous(1);
-                uint8_t *bounce = (uint8_t *)mm_phys_to_hhdm(bounce_phys);
+                uint8_t *bounce = (uint8_t *)pmm_alloc_run(cluster_frames);
                 uint64_t pos = 0;
                 uint64_t cur_off = cluster_off;
                 uint64_t cur_lcn = disk_lcn;
@@ -172,7 +171,7 @@ int64_t ntfs_read_data(struct ntfs_volume *vol,
                     if (blkdev_read(vol->dev, lba,
                                     vol->sectors_per_cluster,
                                     bounce) != 0) {
-                        pmm_free_frame(bounce_phys);
+                        pmm_free_run(bounce, cluster_frames);
                         return -1;
                     }
                     ntfs_memcpy(buf + bytes_read + pos,
@@ -183,7 +182,7 @@ int64_t ntfs_read_data(struct ntfs_volume *vol,
                     cur_lcn++;
                 }
 
-                pmm_free_frame(bounce_phys);
+                pmm_free_run(bounce, cluster_frames);
             }
         }
 
@@ -234,6 +233,8 @@ int64_t ntfs_read_file_data(const uint8_t *record,
         /* Non-resident -- decode runs and read from disk */
         struct ntfs_data_run runs[NTFS_MAX_DATA_RUNS];
         struct ntfs_nonres_header nrhdr;
+        uint64_t on_disk = 0;
+        int64_t got;
         int run_count;
 
         run_count = ntfs_decode_data_runs(attr, runs, NTFS_MAX_DATA_RUNS,
@@ -241,28 +242,42 @@ int64_t ntfs_read_file_data(const uint8_t *record,
         if (run_count <= 0)
             return -1;
 
-        /* Check for compressed attribute (flag 0x0001 + compression_unit > 0) */
-        if ((ah.flags & NTFS_ATTR_FLAG_COMPRESSED) &&
-            nrhdr.compression_unit > 0) {
-            return ntfs_read_compressed_data(vol, runs, run_count,
-                                              nrhdr.real_size,
-                                              nrhdr.compression_unit,
-                                              file_offset, length, buffer);
-        }
+        if (file_offset >= nrhdr.real_size)
+            return 0;
+        if (length > nrhdr.real_size - file_offset)
+            length = nrhdr.real_size - file_offset;
+        /* Past the initialized size the clusters hold whatever was there
+         * before the file: it reads as zeros. */
+        if (file_offset < nrhdr.init_size)
+            on_disk = nrhdr.init_size - file_offset;
+        if (on_disk > length)
+            on_disk = length;
 
-        /* Check for encrypted attribute (flag 0x4000) -- EFS §9.3 */
-        if (ah.flags & NTFS_ATTR_FLAG_ENCRYPTED) {
-            /* Mutual exclusion: cannot be both compressed and encrypted */
-            if (ah.flags & NTFS_ATTR_FLAG_COMPRESSED)
+        if (on_disk != 0) {
+            /* Compressed (flag 0x0001 + compression_unit > 0) or encrypted
+             * (flag 0x4000, EFS); no attribute is both. */
+            if ((ah.flags & NTFS_ATTR_FLAG_COMPRESSED) &&
+                nrhdr.compression_unit > 0)
+                got = ntfs_read_compressed_data(vol, runs, run_count,
+                                                nrhdr.real_size,
+                                                nrhdr.compression_unit,
+                                                file_offset, on_disk, buffer);
+            else if (!(ah.flags & NTFS_ATTR_FLAG_ENCRYPTED))
+                got = ntfs_read_data(vol, runs, run_count, nrhdr.real_size,
+                                     file_offset, on_disk, buffer);
+            else if (ah.flags & NTFS_ATTR_FLAG_COMPRESSED)
                 return -1;
-            return ntfs_read_encrypted_data(vol, record, hdr,
-                                             runs, run_count,
-                                             nrhdr.real_size,
-                                             file_offset, length, buffer);
+            else
+                got = ntfs_read_encrypted_data(vol, record, hdr,
+                                               runs, run_count,
+                                               nrhdr.real_size,
+                                               file_offset, on_disk, buffer);
+            /* A part with no cluster is damage, not the file's end. */
+            if (got < 0 || (uint64_t)got < on_disk)
+                return -1;
         }
-
-        return ntfs_read_data(vol, runs, run_count, nrhdr.real_size,
-                              file_offset, length, buffer);
+        ntfs_memset((uint8_t *)buffer + on_disk, 0, length - on_disk);
+        return (int64_t)length;
     }
 }
 

@@ -11,6 +11,7 @@
 #include "kernel/test/test.h"
 #include "kernel/test/klog_suppress.h"
 #include "kernel/klog.h"
+#include "kernel/fs/vfs.h"
 #include "kernel/drivers/serial_emergency.h"
 #include "kernel/sched/spinlock.h"  /* local_irq_save for the receipt window */
 #include "kernel/uefi_runtime.h"
@@ -1598,6 +1599,86 @@ static void test_klog_disk_flush_context(void)
     TEST_ASSERT(!klog_disk_flush_context_ok(0, 1, PASSIVE_LEVEL, 1), "a panic does not");
 }
 
+static int s_kl_flush_rc;
+static uint32_t s_kl_flushes, s_kl_truncates;
+
+static int kl_flush(struct vfs_node *n)
+{
+    (void)n;
+    s_kl_flushes++;
+    return s_kl_flush_rc;
+}
+
+static int kl_truncate(struct vfs_node *n, uint64_t size)
+{
+    n->size = size;
+    s_kl_truncates++;
+    return 0;
+}
+
+/* A log's cursor passes the lines it added only when the file was flushed
+ * after them; lines it does not pass are taken out of the file again. */
+static void test_klog_cursor_waits_for_the_flush(void)
+{
+    static const struct { int written, rc, durable; uint32_t flushes, size; } c[] = {
+        { 1, 0, 1, 1u, 150u }, { 1, -1, 0, 1u, 100u }, { 0, 0, 0, 0u, 100u },
+    };
+    static struct vfs_ops ops;
+    static struct vfs_node n;
+    uint32_t i;
+
+    ops.flush = kl_flush;
+    ops.truncate = kl_truncate;
+    for (i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        n.ops = &ops;
+        n.type = VFS_FILE;
+        n.size = 150u;
+        s_kl_flush_rc = c[i].rc;
+        s_kl_flushes = 0;
+        TEST_ASSERT_EQ(klog_lines_durable(&n, 100u, c[i].written), c[i].durable,
+                       "lines written and flushed are passed, no others");
+        TEST_ASSERT(s_kl_flushes == c[i].flushes && n.size == c[i].size, "and those not passed are taken out");
+    }
+    s_kl_flush_rc = -1;
+    s_kl_truncates = 0;
+    n.size = 100u;
+    TEST_ASSERT(klog_lines_durable(&n, 100u, 0) == 0 && s_kl_truncates == 0u, "with nothing added nothing is cut");
+    s_kl_flushes = 0;
+    TEST_ASSERT(klog_chunks_durable(&n, 100u, 100u) == 1 && s_kl_flushes == 0u, "no chunk and no byte needs no flush");
+    n.size = 150u;
+    TEST_ASSERT(klog_chunks_durable(&n, 100u, 100u) == 0 && s_kl_flushes == 1u,
+                "a first chunk written in part passes no line its flush did not land");
+    n.size = 150u;
+    s_kl_flush_rc = 0;
+    TEST_ASSERT(klog_chunks_durable(&n, 100u, 100u) == 1 && s_kl_flushes == 2u && n.size == 150u,
+                "and passes them once it did");
+    TEST_ASSERT(klog_separator_owed(1, 1, 1, 200u, 100u) == 0 && klog_separator_owed(1, 0, 1, 100u, 100u) == 1,
+                "a separator is owed until it is on the medium");
+    TEST_ASSERT(klog_separator_owed(1, 1, 0, 100u, 100u) == 1, "one taken out with its lines is owed again");
+    TEST_ASSERT(klog_separator_owed(0, 0, 0, 150u, 100u) == 1 && klog_separator_owed(0, 0, 0, 100u, 100u) == 0,
+                "and one is after lines that could not be taken out");
+}
+
+/* A reader of the ring gets the entry it asked for, or none. */
+static void test_klog_copy_entry(void)
+{
+    static klog_entry_t e;
+    uint64_t seq;
+    uint32_t i;
+
+    klog_set_level("TESTCOPY", LOG_DEBUG);      /* test mode keeps INFO lines out of the ring */
+    klog(LOG_INFO, "TESTCOPY", "the entry asked for");
+    klog_remove_override("TESTCOPY");
+    seq = klog_get_seq();
+    for (i = 1; i <= 64u && i <= seq; i++)
+        if (klog_copy_entry(seq - i, &e) && e.message[0] == 't' && e.message[4] == 'e' && e.message[10] == 'a')
+            break;
+    TEST_ASSERT(i <= 64u && i <= seq, "an entry in the ring is copied");
+    TEST_ASSERT_EQ(klog_copy_entry(klog_get_seq() + 1000u, &e), 0, "one not written yet is not");
+    if (seq > KLOG_RING_SIZE)
+        TEST_ASSERT_EQ(klog_copy_entry(seq - KLOG_RING_SIZE - 1u, &e), 0, "nor one written over");
+}
+
 /* klog_dispatch_slot bins a log tag to its per-subsystem file slot (0-5) for the
  * single-pass disk routing, or -1 when the entry routes only to kernel.log.
  * Slots: 0 network 1 boot 2 fs 3 mm 4 drivers 5 security. Pure. */
@@ -1882,6 +1963,9 @@ void test_register_klog(void)
                             test_klog_defer_active, TEST_CAT_BOOT);
     test_suite_register_cat("Klog: disk sink drains only where it may wait",
                             test_klog_disk_flush_context, TEST_CAT_BOOT);
+    test_suite_register_cat("klog: a ring entry is copied whole", test_klog_copy_entry, TEST_CAT_BOOT);
+    test_suite_register_cat("klog: a log's cursor waits for the flush",
+                            test_klog_cursor_waits_for_the_flush, TEST_CAT_BOOT);
     test_suite_register_cat("Klog: ring write", test_klog_ring_write, TEST_CAT_BOOT);
     test_suite_register_cat("Klog: over-long message truncates without wedging",
                             test_klog_overlong_shapes_truncate, TEST_CAT_BOOT);

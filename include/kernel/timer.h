@@ -56,8 +56,32 @@ void sleep_ms(uint32_t ms);
 int sleep_poll_counter(uint32_t mono_src, int pm_present, uint64_t tsc_hz);
 /* The one such a sleep would use now. */
 int sleep_poll_counter_now(void);
-/* Wait until now() has moved by `span`; -1 when it had not after `reads`. */
-int sleep_poll_span(uint64_t (*now)(void), uint64_t span, uint64_t reads);
+/* What is left of a wait by a counter, in the counter's own unit. A step counts once a later look
+ * gets further still, and is dropped when a look before that stands behind it: a counter that swings
+ * between two values makes a step up, and never one after it, whenever the swing begins. A step that
+ * was long because the host had the CPU counts in full, one look later. */
+typedef struct timer_span {
+    uint64_t left;
+    uint64_t held;              /* the last step, not counted yet */
+    uint64_t still, still_max;  /* looks in a row that counted nothing, and how many end the wait */
+} timer_span_t;
+
+/* One look, which got `step` further than the furthest, or stood behind it (`back`). 1 when the time
+ * has passed, 0 while it has not, -1 when the counter gets nowhere. */
+static inline int timer_span_look(timer_span_t *w, uint64_t step, int back)
+{
+    if (step != 0 && w->held != 0) {
+        w->left -= w->held < w->left ? w->held : w->left;
+        w->still = 0;
+        if (w->left == 0)
+            return 1;
+    } else if (++w->still >= w->still_max) {
+        return -1;
+    }
+    if (step != 0 || back)
+        w->held = step;
+    return 0;
+}
 
 /* Busy-wait a minimum time a device's specification demands, and say whether
  * it was measured: 0 when at least `us` microseconds passed on a hardware
@@ -73,6 +97,8 @@ typedef struct timer_step {
     uint32_t cpu;
     int      primed;
     int      revoked;   /* the kernel no longer believes this counter */
+    uint32_t behind;    /* PM timer: reads in a row that stood behind `last` */
+    int      back;      /* this read says nothing for the step before it: behind, or another CPU's */
 } timer_step_t;
 typedef uint64_t (*timer_step_fn)(timer_step_t *s);
 
@@ -80,10 +106,27 @@ typedef uint64_t (*timer_step_fn)(timer_step_t *s);
  * a row have proved nothing, and the step of a TSC that reads `tsc`
  * on `cpu` (exposed for their tests). */
 int timer_stall_on(timer_step_fn step_ns, uint32_t us, uint32_t dead_reads);
+/* A sleep with interrupts off: 1 when it lasted its time, 0 when it ended by its reads, -1 when the
+ * counter was refused during it (exposed for its test). */
+int sleep_poll_on(timer_step_fn step_ns, uint32_t ms, uint32_t reads_per_ms);
+/* By one of SLEEP_POLL_*, and by the one that `pick` names until none is refused on the way. */
+int sleep_poll_by(int counter, uint32_t ms);
+void sleep_poll_across(int (*pick)(void), int (*by)(int counter, uint32_t ms), uint32_t ms);
+/* The wait by one source; -1 for one that is refused (exposed for its test). */
+int timer_stall_by(uint32_t src, uint32_t us);
 /* The wait by the current source, again in full if that changes during it
  * (exposed for its test). */
 int timer_stall_across(uint32_t (*source)(void), int (*by)(uint32_t src, uint32_t us), uint32_t us);
+uint64_t timer_ns_step(timer_step_t *s, uint64_t now);     /* of a counter read in ns */
 uint64_t timer_tsc_step(timer_step_t *s, uint32_t cpu, uint64_t tsc, uint64_t hz);
+/* The step of a PM timer that reads `raw` (exposed for its test). One that
+ * stands behind for this many reads in a row goes on from there. */
+#define TIMER_PM_BEHIND_READS    64u
+uint64_t timer_pm_step(timer_step_t *s, uint32_t raw, uint32_t mask);
+
+/* Program a PIT, and let its interrupt in by tick() only when it counts: a
+ * refused one that wakes up later must not be a second tick. */
+int timer_pit_start(void (*program)(void), uint32_t (*read)(void), void (*tick)(void));
 
 /* Reads in a row that prove nothing and so mean the counter has stopped. A
  * running one moves on every read or nearly so: the slowest, the PM timer,
@@ -190,3 +233,8 @@ int timer_set_tick_hz(uint32_t new_hz);
  * calibrates the LAPIC timer via 3-tier waterfall, and assigns g_system_timer.
  * Must be called AFTER lapic_init()/ioapic_init() and BEFORE boot_splash_init(). */
 void timer_hal_init(void);
+
+/* 1 when a hardware counter moves within COUNTER_STILL_READS reads. The slowest,
+ * the PM timer, moves in every read; firmware can still name one that is off. */
+#define COUNTER_STILL_READS 1000u
+int counter_advances(uint32_t (*read)(void));

@@ -11,6 +11,7 @@
 #include "kernel/entropy.h"
 #include "kernel/tpm.h"
 #include "kernel/tpm_transport.h"
+#include "kernel/time/mono_clock.h"
 #include "libc/string.h"
 
 /* ---- Fake TIS register file ----
@@ -1011,6 +1012,165 @@ static void test_tpm_t_restore_full_state(void)
     tpm_t_test_restore(base);
 }
 
+/* The table of TPM waits in section 23 of the time roadmap: every clock, by the
+ * moment it is refused, by the kind of wait. A look takes 20 ns here, the time
+ * one poll stands for, so time and polls are one measure. */
+enum { CLK_STEADY, CLK_STOPS, CLK_CRAWLS, CLK_SWINGS_HIGH, CLK_SWINGS_LOW, CLK_SET_BACK, CLK_PAUSE, CLK_COUNT };
+enum { REF_NEVER, REF_BEFORE_ARMING, REF_BEFORE_DISPATCH, REF_AFTER_TRUST, REF_NEAR_END, REF_COUNT };
+static const struct { uint32_t least, most; } s_wait_error[CLK_COUNT] = {   /* % of the time asked for */
+    [CLK_STEADY] = { 100, 100 }, [CLK_STOPS] = { 100, 100 },      [CLK_CRAWLS] = { 100, 200 },
+    [CLK_SWINGS_HIGH] = { 100, 100 }, [CLK_SWINGS_LOW] = { 50, 100 }, [CLK_SET_BACK] = { 100, 100 },
+    [CLK_PAUSE] = { 50, 100 },
+};
+#define WAIT_MS   2u
+#define WAIT_NS   (WAIT_MS * 1000000u)
+#define WAIT_IDLE (WAIT_NS / 20u)
+static struct {
+    int clock, refuse, kind;
+    uint32_t mhz;
+    int refused, idled, asides, event, upper;
+    uint32_t reads, arms;
+    uint64_t value, high;    /* the last reading, and the furthest that was put to use */
+    uint64_t polled;     /* ns of looks */
+    uint64_t passed;     /* ns, with the idle time */
+    uint64_t idle;       /* since the last question */
+    uint64_t seen;       /* idle time that a trusted clock told */
+} s_sim;
+
+static uint64_t sim_value(void)
+{
+    uint64_t base = 1000000000000ull, swing = 100000000u, ns = 0;
+
+    s_sim.polled += 20u;
+    s_sim.passed += 20u;
+    if (s_sim.polled >= WAIT_NS / 4u)
+        s_sim.event = 1;
+    if (s_sim.refuse == REF_NEAR_END && s_sim.polled + s_sim.seen >= WAIT_NS / 10u * 9u)
+        s_sim.refused = 1;
+    switch (s_sim.clock) {
+    case CLK_STOPS:
+        ns = s_sim.event ? WAIT_NS / 4u : s_sim.passed;
+        break;
+    case CLK_CRAWLS:
+        return base + s_sim.passed / 20u;    /* a tick a look */
+    case CLK_SWINGS_HIGH:
+    case CLK_SWINGS_LOW:
+        if (++s_sim.reads % 999u != 0)       /* twice at the same one, now and then */
+            s_sim.upper = !s_sim.upper;
+        ns = s_sim.upper ? swing : 0;
+        break;
+    case CLK_SET_BACK:
+        ns = swing + s_sim.passed - (s_sim.event ? WAIT_NS / 2u : 0);
+        break;
+    case CLK_PAUSE:
+        ns = s_sim.passed + (s_sim.event ? swing : 0);
+        break;
+    default:
+        ns = s_sim.passed;
+        break;
+    }
+    return base + ns * s_sim.mhz / 1000u;
+}
+
+static uint64_t sim_now(void) { return s_sim.value = sim_value(); }
+
+/* What the last reading tells is known now: only a later one tells more. */
+static void sim_told(void)
+{
+    if (s_sim.value > s_sim.high)
+        s_sim.high = s_sim.value;
+}
+
+static int sim_trusted(void)
+{
+    int asked = s_sim.idled || (s_sim.kind == TPM_T_TEST_COMMAND &&
+                                (s_sim.refuse == REF_BEFORE_DISPATCH || s_sim.polled >= WAIT_NS / 2u));
+    int swings = s_sim.clock == CLK_SWINGS_HIGH || s_sim.clock == CLK_SWINGS_LOW;
+    uint64_t told = s_sim.value > s_sim.high && !swings ? (s_sim.value - s_sim.high) * 1000u / s_sim.mhz : 0;
+    int trusted;
+
+    if (s_sim.refuse == REF_BEFORE_DISPATCH && asked)
+        s_sim.refused = 1;
+    trusted = !s_sim.refused;
+    if (s_sim.refuse == REF_AFTER_TRUST && asked)
+        s_sim.refused = 1;
+    if (trusted)
+        s_sim.seen += s_sim.idle < told ? s_sim.idle : told;
+    s_sim.idle = 0;
+    sim_told();
+    return trusted;
+}
+
+/* Asked while a wait is armed, after the reading that it begins at: time that
+ * passes here is of that wait. The other budget is armed second in a sequence,
+ * and first in a cleanup. */
+static uint64_t sim_rate(void)
+{
+    uint32_t other = s_sim.kind == TPM_T_TEST_SEQUENCE ? 2u : s_sim.kind == TPM_T_TEST_CLEANUP ? 1u : 0u;
+
+    sim_told();
+    s_sim.passed += WAIT_IDLE;
+    if (++s_sim.arms != other)
+        s_sim.idle += WAIT_IDLE;
+    return s_sim.refused ? 0 : s_sim.mhz * 1000000u;
+}
+
+static void sim_idle(void)
+{
+    /* So the refusal finds the check in a sequence, and the swap in a cleanup. */
+    s_sim.idled |= s_sim.kind != TPM_T_TEST_SEQUENCE || s_sim.asides;
+    s_sim.idle += WAIT_IDLE;
+    s_sim.passed += WAIT_IDLE;
+}
+
+/* 60% of the time asked for. */
+static void sim_aside(void)
+{
+    s_sim.asides = 1;
+    s_sim.passed += WAIT_NS / 5u * 3u;
+}
+
+static int sim_enough(void) { return s_sim.polled > 4ull * WAIT_NS; }
+
+static uint64_t rate_uneven(void) { return 2000000642u; }
+
+static void test_wait_survives_a_dead_tsc(void)
+{
+    static const struct tpm_t_test_clock uneven = { .rate = rate_uneven };
+    static const struct tpm_t_test_clock clock = { sim_now, sim_rate, sim_trusted, sim_idle, sim_aside, sim_enough };
+    const uint32_t cells = CLK_COUNT * REF_COUNT * TPM_T_TEST_KINDS;
+    uint32_t early = 0, late = 0, cell, clk, ref, kind;
+
+    /* The last ones: a command whose TSC is not refused, at rates that no poll divides. */
+    for (cell = 0; cell < cells + 2u * CLK_COUNT; cell++) {
+        uint64_t took, slack = WAIT_NS / 100u;    /* what a calibrated rate may be off */
+        uint32_t odd = cell < cells ? 0 : cell - cells, name;
+
+        clk = cell < cells ? cell / (REF_COUNT * TPM_T_TEST_KINDS) : odd % CLK_COUNT;
+        ref = cell < cells ? cell / TPM_T_TEST_KINDS % REF_COUNT : REF_NEVER;
+        kind = cell < cells ? cell % TPM_T_TEST_KINDS : TPM_T_TEST_COMMAND;
+        memset(&s_sim, 0, sizeof(s_sim));
+        s_sim.mhz = cell < cells ? 1000u : odd < CLK_COUNT ? 125u : 150u;
+        s_sim.clock = (int)clk;
+        s_sim.refuse = (int)ref;
+        s_sim.kind = (int)kind;
+        s_sim.refused = ref == REF_BEFORE_ARMING;
+        /* A swing turns at each reading; a cleanup begins at the second one. */
+        s_sim.upper = (clk == CLK_SWINGS_LOW) != (kind == TPM_T_TEST_CLEANUP);
+        tpm_t_test_wait(&clock, (int)kind, WAIT_MS);
+        took = s_sim.polled + s_sim.seen;
+        name = s_sim.mhz * 1000u + clk * 100u + ref * 10u + kind;
+        if (took + slack < (uint64_t)WAIT_NS * s_wait_error[clk].least / 100u && !early)
+            early = name;
+        if (took > (uint64_t)WAIT_NS * s_wait_error[clk].most / 100u + slack && !late)
+            late = name;
+    }
+    /* A cell that fails is its MHz, then its clock, moment and kind, a digit each. */
+    TEST_ASSERT_EQ(early, 0u, "no TPM wait ends before its least time");
+    TEST_ASSERT_EQ(late, 0u, "nor after its most");
+    TEST_ASSERT_EQ(tpm_t_test_ticks_per_ms(&uneven), 2000001u, "a rate of no whole kHz cuts no wait short");
+}
+
 void test_register_tpm_transport(void)
 {
     test_suite_register_cat("tpm: transport marshaling",
@@ -1025,6 +1185,7 @@ void test_register_tpm_transport(void)
         test_tpm2_submit_fake, TEST_CAT_SECURITY);
     test_suite_register_cat("tpm: GetRandom marshal + parse",
         test_tpm2_get_random, TEST_CAT_SECURITY);
+    test_suite_register_cat("tpm: a wait outlives no dead TSC", test_wait_survives_a_dead_tsc, TEST_CAT_SECURITY);
     test_suite_register_cat("tpm: PCR_Read marshal + parse",
         test_tpm2_pcr_read, TEST_CAT_SECURITY);
     test_suite_register_cat("tpm: RNG entropy collection (fake TIS)",

@@ -17,14 +17,18 @@ PASSING_PYTEST_STYLE = "def test_x(tmp_path):\n    assert tmp_path.exists()\n"
 PLAIN = 'def test_x():\n    assert True\n\n\nif __name__ == "__main__":\n    test_x()\n'
 
 
-def _suite(files, path=None, env_extra=None):
+def _suite(files, path=None, env_extra=None, load=0.0):
+    """Run the suite over FILES at a stated host LOAD, written into its copy: no variable can claim a load."""
     with tempfile.TemporaryDirectory() as d:
         tests = pathlib.Path(d) / "a/b/c"
         tests.mkdir(parents=True)
         (pathlib.Path(d) / "build").mkdir()
         (pathlib.Path(d) / "build/todo-cache.json").write_text("{}")  # skip the cache precondition
         shutil.copy(HERE / "run-all.sh", tests / "run-all.sh")
-        shutil.copy(HERE / "run_all.py", tests / "run_all.py")
+        shutil.copy(HERE.parents[1] / "clean_tmp.py", tests.parents[1] / "clean_tmp.py")
+        source = (HERE / "run_all.py").read_text()
+        assert source.count("os.getloadavg()[0]") == 1
+        (tests / "run_all.py").write_text(source.replace("os.getloadavg()[0]", str(float(load))))
         for name, body in files.items():
             (tests / name).write_text(body)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -138,6 +142,53 @@ def test_parallel_jobs_overlap_and_respect_bound():
         assert peak_s == 1, f"expected serial peak concurrency 1, got {peak_s}"
 
 
+def test_an_overloaded_host_gives_a_failed_file_one_more_run_and_says_so():
+    """2026-12-20: three pushes in a row were refused, each by another timing check, at loads of 19 to 41 on 6 CPUs."""
+    with tempfile.TemporaryDirectory() as d:
+        seen = pathlib.Path(d) / "seen"
+        once = ("import pathlib, sys\n"
+                f"p = pathlib.Path({str(seen)!r})\n"
+                "n = len(p.read_text()) if p.exists() else 0\n"
+                "p.write_text('x' * (n + 1))\n"
+                "print('LATE_BY_40_MS')\n"
+                "sys.exit(0 if n else 1)\n")
+        always = once.replace("sys.exit(0 if n else 1)", "sys.exit(1)")
+        busy = 100000
+
+        done = _suite({"test_a.py": once, "test_b.py": PLAIN}, load=busy)
+        assert done.returncode == 0 and "== 2 passed, 0 failed ==" in done.stdout, done.stdout
+        assert "RERUN test_a.py" in done.stdout and "LATE_BY_40_MS" in done.stdout, done.stdout
+        assert len(seen.read_text()) == 2
+
+        seen.unlink()                                     # a real defect fails both runs, and only two are made
+        done = _suite({"test_a.py": always}, load=busy)
+        assert done.returncode != 0 and "FAIL test_a.py" in done.stdout and "failed again" in done.stdout, done.stdout
+        assert len(seen.read_text()) == 2
+
+        seen.unlink()                                     # a host that is not overloaded: the first answer stands
+        done = _suite({"test_a.py": once})
+        assert done.returncode != 0 and "RERUN" not in done.stdout and len(seen.read_text()) == 1, done.stdout
+
+        broken = {f"test_{i}.py": "raise SystemExit(1)\n" for i in range(4)}   # many at once is no timing check
+        done = _suite(broken, load=busy)
+        assert done.returncode != 0 and "RERUN" not in done.stdout, done.stdout
+
+
+def test_a_file_that_timed_out_is_not_run_again():
+    done = _suite({"test_a.py": "import time\ntime.sleep(30)\n"}, env_extra={"RUN_ALL_TIMEOUT": "1"}, load=100000)
+    assert done.returncode != 0 and "RERUN" not in done.stdout and "timed out after" in done.stdout, done.stdout
+
+
+def test_refusal_a_file_that_leaves_a_folder_fails_and_nothing_stays():
+    """/tmp held 122 GB in 140,000 entries on 2026-12-24, most of it left by tests."""
+    leaves = 'import tempfile\n\n\ndef test_x():\n    tempfile.mkdtemp(prefix="left-")\n'
+    with tempfile.TemporaryDirectory() as tmp:
+        done = _suite({"test_a.py": leaves, "test_b.py": PLAIN}, env_extra={"TMPDIR": tmp})
+        assert done.returncode != 0 and "FAIL test_a.py" in done.stdout, done.stdout
+        assert "left 1 in its temporary folder: left-" in done.stdout and "ok   test_b.py" in done.stdout, done.stdout
+        assert list(pathlib.Path(tmp).iterdir()) == []
+
+
 def test_empty_inventory_fails():
     done = _suite({})
     assert done.returncode != 0, done.stdout + done.stderr
@@ -194,6 +245,7 @@ def test_cancel_sigterm_escalates_past_term_ignoring_test_promptly():
         (pathlib.Path(d) / "build").mkdir()
         (pathlib.Path(d) / "build/todo-cache.json").write_text("{}")
         shutil.copy(HERE / "run-all.sh", tests / "run-all.sh")
+        shutil.copy(HERE.parents[1] / "clean_tmp.py", tests.parents[1] / "clean_tmp.py")
         shutil.copy(HERE / "run_all.py", tests / "run_all.py")
         ready = pathlib.Path(d) / "ready"
         (tests / "test_ignore_term.py").write_text(
@@ -254,6 +306,7 @@ def test_cancel_kills_a_fixture_that_left_the_test_process_group():
         (pathlib.Path(d) / "build").mkdir()
         (pathlib.Path(d) / "build/todo-cache.json").write_text("{}")
         shutil.copy(HERE / "run-all.sh", tests / "run-all.sh")
+        shutil.copy(HERE.parents[1] / "clean_tmp.py", tests.parents[1] / "clean_tmp.py")
         shutil.copy(HERE / "run_all.py", tests / "run_all.py")
         ready = pathlib.Path(d) / "fixture.pid"
         (tests / "test_detached.py").write_text(
@@ -304,6 +357,7 @@ def test_an_outer_timeout_stops_an_inner_runners_detached_fixture():
         (pathlib.Path(d) / "inner/build").mkdir()
         (pathlib.Path(d) / "inner/build/todo-cache.json").write_text("{}")
         shutil.copy(HERE / "run-all.sh", inner / "run-all.sh")
+        shutil.copy(HERE.parents[1] / "clean_tmp.py", inner.parents[1] / "clean_tmp.py")
         shutil.copy(HERE / "run_all.py", inner / "run_all.py")
         ready = pathlib.Path(d) / "fixture.pid"
         (inner / "test_detached.py").write_text(
@@ -397,13 +451,32 @@ def test_a_file_longer_than_the_timeout_runs_in_batches_that_each_fit():
     batches of RUN_ALL_CHUNK tests, each under its own timeout, and the counts are summed.
     """
     slow = "import time\n\n\n" + "".join(
-        f"def test_{n}(tmp_path):\n    time.sleep(3)\n\n\n" for n in "abc")
-    done = _suite({"test_slow.py": slow}, env_extra={"RUN_ALL_TIMEOUT": "6", "RUN_ALL_CHUNK": "1"})
+        f"def test_{n}(tmp_path):\n    time.sleep(7)\n\n\n" for n in "abc")
+    # Together over the timeout, each far under it: a batch's own start took 3 s on a loaded host (2026-12-22).
+    done = _suite({"test_slow.py": slow}, env_extra={"RUN_ALL_TIMEOUT": "20", "RUN_ALL_CHUNK": "1"})
     assert done.returncode == 0, done.stdout
     assert "ok   test_slow.py (pytest: 3 passed)" in done.stdout, done.stdout
     hang = "import time\n\n\ndef test_a(tmp_path):\n    time.sleep(30)\n\n\ndef test_b(tmp_path):\n    pass\n"
     done = _suite({"test_hang.py": hang}, env_extra={"RUN_ALL_TIMEOUT": "3", "RUN_ALL_CHUNK": "1"})
     assert done.returncode != 0 and "timed out after 3.0s" in done.stdout, done.stdout
+
+
+def test_one_files_batches_run_side_by_side_and_progress_is_printed():
+    """Two batches of one file meet: each waits for the other's mark, which batches run in a row never see.
+
+    On 2026-12-23 one file of 224 tests ran its nine batches in a row for over 40 minutes, and a push was stopped at its
+    60-minute limit with no test failing and no line saying where it was.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        meet = "".join(
+            f"def test_{me}(tmp_path):\n    (M / '{me}').touch()\n    end = time.monotonic() + 40\n"
+            f"    while not (M / '{other}').exists():\n        assert time.monotonic() < end, 'ran alone'\n"
+            "        time.sleep(0.05)\n\n\n" for me, other in ("ab", "ba"))
+        body = f"import pathlib\nimport time\nM = pathlib.Path({d!r})\n\n\n" + meet
+        done = _suite({"test_meet.py": body}, env_extra={"RUN_ALL_CHUNK": "1", "RUN_ALL_JOBS": "2"})
+    assert done.returncode == 0, done.stdout
+    assert "ok   test_meet.py (pytest: 2 passed)" in done.stdout, done.stdout
+    assert "[1/1]" in done.stdout + (done.stderr or ""), done.stderr
 
 
 def test_a_failing_batch_does_not_stop_the_later_batches():

@@ -43,7 +43,7 @@ title: "TODO-26 -- Power Management (S-States, D-States, Thermal & Idle)"
 - → XREF: `TODO-08-time-filetime-management.md §14` -- S3/S4 resume path must call `ke_suspend_bias_update()` to adjust `InterruptTimeBias` by the sleep duration; §14 = Suspend/Hibernate Time Bias Tracking
 - → XREF: `TODO-01-kernel-init-sequencing.md §3` -- S4 resume check runs early in Phase 1; must distinguish cold boot from hibernate resume via hibernation signature
 - → XREF: `04-drivers-hardware/TODO-05-kernel-module-system.md §3` -- driver model HAL vtables required for USB xHCI to register power callbacks; xHCI D3cold->D0 handled via callback registered in §9
-- → XREF: `05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md §1` -- IXFS WAL journal (`ixfs_journal_begin`/`commit`/`abort`) must be verified (§1 Subsystem Verification) before S4 journal-flush dependency is safe; storage driver must reach D0 before journal replay on resume
+- → XREF: `05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md §1` -- IXFS WAL journal (`ixfs_journal_begin`/`commit`/`abort`) must be built (§1 Crash Safety) before S4 journal-flush dependency is safe; storage driver must reach D0 before journal replay on resume
 - → XREF: `TODO-12-native-api-ssdt.md §4` -- SSDT indices 0x00D7 (NtShutdownSystem) and 0x0140--0x0145 (NtSetSystemPowerState, NtInitiatePowerAction, NtPowerInformation, NtGetDevicePowerState, NtSetThreadExecutionState, NtRequestWakeupLatency) reserved for this TODO; TODO-12 §22 wires power syscalls into the SSDT
 - → XREF: `01-boot-platform/TODO-11-interrupt-timer-arch.md §7` -- LAPIC timer recalibration required after HWP/CPPC frequency changes (§15 CPU frequency scaling)
 - → XREF: `04-drivers-hardware/TODO-03-acpi-power-management.md §6` -- ACPICA-based `_PSS` P-state parsing; §15 here owns the kernel-core governor framework that consumes it
@@ -748,6 +748,8 @@ Windows 11's fast startup hibernates only the kernel session (no user processes)
 
 ## 12. Runtime Device Idle Management
 
+**Release:** 1
+
 Per-device runtime idle management -- equivalent to Windows PoFx (Power Management Framework) component-level idle and Linux runtime PM (`pm_runtime_get`/`pm_runtime_put`). Devices autonomously enter low-power states when idle without requiring full system sleep.
 - [ ] `pm_runtime_register(dev, ops, idle_timeout_ms)` -- register a device for runtime PM:
   ```c
@@ -805,6 +807,8 @@ Per-device runtime idle management -- equivalent to Windows PoFx (Power Manageme
 
 ## 13. Power Request Tracking & Wake Source Management
 
+**Release:** 1
+
 Track which applications and drivers are preventing system idle sleep, and provide a complete wake source registry for diagnostics.
 - [ ] `pm_power_request_t` -- tracks active power requests:
   ```c
@@ -847,6 +851,8 @@ Track which applications and drivers are preventing system idle sleep, and provi
 
 ## 14. ACPI Thermal Zone Management
 
+**Release:** 1
+
 Implement the OSPM thermal policy engine per ACPI spec chapter 11. This is the kernel-core framework that processes thermal zones from ACPI namespace (`_TZ`), evaluates temperature (`_TMP`), and enforces passive cooling (CPU throttle) and active cooling (fan control) based on trip points.
 
 > [!IMPORTANT]
@@ -885,6 +891,7 @@ Implement the OSPM thermal policy engine per ACPI spec chapter 11. This is the k
 - [ ] Thermal throttling above `_PSV`: raise one caution toast (`docs/design/shell.md#toast-notifications`) and set the battery glyph tooltip of the system cluster; no separate tray icon
 - [ ] `powercfg /energy` includes thermal zone status in energy report
 - [ ] Boot log: `[THERMAL] Zone %s: _CRT=%u C, _HOT=%u C, _PSV=%u C, _AC0=%u C, polling=%u ms`
+- [ ] A zone above `_PSV` asks the machine level to step down, and takes it back when it cools (-> XREF: `10-platform-services/TODO-14` §4)
 - [ ] Commit: `"kernel/pm: ACPI thermal zones -- _TMP/_CRT/_HOT/_PSV/_ACx, passive/active cooling"`
 
 **Test checkpoint:** `thermal_zone_get_crt()` returns value > 0 (or skip if no zone). `_TMP` reads plausible temperature (20--100 C). Passive cooling triggers `cpufreq_set_max_pstate()`. Fan hysteresis prevents rapid on/off. Registry `Zone<N>\Temperature` updated. Test on: QEMU TCG (with ACPI thermal zone in DSDT).
@@ -892,6 +899,8 @@ Implement the OSPM thermal policy engine per ACPI spec chapter 11. This is the k
 ---
 
 ## 15. CPU Frequency Scaling Governor Framework
+
+**Release:** 1
 
 Kernel-core governor framework that sits between the scheduler's load metrics and the ACPI/HWP/CPPC frequency control hardware. This is the kernel-core responsibility -- the ACPI `_PSS` parsing lives in D04T03§6; the scheduler's `cpufreq_register_driver()` vtable lives in D03T06§9.
 
@@ -949,6 +958,8 @@ Kernel-core governor framework that sits between the scheduler's load metrics an
 
 ## 16. CPU Idle Governor Framework
 
+**Release:** 1
+
 Kernel-core idle governor that selects the optimal C-state based on predicted idle duration and latency constraints. The C-state hardware interface (`_CST`, `MWAIT`) is owned by D04T03§8; this section owns the idle prediction and selection policy.
 
 > [!IMPORTANT]
@@ -986,6 +997,8 @@ Kernel-core idle governor that selects the optimal C-state based on predicted id
 
 ## 17. Driver Power Query & Veto (IRP_MN_QUERY_POWER)
 
+**Release:** 1
+
 Before changing system or device power state, query all affected drivers and allow them to veto the transition. Windows uses `IRP_MN_QUERY_POWER`; Linux uses `prepare()` callbacks. Without this, a driver with in-flight DMA or unsaved state can lose data during sleep.
 - [ ] `pm_query_power_state(target_state)` -- called before `pm_notify_sleep()` (§9):
   1. Iterate all registered power callbacks in reverse priority order
@@ -1010,6 +1023,8 @@ Before changing system or device power state, query all affected drivers and all
 ---
 
 ## 18. Power Plan UI & `powercfg`
+
+**Release:** 1
 
 **Design:** [`shell.md#settings-and-control-panel-frame`](../../docs/design/shell.md#settings-and-control-panel-frame), [`controls.md#cards-and-settings-rows`](../../docs/design/controls.md#cards-and-settings-rows)
 - [ ] Stored under `HKLM\SYSTEM\PowerPlans\{GUID}\`:
@@ -1056,6 +1071,7 @@ Before changing system or device power state, query all affected drivers and all
 - [ ] Energy Saver state feeds quick settings and the system cluster; no separate tray icon
   - The Energy saver tile of quick settings (`08-graphics-ui/TODO-09 §8`) shows it on
   - The battery glyph tooltip of the system cluster (`08-graphics-ui/TODO-11 §4`) gives the reason ("Battery below 20%" or "Adaptive -- light workload")
+- [ ] Energy Saver on battery asks the machine level to step down, and takes it back when it ends (-> XREF: `10-platform-services/TODO-14` §4)
 - [ ] Commit: `"kernel/pm: powercfg shell command, power plan Registry schema, Energy Saver, Power Options UI"`
 
 **Test checkpoint:** `pm_apply_plan(GUID_BALANCED)` reads Registry values. `powercfg /list` shows 3 default plans. `powercfg /setactive` switches governor. Energy Saver auto-enables at low charge. `powercfg /availablesleepstates` lists supported S-states. Test on: QEMU TCG.
@@ -1063,6 +1079,8 @@ Before changing system or device power state, query all affected drivers and all
 ---
 
 ## 19. Energy-Aware Scheduling Integration
+
+**Release:** later
 
 On heterogeneous CPU topologies (Intel Alder Lake+ P/E-cores, future ARM big.LITTLE), the scheduler should place tasks on the most energy-efficient core that can meet the task's performance requirements. This is Impossible OS's competitive edge -- integrating power and scheduling into a single decision loop rather than layering them separately.
 
@@ -1099,6 +1117,8 @@ On heterogeneous CPU topologies (Intel Alder Lake+ P/E-cores, future ARM big.LIT
 
 ## 20. Power Syscalls Wired to SSDT
 
+**Release:** 1
+
 Register all power management NtXxx entry points in the SSDT so user-mode code can invoke them via `syscall`. See TODO-12-native-api-ssdt.md §4 (SSDT layout) and §22 (power syscalls).
 
 - [ ] `NtShutdownSystem(Action)` -> SSDT 0x00D7: call `pm_shutdown()` / `pm_reboot()` based on action; requires `SeShutdownPrivilege`
@@ -1118,6 +1138,8 @@ Register all power management NtXxx entry points in the SSDT so user-mode code c
 
 ## 21. Linux `/sys/power` Suspend Variant Parity
 
+**Release:** later
+
 Linux exposes system suspend through `/sys/power/state` plus `/sys/power/mem_sleep` (`s2idle`, `shallow`, `deep`) and hibernation mode through `/sys/power/disk`. Windows 11 documents S0 low-power idle (Modern Standby) separately from ACPI S1 through S3. This section is the **policy and diagnostics parity** layer so developers know how Impossible OS maps those models onto ACPI and our §2/§3/§10 paths.
 
 - [ ] Author `docs/kernel/pm-linux-sysfs-parity.md` (or equivalent under `todo/02-kernel-core/` if docs tree is not ready): table columns `Linux interface`, `Typical ACPI mapping`, `Impossible OS owner (TODO-26 §N)`, `Notes` (include default `mem_sleep_default=s2idle` vs `deep` firmware behavior)
@@ -1134,6 +1156,8 @@ Linux exposes system suspend through `/sys/power/state` plus `/sys/power/mem_sle
 ---
 
 ## 22. User-Interaction-Aware QoS Throttling
+
+**Release:** later
 
 > **Spawned-by:** §16 (review)
 > **User impact:** without this, background-idle machine time (compiles, benchmarks, servers) gets throttled by any HID-idle heuristic that is not scoped to the foreground app; with the wrong model, an unattended workload loses performance for no reason. Windows 11 25H2 ships this as a per-process QoS demotion, not a global cap, and Impossible OS needs the same scoping to be correct.
@@ -1154,6 +1178,8 @@ Windows 11 25H2 lowers the FOREGROUND application's QoS to Medium after a period
 ---
 
 ## 23. PCIe ASPM and L1 Substates
+
+**Release:** later
 
 > **Spawned-by:** §12 (review)
 > **User impact:** without link-level PCIe power management, every PCIe endpoint (NVMe, Wi-Fi, most modern devices) keeps its link at full power even when the device itself reaches D3/APST/ALPM -- the device-level work in §12 caps out well short of the idle power Win11 and Linux both reach, and NVMe's own APST guidance assumes L1 substates are available underneath it.
@@ -1176,6 +1202,8 @@ Codex gap-audit finding (2026-09-03): §12 covers device D-states, USB LPM, NVMe
 ---
 
 ## 24. ACPI General-Purpose Event (GPE) Blocks
+
+**Release:** 1
 
 > **Spawned-by:** §1 (review)
 > **User impact:** On real hardware most of what raises the SCI is a GPE, not one of the PM1 fixed events §1 services. Every GPE-raised SCI is therefore never acknowledged, and because the line is level-triggered it stays asserted: on the IOAPIC path `irq_shared_dispatch_wrapper` quarantines and permanently masks the GSI after `IRQ_STORM_ALLNONE_LIMIT` (1000) consecutive all-NONE dispatches (`src/kernel/irq.c:92`, `:511-513`), so the power button, lid switch and every EC event die for the rest of that boot; on a PIC-only machine there is no storm protection at the IDT layer at all and the CPU livelocks. QEMU/OVMF raise no GPEs, so none of this is visible under emulation.
@@ -1228,6 +1256,8 @@ Codex gap-audit finding (2026-09-03): §12 covers device D-states, USB LPM, NVMe
 ---
 
 ## 25. Per-CPU Idle-Time Accounting via `NtQuerySystemInformation`
+
+**Release:** later
 
 > **Spawned-by:** §2 (split)
 
@@ -1300,6 +1330,8 @@ The resumable, generation-tagged barrier that every system-sleep transition is b
 ---
 
 ## 27. Rendezvous Safety Residue: Test Seam and the Retract-Side Window
+
+**Release:** later
 
 > **Spawned-by:** §26 (review)
 > **User impact:** a machine that hangs or drops interrupts when it is put to sleep, with nothing in the test suite that would have caught it. Four safety paths in the barrier §26 shipped are MUTATION SURVIVORS -- deleting the fail-closed release, the handler's `lapic_eoi()`, the split-snapshot re-read, or the admission refusal leaves the whole suite green -- and separately a CPU retracting through the panic path can be omitted from a snapshot while it is still executing, which is the one remaining way `smp_rendezvous_begin()` can report a stopped world that is not stopped.
@@ -1376,6 +1408,8 @@ Both residues are §26's own surface, filed here rather than parked into §26 be
 ---
 
 ## 29. Composite Battery State Model, Power Policy, and Registry Publication
+
+**Release:** 1
 
 > **Spawned-by:** §6 (split)
 
@@ -1491,6 +1525,8 @@ Wake-on-approach and lock-on-leave. This is presence-sensing HARDWARE, and delib
 
 ## 33. PM Device Registry (`pm_device_t`, `pm_register_device`)
 
+**Release:** later
+
 > **Spawned-by:** §8 (split)
 
 The per-device power-state record and the registry every later power path walks. Split out of §8 because it is a kernel-core data structure with its own lifetime and locking questions, not part of the PCI config-space state machine: §12 uses it for runtime idle, and §23 hangs ASPM policy off it. §8 lands first so a registered device has a real D-state to record.
@@ -1537,6 +1573,8 @@ The per-device power-state record and the registry every later power path walks.
 
 ## 34. PCI D3cold via ACPI `_PS0`/`_PS3` Platform Methods
 
+**Release:** later
+
 > **Spawned-by:** §8 (split)
 
 D3cold removes VCC from the device, so it is not a PMCSR write at all: it is an ACPI control method the platform evaluates. Split out of §8 for exactly that reason -- §8 needs nothing but config space, this needs AML method evaluation, and merging them would have held the shippable half behind the blocked half.
@@ -1558,6 +1596,8 @@ D3cold removes VCC from the device, so it is not a PMCSR write at all: it is an 
 
 ## 35. Directed Power (DFx) and DRIPS Residency Accounting
 
+**Release:** later
+
 > **Spawned-by:** §10 (split)
 
 - [ ] Directed PoFx (DFx, PoFx v3): the power manager *directs* entire device stacks to enter low-power during Modern Standby idle when no activator-brokered activity; unlike runtime PM where the device self-idles, DFx is top-down OS-directed
@@ -1575,6 +1615,8 @@ D3cold removes VCC from the device, so it is not a PMCSR write at all: it is an 
 ---
 
 ## 36. NIC Wake Offloads for Connected Standby (ARP/NS/WoL/Patterns)
+
+**Release:** later
 
 > **Spawned-by:** §10 (split)
 
@@ -1677,6 +1719,8 @@ The tree already HAS the right primitive: `acpi_table_valid()` (§1) checks sign
 
 ## 39. ACPI Root-Pointer Integrity and Validator Unification
 
+**Release:** 1
+
 > **Spawned-by:** §38 (review)
 > **User impact:** The RSDP is the root of the whole table chain and is the ONE firmware pointer §38 did not reach. On a machine whose firmware publishes a corrupt RSDP, the kernel checksums 20 bytes at a loader-supplied address nothing proved readable, then dereferences a 64-bit `xsdt_addr` that sits 12 bytes PAST the region that checksum covers -- so every extent guard §38 added downstream is anchored to an unverified pointer. Separately, a machine whose XSDT length is not an exact multiple of 8 gets its tables from boot discovery but NOT from the enumerator, silently losing the watchdog (WDAT), the EC (ECDT) and TPM2 with no diagnostic.
 
@@ -1707,6 +1751,8 @@ Filed by the §38 post-ship kernel quality audit. §38 hardened everything reach
 ---
 
 ## 40. Display Backlight Control (Brightness)
+
+**Release:** 1
 
 > **Spawned-by:** root
 

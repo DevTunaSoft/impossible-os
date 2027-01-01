@@ -16,12 +16,16 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import clean_tmp  # noqa: E402
+clean_tmp.own()   # a compiler stopped at its deadline leaves its files: they go when this process ends
 _spec = importlib.util.spec_from_file_location("brand_contract", ROOT / "scripts" / "brand_contract.py")
 bc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bc)
@@ -1456,6 +1460,10 @@ class ContractGeneration(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
         self.assertEqual(self.gate("--staged")[0], 1)                          # stale contract staged
 
+    def test_the_hang_limit_leaves_room_for_a_busy_host(self):
+        # 7 s of processor time on a host that gives this process one part in thirty.
+        self.assertGreaterEqual(bc._COMPILE_DEADLINE_S, 7 * 30)
+
     def test_the_cursor_install_follows_the_guest_directory_variable(self):
         build = self.tmp / "build"
         def make(*extra):
@@ -2129,7 +2137,11 @@ class SubreaperShimReaper(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Tracked .claude agent file MUST be mirrored; embedded .claude/worktrees MUST be skipped.
+            # Tracked .claude agent file MUST be mirrored; embedded .claude/worktrees MUST be skipped,
+            # and so must untracked session state, which grows without end.
+            for state in (".claude/state", ".remember", ".cache"):
+                (root / state).mkdir(parents=True)
+                (root / state / "session.json").write_text("{}")
             (root / ".claude/agents").mkdir(parents=True)
             (root / ".claude/agents/checks-runner.md").write_text("# ok\n")
             (root / ".claude/worktrees/w1/build").mkdir(parents=True)
@@ -2149,6 +2161,8 @@ class SubreaperShimReaper(unittest.TestCase):
             bc._mirror_tree(root, dst, {"include/build_info.h"}, prune_dir=work2)
             self.assertTrue((dst / ".claude/agents/checks-runner.md").is_symlink())
             self.assertFalse((dst / ".claude/worktrees").exists())
+            for state in (".claude/state", ".remember", ".cache"):
+                self.assertFalse((dst / state).exists(), state)
             self.assertFalse((dst / "tmp/brand-contract-ext-worker1").exists())
             self.assertFalse((dst / "tmp/brand-contract-ext-worker2").exists())
             self.assertTrue((dst / "include/brand-contract-ext-common/options.h").is_symlink())

@@ -16,6 +16,8 @@ title: "TODO-12 -- Native API Layer (Nt/Zw)"
 > [!IMPORTANT]
 > **Current state:** `syscall.c` dispatches via `INT 0x80` with Linux-style `SYS_WRITE=1`, `SYS_READ=2`, … `SYS_MUNMAP=38`. Return value is a plain `int64_t`. No `NTSTATUS`, no `NtXxx`/`ZwXxx` entry points, no `SYSCALL`/`SYSRET` MSR setup, no SSDT. The existing 22 syscalls are the migration starting point; none are deleted here.
 
+> **Moved numbers:** 38 (its items are in section 36)
+
 ## Inputs
 
 - [`include/kernel/sched/syscall.h`](../../include/kernel/sched/syscall.h)
@@ -98,9 +100,8 @@ title: "TODO-12 -- Native API Layer (Nt/Zw)"
 | 💎  |  33   | Legacy `SYS_*` number allocation across roadmaps                                                                           | §4                                      |  [ ]   |
 | 💎  |  34   | Per-service SSDT argument counts                                                                                           | §4                                      |  [x]   |
 | 💎  |  35   | Review follow-up: Native signatures of the file services                                                                   | §34                                     |  [x]   |
-| 💎  |  36   | Review follow-up: NT service options accepted and ignored                                                                  | §34                                     |  [ ]   |
+| 💎  |  36   | Review follow-up: NT service options, ALPC waits and timers                                                                | §34                                     |  [ ]   |
 | 💎  |  37   | Review follow-up: Thread lifetime                                                                                          | §34                                     |  [ ]   |
-| 💎  |  38   | Review follow-up: ALPC waits and timer expiry                                                                              | §34                                     |  [ ]   |
 | 💎  |  39   | Review follow-up: Costs of a native call and ring-3 checks                                                                 | §34                                     |  [ ]   |
 | 💎  |  40   | Review follow-up: Costs of a registry query                                                                                | §34                                     |  [ ]   |
 | 💎  |  41   | Review follow-up: Native signatures of thread and process creation                                                         | §35                                     |  [ ]   |
@@ -109,12 +110,13 @@ title: "TODO-12 -- Native API Layer (Nt/Zw)"
 | 💎  |  44   | Review follow-up 3: Native signatures of the file services                                                                 | §43, 05-storage-filesystems/TODO-04 §17 |  [x]   |
 | 💎  |  45   | FAT32 chain trust: one repair rule and checked successors                                                                  | §44                                     |  [ ]   |
 | 💎  |  46   | FAT32 write-path performance: growth, gaps and first clusters                                                              | §45                                     |  [ ]   |
-| 💎  |  47   | Review follow-up 4: Native signatures of the file services -- 6 left when its review chain stopped                         | §44                                     |  [ ]   |
+| 💎  |  47   | Review follow-up 4: Native signatures of the file services -- 6 left when its review chain stopped                         | §44                                     |  [x]   |
 | 💎  |  48   | File names in every script through the native calls                                                                        | 05-storage-filesystems/TODO-04 §25      |  [x]   |
 | 💎  |  49   | Volume facts from the volume: serial, sizes and file system name                                                           | §48                                     |  [x]   |
 | 💎  |  50   | Native file paths the Windows way: NtDeleteFile and handle-relative names                                                  | §48                                     |  [ ]   |
 | 💎  |  51   | Review follow-up: Volume facts from the volume: serial, sizes and file system name -- 3 left when its review chain stopped | §49                                     |  [x]   |
 | 💎  |  52   | Review follow-up: The mount check trusts one read, and power off waits for a running hive save                             | §51                                     |  [x]   |
+| 💎  |  53   | Review follow-up 5: Native signatures of the file services -- 3 left when its review chain stopped                         | §47                                     |  [ ]   |
 
 > 💎 = parity -- Windows NT and Linux both have equivalents for these categories.
 > ⭐ = exclusive -- the ZwXxx privilege layer, the audit hook, SSDT integrity protection, and the IOSB/LastError unified path go beyond what Linux offers.
@@ -256,6 +258,9 @@ Replace `INT 0x80` with the x86-64 `SYSCALL`/`SYSRET` instruction pair. On `SYSC
 ---
 
 ## 3. INT 0x2E Compatibility Path
+
+**Release:** later
+
 Windows NT's original software-interrupt syscall vector. Required for early ntdll and any code that does not use `SYSCALL`.
 
 - [x] IDT vector 0x2E set to DPL=3 (type_attr 0xEE) in `idt.c` -- user-mode `int 0x2E` works
@@ -365,6 +370,9 @@ Rename / wrap the existing 22 `SYS_*` implementations to their `NtXxx` equivalen
 ---
 
 ## 6. NtCreateFile / NtOpenFile / NtClose / NtReadFile / NtWriteFile
+
+**Release:** 1
+
 Core file I/O entry points routed through the Object Manager (→ XREF TODO-05).
 
 - [x] `NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, CreateDisposition, CreateOptions, EaBuffer, EaLength)`:
@@ -408,6 +416,9 @@ Core file I/O entry points routed through the Object Manager (→ XREF TODO-05).
 ---
 
 ## 7. NtCreateProcess / NtCreateThread / Process-Thread Lifecycle
+
+**Release:** 1
+
 Process and thread creation, suspension, termination, and thread context access through the Ob-managed process model (→ XREF TODO-05 §2).
 
 - [x] `NtCreateProcess(0x0030)`: wraps task_create + ob_handle_table_inherit; returns HANDLE
@@ -529,6 +540,9 @@ Synchronisation objects through Ob-managed named types (→ XREF TODO-05 §6). I
 ---
 
 ## 9. Virtual Memory (Alloc, Free, Protect, Lock, Cross-Process)
+
+**Release:** 1
+
 Virtual memory management entry points -- covers the full NT virtual memory API surface.
 
 The pages behind them became each process's own in -> XREF: `02-kernel-core/TODO-33-higher-half-kernel-relocation.md §23`.
@@ -565,6 +579,9 @@ The pages behind them became each process's own in -> XREF: `02-kernel-core/TODO
 ---
 
 ## 10. NtQuerySystemInformation / NtQueryInformationProcess
+
+**Release:** 1
+
 Provides OS version, process list, performance counters, and detailed process info to ntdll and user-mode tools.
 
 - [/] `NtQuerySystemInformation(SystemInformationClass, SystemInformation, Length, ReturnLength)`:
@@ -711,7 +728,7 @@ Extended file operations: metadata queries, attribute modification, device I/O c
 > - Test gap: security-path negative tests need a live VFS file-handle fixture; registration checks cover all handlers.
 > **Verified:** 2026-07-02 | commit `24c110fb` | 16/16 items | build OK | abi 426/426 PASS
 > **Accepted:** [Critical] IOCP `idx+0x10000` pseudo-handles are globally guessable (cross-task inject/drain), no per-process OB isolation -> XREF: 02-kernel-core/TODO-05 §9 (item: "Migrate IO completion ports to OB handles" at line 372)
-> **Accepted:** [M] IXFS silently truncates names > 252 bytes on rename/create, so a 252-259 char op resolves to a different entry -> XREF: 05-storage-filesystems/TODO-06 §1 (item: "Reject over-length names" at line 91)
+> **Accepted:** [M] IXFS silently truncates names > 252 bytes on rename/create, so a 252-259 char op resolves to a different entry -> XREF: 05-storage-filesystems/TODO-06 §12 (item: "Reject over-length names" at line 297)
 > **Quality reviewed:** 2026-07-02 | Codex 8x (adversarial x2, consistency x2, perf x2, re-adversarial x2) | 4H+4M fixed, 1Crit+1M accepted-XREF | scope: kernel-code-quality
 
 ---
@@ -756,6 +773,8 @@ Extended file operations: metadata queries, attribute modification, device I/O c
 
 ## 15. Registry Syscalls (Advanced)
 
+**Release:** 1
+
 > [!NOTE]
 > Persistence, notification, and hive management operations. Depends on §14 (core CRUD) and TODO-14 hive infrastructure.
 
@@ -781,13 +800,15 @@ Extended file operations: metadata queries, attribute modification, device I/O c
 > **Verified:** 2026-07-02 | commit `422113c1` | 6/8 items | build OK | abi 426/426 PASS
 > **Notes:** Reopened 2026-11-07, was Deferred: [Critical] NtUnloadKey unloads any resolved subkey with no loaded-hive provenance check (can destroy \Registry\Machine\SYSTEM)
 > **Notes:** Reopened 2026-11-07, was Deferred: [M] NtNotifyChangeKey returns STATUS_NOT_IMPLEMENTED (§3 shipped the watcher engine; the syscall wiring is §4) -> XREF: 02-kernel-core/TODO-14 §4 (item: "NtNotifyChangeKey" at line 297)
-> **Accepted:** [H] hive_load apply pass mutates the live tree with no rollback (validate-before-apply added by §8, but partial mutations still possible on apply-fail/race) -> XREF: 02-kernel-core/TODO-14 §14 (item: "reload transactionality" at the §14 checklist)
+> **Accepted:** [H] hive_load apply pass mutates the live tree with no rollback (closed 2026-12-19: a load counts its room in the hold that fills the tree) -> XREF: 02-kernel-core/TODO-14 §14 (item: "A hive load is one hold from looking up its path to its last value")
 > **Quality reviewed:** 2026-07-02 | Codex 3x (adversarial, consistency, perf) | 0 fixed, 1Crit+1M deferred, 2H+1M accepted-XREF | scope: kernel-code-quality
 
 
 ---
 
 ## 16. Token Open, Query, and Adjust Syscalls
+
+**Release:** 1
 
 > [!NOTE]
 > Token implementation exists in `src/kernel/security/token.c` (→ XREF TODO-15 §7). This section wires the "operate on an existing token" surface (open, query, set, adjust) plus `NtAllocateLocallyUniqueId` into the SSDT. Token creation/derivation and SRM access check are in §29.
@@ -821,6 +842,9 @@ Extended file operations: metadata queries, attribute modification, device I/O c
 ---
 
 ## 17. Directory and Symbolic Link Object Syscalls
+
+**Release:** 1
+
 Namespace manipulation -- create, open, and query Ob directory objects and symbolic links from user mode.
 
 - [x] `NtCreateDirectoryObject(DirectoryHandle, DesiredAccess, ObjectAttributes)` → SSDT 0x0120 (nt_namespace.c -- ob_ns_create_directory + ObInsertObject + ObpAllocateHandle; rejects duplicate via ObLookupObjectByName)
@@ -854,6 +878,8 @@ Namespace manipulation -- create, open, and query Ob directory objects and symbo
 ---
 
 ## 18. Section and Memory-Mapped File Syscalls
+
+**Release:** 1
 
 > [!NOTE]
 > Section (shared memory) object type implemented in TODO-05 §7 (`ob_section.c`). SSDT wiring lives in `src/kernel/nt/nt_section.c` (registers 0x005C-0x0062 after `nt_memory_register_ssdt()`). `NtCreateSection` packs `SectionPageProtection` (low 32) and `AllocationAttributes` (high 32) in SSDT arg `a5`; optional `NT_MAPVIEW_ARGS` at `a5` extends `NtMapViewOfSection` beyond the first four register slots.
@@ -895,6 +921,8 @@ Namespace manipulation -- create, open, and query Ob directory objects and symbo
 ---
 
 ## 19. Timer Control Syscalls
+
+**Release:** 1
 
 > [!NOTE]
 > Timer object type implemented in TODO-05 (`ob_timer.c`). Time source APIs (NtQuerySystemTime, etc.) implemented in TODO-08 §9; timer resolution APIs in TODO-08 §8. This section provides the full timer control surface and SSDT wiring. SSDT handlers live in `src/kernel/nt/nt_timer.c`. The armed-timer queue is a singly-linked list of `TIMER_OBJECT` bodies; `nt_timer_tick()` walks it from both `lapic_timer_handler` (LAPIC path) and `pit_tick_increment` (PIT/TCG path) on every tick under an irqsave spinlock, calling `event_set()` on any timer whose `due_ns` has been reached. Periodic timers self-rearm. `wait_on_handle` in `src/kernel/nt/nt_sync.c` dispatches `ObpTimerType` through the same event so `NtWaitForSingleObject(timer)` works. `NtSetTimer` takes 7 params; `Period` (low 32) and `ResumeTimer` (high 32) are packed into `a5` via `NT_SETTIMER_PACK()` until TODO-12 §4 extends the entry to read stack args.
@@ -1102,6 +1130,8 @@ Catch-all for global atom table, locale management, environment variables, and d
 
 ## 24. Syscall Audit and Tracing Hook
 
+**Release:** later
+
 > [!IMPORTANT]
 > **Impossible OS exclusive feature.** Windows uses ETW (heavyweight, complex configuration). Linux uses seccomp-bpf (complex BPF programs) or strace (ptrace overhead). Impossible OS provides a first-class kernel API for syscall-level auditing with minimal overhead.
 
@@ -1277,6 +1307,8 @@ NtQueryDirectoryFile (§6) currently returns `FileNamesInformation` only (name +
 
 ## 29. Token Lifecycle and SRM Access Check Syscalls
 
+**Release:** 1
+
 > [!NOTE]
 > Split from §16 to keep each section under the 10-item limit. §16 covers "operate on existing token" (open/query/set/adjust). This section covers token creation/derivation and the Security Reference Monitor decision points (NtAccessCheck, NtPrivilegeCheck, security-descriptor I/O). Token infrastructure in `src/kernel/security/token.c`; SRM engine in `src/kernel/security/srm.c` (→ XREF TODO-15 §7, §8).
 
@@ -1397,6 +1429,8 @@ NtQueryDirectoryFile (§6) currently returns `FileNamesInformation` only (name +
 
 ## 32. Post-Ship Follow-Up Backfill (orphan cohort 2026-07-31)
 
+**Release:** later
+
 Items moved here VERBATIM from their original, already-stamped sections, where they were unreachable: the triage oracle classifies a stamped section DONE without reading its body, so an item appended after the stamp is invisible to every later pass. Source section noted per group. Cohort context: `todo/overnight-runner-improvements/overnight-runner-improvements-v05.md` item 3.
 
 From the stamped section 13:
@@ -1416,6 +1450,8 @@ From the stamped section 13:
 ---
 
 ## 33. Legacy `SYS_*` Number Allocation Across Roadmaps
+
+**Release:** later
 
 > **Spawned-by:** root
 
@@ -1918,26 +1954,34 @@ Section 34 counts and delivers the arguments each handler takes. Some handlers t
 
 ---
 
-## 36. Review follow-up: NT service options accepted and ignored
+## 36. Review follow-up: NT service options, ALPC waits and timers
+
+**Release:** 1
 
 > **Spawned-by:** §34 (review)
 
-> **User impact:** a program that asks for one of these options is told it worked when nothing was done.
+> **User impact:** a program that asks for one of these options is told it worked when nothing was done; a program that waits for a message with a timeout can wait far past it, and a named timer that one program closes while another sets it may never fire.
 
-These handlers take an option and drop it. This section builds the Windows behaviour.
+The first four items: these handlers take an option and drop it, and this section builds the Windows behaviour. The wait and timer items: a first attempt at all of these was made and taken back in section 34 (`1fbf6c00b`, `f01d72113`); its two reviews say what it missed.
 
   - Fixed: nt_dir_name_capture proves the memory before the Event; only the query that sets the expression converts it. Non-ASCII and odd-length later names tested (red-first 5 FAIL).
 - [ ] `FileBasicInformation` sets and returns `ChangeTime`: IXFS stores it and moves it with every change to a file; FAT has no field for it on disk, so there it follows the write time
 - [ ] `NtSetTimer` with `ResumeTimer` arms a timer that wakes the machine (-> XREF: `02-kernel-core/TODO-26-power-management.md` section 13); until that section is built it arms it and returns `STATUS_TIMER_RESUME_IGNORED`
 - [ ] `NtTraceControl` reports the bytes it wrote through `ReturnLength`
 - [ ] `NtLockFile` with `FailImmediately` FALSE waits for a conflicting range to be unlocked instead of returning `STATUS_LOCK_NOT_GRANTED` (-> XREF: section 35)
-- [ ] Commit: `"kernel: nt -- an option asked for is done"`
+- [ ] An ALPC receive or accept ends at its timeout however often it is woken with nothing to take, and takes no message that came later: one end for the whole wait, looked at before the event on every retry
+- [ ] Closing the last handle of a named timer cannot cancel it after another process has opened and set it
+  - `ObpFreeHandle` (`src/kernel/ob/handle_table.c`) decides on the last close and calls `on_close` with no lock held, and `timer_on_close` writes the timer after `nt_timer_detach` has let its lock go
+- [ ] Many timers due at once do not hold the timer lock while all their waiters are woken; a timer set again or cancelled meanwhile is still signalled before that or not at all
+- [ ] Commit: `"nt: an option asked for is done, a wait ends when it should and a timer fires"`
 
-**Test checkpoint:** each call is made with the option set; its status is asserted, and what it did is read back. While a timer cannot wake the machine, `NtSetTimer` returns exactly `STATUS_TIMER_RESUME_IGNORED` and the timer is armed.
+**Test checkpoint:** each call is made with the option set; its status is asserted, and what it did is read back. While a timer cannot wake the machine, `NtSetTimer` returns exactly `STATUS_TIMER_RESUME_IGNORED` and the timer is armed. A receive of 100 ms on an empty port whose event another thread keeps signalling times out on time. A named timer is opened and set between the last close and its callback, and fires.
 
 ---
 
 ## 37. Review follow-up: Thread lifetime
+
+**Release:** 1
 
 > **Spawned-by:** §34 (review)
 
@@ -1957,25 +2001,9 @@ How a thread is made, suspended and ended, beyond its argument counts. Ending on
 
 ---
 
-## 38. Review follow-up: ALPC waits and timer expiry
-
-> **Spawned-by:** §34 (review)
-
-> **User impact:** a program that waits for a message with a timeout can wait far past it, and a named timer that one program closes while another sets it may never fire.
-
-A first attempt at all of these was made and taken back in section 34 (`1fbf6c00b`, `f01d72113`); its two reviews say what it missed.
-
-- [ ] An ALPC receive or accept ends at its timeout however often it is woken with nothing to take, and takes no message that came later: one end for the whole wait, looked at before the event on every retry
-- [ ] Closing the last handle of a named timer cannot cancel it after another process has opened and set it
-  - `ObpFreeHandle` (`src/kernel/ob/handle_table.c`) decides on the last close and calls `on_close` with no lock held, and `timer_on_close` writes the timer after `nt_timer_detach` has let its lock go
-- [ ] Many timers due at once do not hold the timer lock while all their waiters are woken; a timer set again or cancelled meanwhile is still signalled before that or not at all
-- [ ] Commit: `"nt: a wait ends when it should and a timer fires"`
-
-**Test checkpoint:** a receive of 100 ms on an empty port whose event another thread keeps signalling times out on time. A named timer is opened and set between the last close and its callback, and fires.
-
----
-
 ## 39. Review follow-up: Costs of a native call and ring-3 checks
+
+**Release:** later
 
 > **Spawned-by:** §34 (review)
 
@@ -1997,6 +2025,8 @@ A first attempt at all of these was made and taken back in section 34 (`1fbf6c00
 
 ## 40. Review follow-up: Costs of a registry query
 
+**Release:** later
+
 > **Spawned-by:** §34 (review)
 
 > **User impact:** enumerating a key with thousands of subkeys, as a registry editor or an installer does, takes time that grows with the square of the count (performance passes at `13b7eae8f` and `10117ed61`).
@@ -2013,6 +2043,8 @@ A first attempt at all of these was made and taken back in section 34 (`1fbf6c00
 
 ## 41. Review follow-up: Native signatures of thread and process creation
 
+**Release:** 1
+
 > **Spawned-by:** §35 (split)
 
 `NtCreateThread` and `NtCreateProcess` were written when only registers arrived; a PE program that imports them from ntdll passes eight arguments the handlers do not read in that order.
@@ -2026,6 +2058,8 @@ A first attempt at all of these was made and taken back in section 34 (`1fbf6c00
 ---
 
 ## 42. Review follow-up: Handle widths and the remaining native signatures
+
+**Release:** 1
 
 > **Spawned-by:** §35 (split)
 
@@ -2580,6 +2614,8 @@ Section 43 (Review follow-up 2: Native signatures of the file services) stopped 
 
 ## 45. FAT32 chain trust: one repair rule and checked successors
 
+**Release:** 1
+
 > **Spawned-by:** §44 (split)
 
 The chain-correctness half of section 44: fsck stops repairing case by case, and reads and growth trust only successors the volume map can prove.
@@ -2607,6 +2643,8 @@ The chain-correctness half of section 44: fsck stops repairing case by case, and
 - [ ] Releasing a chain reports what it could not free (`fat32_free_chain` returns its result), so a replace or truncate that left clusters allocated records it for fsck instead of losing them silently (section 44 round)
 
 ## 46. FAT32 write-path performance: growth, gaps and first clusters
+
+**Release:** 1
 
 > **Spawned-by:** §44 (split)
 
@@ -2659,43 +2697,134 @@ The performance half of section 44: each item names the redundant FAT lookup or 
 
 Section 44 (Review follow-up 3: Native signatures of the file services) stopped its review chain (the spiral detector) with these findings open. Filed by `scripts/review_spawn.py`; fix them as one change, not case by case.
 
-- [ ] Recovery can publish FOUND before its allocation is durable
-  - Fixed at `a0b8f5afc`, to be confirmed by this section's round: the recovery is removed, lost chains stay allocated, Q151; rebuilt in section 45
+> **NTFS is not reviewed here.** The NTFS changes this section's rounds led to (`83f5480ee..6419d6fa3`), their items and their open findings are section 8 of the NTFS roadmap, with its own plan pass and its own full review -> XREF: 05-storage-filesystems/TODO-02 section 8. The passes here read everything else: the clock, the HPET, the loader's rates, ATA, kernel stacks, FAT32 and the yield benchmark.
+
+- [x] Recovery can publish FOUND before its allocation is durable
+  - Fixed at `a0b8f5afc`, confirmed by this section's plan pass (2026-12-22): the recovery is removed, lost chains stay allocated, Q151; rebuilt in section 45
   - P1, round pass at `95dcb0ab8`, `src/kernel/fs/fat32/fat32_fsck.c:747-769`
   - Recommendation: Make the recovery directory allocation and initialization durable before publishing its parent entry. Apply the same ordering to directory extensions and repaired chain links. Inject a primary FAT write failure, discard the volume instance and verify a fresh mount can recover the original data.
-- [ ] A transient FAT read failure destroys the original recovery chain order
-  - Fixed at `a0b8f5afc`, to be confirmed by this section's round: no recovery rewrites a chain; `test_fat32_fsck_keeps_lost_chains`
+- [x] A transient FAT read failure destroys the original recovery chain order
+  - Fixed at `a0b8f5afc`, confirmed by this section's plan pass (2026-12-22): no recovery rewrites a chain; `test_fat32_fsck_keeps_lost_chains`
   - P1, round pass at `95dcb0ab8`, `src/kernel/fs/fat32/fat32_fsck.c:726-735`
   - Recommendation: Distinguish a failed chain read from a completed traversal and stop salvage before the cycle pass whenever a chain is incomplete. Preserve the repair marker and test a transient reread failure on a nonmonotonic chain across remount.
-- [ ] An absent ATA device still satisfies command completion
-  - Fixed at `a0b8f5afc`, to be confirmed by this section's round: done needs DRDY; zero-status cases in `test_ata_command_result_reads_errors`
+- [x] An absent ATA device still satisfies command completion
+  - Fixed at `a0b8f5afc`, confirmed by this section's plan pass (2026-12-22): done needs DRDY; zero-status cases in `test_ata_command_result_reads_errors`
   - P1, round pass at `95dcb0ab8`, `src/kernel/drivers/ata.c:141-148`
   - Recommendation: Reject an absent-device status before accepting completion. Add status-sequence assertions for zero immediately and zero following BSY or DRQ.
-- [ ] A timed-out ATA data phase is handed to the next transaction
+- [x] A timed-out ATA data phase is handed to the next transaction
   - Fixed at `a0b8f5afc`, to be confirmed by this section's round: `ata_channel_idle`, one SRST, then refusal
+  - The boot probe was left out: it asked the slave after the master's IDENTIFY had timed out. Since 2026-12-22 `ata_probe_drives` stops at a master that failed (`Storage: the ATA probe leaves a failed channel alone`)
   - P2, round pass at `95dcb0ab8`, `src/kernel/drivers/ata.c:429-447`
   - Recommendation: Require an idle channel before programming another command and put a timed-out transaction through bounded recovery or mark the channel unavailable. Assert that a second transaction cannot program registers while the previous DRQ remains asserted.
-- [ ] Incomplete recovery still reports a clean filesystem to callers
-  - Fixed at `a0b8f5afc`, to be confirmed by this section's round: there is no recovery to be incomplete; since `ad813b4d9` a volume with kept chains is also not marked clean
+- [x] Incomplete recovery still reports a clean filesystem to callers
+  - Fixed at `a0b8f5afc`, confirmed by this section's plan pass (2026-12-22): there is no recovery to be incomplete; since `ad813b4d9` a volume with kept chains is also not marked clean
   - P2, round pass at `95dcb0ab8`, `src/kernel/fs/fat32/fat32_fsck.c:919-924`
   - Recommendation: Propagate a distinct incomplete-recovery result through fsck and mount, retain the dirty indication, and report outstanding recovery accurately while allowing the intended degraded mount. Assert the public dirty result and actual remount behavior.
-- [ ] Recovery repeatedly rescans the entire growing directory
-  - Fixed at `a0b8f5afc`, to be confirmed by this section's round: removed; the append cursor is in section 45's recovery item
+- [x] Recovery repeatedly rescans the entire growing directory
+  - Fixed at `a0b8f5afc`, confirmed by this section's plan pass (2026-12-22): removed; the append cursor is in section 45's recovery item
   - P2, round pass at `95dcb0ab8`, `src/kernel/fs/fat32/fat32_write.c:123-135`
   - Recommendation: Use a recovery-specific append cursor for the newly created directory and its monotonically generated short names. Retain checked allocation and publication ordering. Add a many-orphan fixture with a device-read bound proportional to the recovered entries.
 
-- [ ] The reconciliation pass of section 44's last state is owed: Q158, and the commit that corrects the startup delay comment
+- [x] The reconciliation pass of section 44's last state is owed: Q158, and the commit that corrects the startup delay comment
+  - Read by this section's completion pass at `fe7721059`: the comment is right, the benchmark is superseded by `99349e04b`, and Q158's three limits hold
   - The pass cap ended the chain before any pass judged them. Q158 declines the three findings below, so a pass first says whether its limits hold; a finding it upholds is fixed here.
   - It also covers `b0a55fc5e`, which no pass has read: `user/test/test_perf_syscall.c` takes rounds for 10^9 cycles and judges the best, because one round at the start measured the CI engine and not the kernel.
-- [ ] AP startup still trusts an intermittently stalled loader calibration
+- [x] AP startup still trusts an intermittently stalled loader calibration
+  - One stall is fixed: the loader's Stall measurement counts only samples that agree, where it took the smallest (`boot_recovery: TSC calibrated against Stall, or unknown`). A counter that stalls again and again is declined by Q158
   - P2, reconciliation pass at `7f50fb47f`, `src/kernel/smp/smp.c:526-530`
   - Recommendation: Use the conservative maximum for minimum delays whenever no independent counter proves elapsed time. Add a regression covering a plausible but underestimated loader rate followed by recovery.
-- [ ] Freeze ownership can race genuine clock replacement
+- [x] Freeze ownership can race genuine clock replacement
+  - Declined by Q158, which the plan pass found defensible: a test fixture need not survive a genuine clock failure in the instant it injects one
   - P2, reconciliation pass at `7f50fb47f`, `src/kernel/time/mono_clock.c:1002-1028`
   - Recommendation: Serialize fixture ownership and restoration with real clock transitions, and distinguish synthetic rejection from genuine rejection. Exercise a real replacement between source selection and freeze publication.
-- [ ] Intermittent counter stalls still fail the live calibration regression
+- [x] Intermittent counter stalls still fail the live calibration regression
+  - Declined by Q158, which the plan pass found defensible: a live calibration test that fails on a TSC that loses time is right to fail
   - P2, reconciliation pass at `7f50fb47f`, `src/kernel/test/test_ap_bringup.c:229-244`
   - Recommendation: Separate calibration arithmetic assertions from live counter qualification. Detect interrupted progress and exclude invalid samples before asserting against the loader. Add a deterministic intermittent-stop-and-recovery case.
+- [x] Plan pass: `test_perf_syscall` ends when the TSC stops and counts no round of no cycles (`measure`, four cases on a counter it drives itself)
+- [x] Round 1: an ATA read, and IDENTIFY, counts only once the command ended without error; a disk that vanished inside the last sector had its made-up words returned as good data (`Storage: an ATA read counts once it ended`)
+- [x] Round 1: a disk that ran out of time ready, its data never offered, has its channel reset before the next command (`Storage: late ATA data answers no other command`)
+- [x] Round 1: the loader no longer trusts the first PM timer sample, nor Stall samples that disagree (rule replaced in round 2)
+- [x] Round 1: a startup minimum trusts a measured TSC rate only when the TSC is invariant (`smp_delay_hz`)
+- [x] Round 1: the kernel finds the PM timer by the loader's rule, `X_PM_TMR_BLK` first (`acpi_get_pmtimer_port`)
+- [x] Round 1: the clock test's freeze takes the PM timer's writer lock, so no tick banks a newer count than the frozen one
+- [x] Round 1: `test_perf_syscall` stops after one to two seconds whatever the TSC rate
+- [x] Round 1: the FAT32 page and `fat32_run_fsck` say lost clusters are kept, and `tests/perf-baseline.json` describes what the benchmark measures
+- [x] Round 2: any read that ran out of time has its channel reset first, one still busy at the end included; its late data could answer the next read (`Storage: late ATA data answers no other command`)
+- [x] Round 2: the loader publishes a TSC rate only once five windows in a row agree on it to 1/32, as their median, against the PM timer and Stall alike (`boot_rate_add`); a window that measured nothing is passed over
+- [x] Round 2: a disk read or write of more than one command holds on the ATA driver is split; the count was cut to 8 bits and the rest reported as done (`Storage: an ATA read of any count`)
+- [x] Round 2: `test_perf_syscall` gates on the eighth fastest yield (the tenth since the redesign after round 4), and its stopped counter test runs with a stopped clock too
+- [x] Round 2: the ATA tests give the ports back before an assertion logs, and `tests/perf-baseline.json` holds measured values with a unit each
+- [x] Round 3: a fake ATA disk takes the channel ready and gives the real one its state back, a reset still owed included (`ata_test_set_io`), and its resets are not logged to a disk
+- [x] Round 3: a write of any count is tested through a disk that checks each word, and one refused part way sends no more (`Storage: an ATA write of any count`)
+- [x] Round 3: too few yields to tell is a failure of `test_perf_syscall`, and only a counter that stopped before it could be told is a skip
+- [x] Round 3: both rate estimators are tested as a class, one interruption at every position and of several lengths; two in one measurement are out of scope (`todo/answers.md` Q158)
+- [x] Found by that work: started on the HPET, the clock stood still until the HPET caught up with the boot ticks (about a second), so waits on it ended early (`mono_clock_init`)
+- [x] Found by that work: a new kernel stack still held what a dead program left in its frames; `kstack_alloc` clears it. The same writes made a yield five times as slow under TCG
+- [x] Round 4: a 32-bit HPET count goes on past its wrap (`hpet_extend`, kept by the timer tick); a wrap under the new anchor could have stopped the clock
+- [x] Redesign after round 4: a pass of `test_perf_syscall` proves eight truly quick yields whatever one standstill did, swept over 0 to 12 of them; one that leaves too few to tell is a skip
+- [x] Round 4: a new kernel stack is cleared after its guard is in place, and the guard page is never written
+
+- [x] HPET rollover can permanently freeze monotonic time
+  - Fixed at `dab893d3c`: `hpet_extend` carries a 32-bit count past its wrap (the round 4 item above); round 5 read it and named nothing there
+  - P1, round pass at `d6f8f18e4`, `src/kernel/time/mono_clock.c:281-287`
+- [x] A damaged NTFS run can prevent read progress indefinitely
+  - Fixed at `dab893d3c`; reviewed with the rest of NTFS -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P1, round pass at `d6f8f18e4`, `src/kernel/fs/ntfs/ntfs_io.c:107-115`
+  - Recommendation: Validate run extents during decoding and calculate the remaining byte span with checked arithmetic. Reject any selected run that cannot produce a positive chunk. Add a damaged-run regression that requires an error.
+- [x] One counter pause still changes the yield gate from failure to success
+  - Fixed at `99349e04b`: the redesign after round 4 above, swept over 0 to 12 quick yields
+  - P2, round pass at `d6f8f18e4`, `user/test/test_perf_syscall.c:114-126`
+  - Recommendation: Use independently corroborated measurements or classify measurements whose verdict depends on either potentially shortened sample as inconclusive and repeat them. Add the six-quick-yield reproduction with the production span and ceiling.
+- [x] Nonresident NTFS reads ignore the initialized data boundary
+  - Fixed at `dab893d3c`; reviewed with the rest of NTFS -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P2, round pass at `d6f8f18e4`, `src/kernel/fs/ntfs/ntfs_io.c:263-264`
+  - Recommendation: Read only the requested intersection with initialized data and zero the remaining logical bytes. Test reads wholly beyond init_size and reads crossing it inside an 8 KiB cluster.
+- [x] Performance: one ATA command takes 256 sectors, its count sent as 0, so a 128 KiB write is one command and one cache flush (`Storage: an ATA write of any count`)
+- [x] Performance: a 32-bit HPET reader writes the shared count only once it is 1/256 of a wrap old, so a gap of nearly a whole wrap between reads still counts; the tick renews it for an HPET that is not the clock (`hpet_count_from`)
+- [x] Performance 2: a 32-bit HPET reader held up for a whole wrap reads again (`HPET: a 32-bit counter goes on`)
+- [x] Performance: the PM timer's port and width are read from the FADT once, when the table is taken
+
+- [x] [record] The yield baseline describes the superseded eighth-fastest gate
+  - Fixed: the text names the tenth fastest and its limits, and the expected values are measured again, two runs on each engine
+  - P3, completion pass at `fe7721059`, `tests/perf-baseline.json:33-35`
+  - Recommendation: Describe the tenth-fastest statistic and both measurement limits. Verify or refresh the expected values using the redesigned benchmark and mark the earlier checklist descriptions as superseded.
+- [x] [plan-delivery] The ATA write fixture checks only one word per sector
+  - Fixed: every word carries its place, in the read test too; a driver that repeats the first word fails (`Storage: an ATA write of any count`)
+  - P3, completion pass at `fe7721059`, `src/kernel/test/test_storage.c:1430-1435`
+  - Recommendation: Initialize every word with a deterministic pattern incorporating its sector and position, then compare every received word against that pattern while retaining the partial-refusal and flush assertions.
+- [x] [record] Calibration agreement is over valid samples, not consecutive windows
+  - Fixed: skipping a window that measured nothing is meant; Q158, the loader page and the Round 2 item above say so
+  - P3, completion pass at `fe7721059`, `include/boot/boot_recovery_helpers.h:858-866`
+  - Recommendation: Specify five agreeing nonzero samples in the record and documentation if skipping invalid windows is intentional. Otherwise reset the agreement history on rejected windows and cover the interrupted sequence.
+
+- [x] Performance pass on `45012fa45`: an ATA read that ran out of time as it ended left the next command half its time to wait before a reset
+  - Fixed: the channel is due for a reset at once (`ata_end_command`), as it is for data still asked for after a write or a flush (`Storage: an ATA command that never ended`)
+  - Performance pass on `c1f23e4e8`: the same wait after an error with data still asked for. The next command looks once, then resets (`ata_command_failed`), in both waits
+  - Performance pass on `33dbe7ed5`: the boot probe of a slave left the same waits to the master. Every failed command now leaves the channel through two functions, and the probe selects the master again (`Storage: a failed ATA slave holds up no master`)
+  - Performance pass on `9d14735a5`: a disk gone between two sectors was waited for until the deadline. A status of 0, read twice, now ends the wait (`Storage: a vanished ATA disk is not waited for`); a floating bus (0xFF) reads as a busy disk and keeps the deadline
+  - Performance pass on `2870b520e`: the second read of a passing 0 is itself the answer, so a disk ready on it is not given up at the deadline
+  - One function for every wait and reset, with a test of the class: `04-drivers-hardware/TODO-13` §13
+  - Declined for a disk still busy with a write or a flush: it may be storing, and a flush may take longer than the 5 s a caller waits, so a reset each time would never let it end
+- [x] The yield baseline incorrectly promises a skip whenever fewer than ten yields are timed
+  - Fixed: a skip only when the counter was seen to stand still, a failure otherwise; the span is 10^9 cycles or two changes of the uptime second
+  - P3, reconciliation pass at `5a84ea7ea`, `tests/perf-baseline.json:33`
+  - Recommendation: Describe the one-billion-cycle span and uptime bound. State that fewer than ten timed yields skip only when a counter standstill was observed, otherwise they fail.
+
+- [x] A null ATA read buffer selects the write path (P3, reconciliation pass at `ed705fa2e`): no caller passes one; filed in 04-drivers-hardware/TODO-13 section 13
+
+**Test checkpoint:** the storage, boot, X86 and filesystem suites pass on KVM and TCG, and the boot matrix passes but for `map:tcg-96M`.
+
+> **Test runner:** `scripts/debug/kernel/run-storage-tests.bat` and `scripts/debug/run-all-tests.bat` | expected: 0 failed
+> **Notes:**
+> - Every ATA command that fails leaves the channel through `ata_command_failed` or `ata_command_abandoned`; the next command finds it ready, looks once, or resets it.
+> - Loader rates need five windows that agree (`boot_rate_add`); the yield benchmark judges the tenth fastest of its samples (Q158).
+> - A 32-bit HPET counts on across wraps in `hpet_count_from`, renewed by the tick when it is not the clock.
+> - Limits: one function for every ATA wait is 04-drivers-hardware/TODO-13 section 13; the LAPIC rate from one sample is `02-kernel-core/TODO-08` section 23; NTFS is 05-storage-filesystems/TODO-02 section 8.
+>
+> **Verified:** 2026-12-22 | code at `ed705fa2e` | 47/47 items | build OK | tests 116660 kernel + 17 user PASS, smoke PASS, static analysis clean | at `2870b520e`, one ATA fix earlier: TCG 116619 + 17 PASS, boot matrix 52/53 legs PASS, `map:tcg-96M` fails its wallpaper decode for want of one 14 MiB run
+> **Accepted:** [M] A large image decode needs one run of frames and fails on a small machine -> XREF: 03-memory-concurrency/TODO-03 §3 (item: "Image decoding (`src/kernel/image.c`) and the accessibility tree's pool (`src/desktop/ui_access_tree.c`) take their large buffers from vmalloc" at line 437)
+> **Quality reviewed:** 2026-12-22 | Astra, 21 returned passes (3 plan, 5 round, 10 performance, 1 completion, 2 reconciliation) | round chain stopped by the spiral detector, its NTFS findings filed in section 53 and 05-storage-filesystems/TODO-02 section 8; performance clean and reconciliation at P3 on `ed705fa2e` | scope: kernel-code-quality
 
 ---
 
@@ -2740,7 +2869,7 @@ The file systems and the VFS use UTF-8, and FAT32 stores every script since 05-s
 - [x] IXFS lookup disagrees with the Unicode pattern fold: filed in 05-storage-filesystems/TODO-06 §3 (item: "Names in every script")
   - P2, plan pass at `44d8c16eb`, `todo/02-kernel-core/TODO-12-native-api-ssdt.md:2710-2712`
   - Recommendation: Include IXFS comparison and hashing in the plan, using identical Unicode folding for both. Define handling for existing names that become equivalent and exercise genuine Cyrillic case changes in both linear and indexed directories.
-- [x] UTF-8 expansion lets an IXFS create or rename truncate a name: refused here (`ixfs_name_storable`); its own status is 05-storage-filesystems/TODO-06 §1 (item: "Reject over-length names")
+- [x] UTF-8 expansion lets an IXFS create or rename truncate a name: refused here (`ixfs_name_storable`); its own status is 05-storage-filesystems/TODO-06 §12 (item: "Reject over-length names")
   - P2, plan pass at `44d8c16eb`, `todo/02-kernel-core/TODO-12-native-api-ssdt.md:2707`
   - Recommendation: Reject encoded components exceeding each filesystem's actual storage capacity before any create or rename mutation. Test the IXFS byte boundary with multibyte names and verify rejection preserves the original directory entry.
 - [x] Renaming in an indexed IXFS directory leaves the new name unreachable: the hash is dropped on rename here; the indexed test is 05-storage-filesystems/TODO-06 §3 (item: "A native rename reaches IXFS")
@@ -3005,6 +3134,8 @@ The file systems and the VFS use UTF-8, and FAT32 stores every script since 05-s
 
 ## 50. Native file paths the Windows way: NtDeleteFile and handle-relative names
 
+**Release:** 1
+
 > **Spawned-by:** root
 
 > **User impact:** a program that deletes an empty folder with `NtDeleteFile` gets "not found" and the folder stays; deleting a file another program has open says "not found" instead of a sharing violation; and a name relative to a directory handle, as the Windows loader and many installers pass it, is refused.
@@ -3061,7 +3192,7 @@ The partition findings moved to 05-storage-filesystems/TODO-03-volume-management
   - A read-only volume writes nothing: `ixfs_disk_write` refuses as `ixfs_write_block` does; a failed repair or undo write calls `ixfs_enter_read_only`, which marks the cache clean and clears the checksum dirty map, so reads go on and nothing more is written; what landed is a prefix the next mount finishes
   - An inode with an overflow extent block is damage (nothing writes one), and a zero superblock checksum is sound, as the mount reads it
   - An entry naming a free inode is kept: it opens nothing, can be deleted, and its inode is withheld from the allocator in memory until the next mount (`ixfs_inode_withheld`, at most 512, more mounts read-only)
-  - Orphans and blocks marked but unused are reported and left; giving that space back, and a name left by a crash between an unlink and a reuse, wait for the redo journal -> XREF: 05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md §1 (item: "WAL journal")
+  - Orphans and blocks marked but unused are reported and left; giving that space back, and a name left by a crash between an unlink and a reuse, wait for the redo journal -> XREF: 05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md §15 (item: "Recovery gives back what a crash leaked")
   - `ixfs_fsck_volume` and the mount check repair only on complete evidence: a failed first flush (the scan would read stale listings), one unreadable inode, listing block or target, or one cross-link, and they report without writing anything
   - A flush stops at its first failed write (`ixfs_cache_flush`, `ixfs_checksum_flush`), so a repair that fails leaves a prefix of its writes and nothing after
   - A zero mode over any other non-zero field is damage, not a free inode (every free path zeroes the whole inode)
@@ -3207,7 +3338,7 @@ The partition findings moved to 05-storage-filesystems/TODO-03-volume-management
 > - A crash costs space, never a name: blocks in use are marked, a name with no file behind it is kept and its inode withheld; other damage or an unfinished scan mounts read-only, writing nothing (Q166).
 > - `fsck_gate()` alone allows a writable mount or a repair write, on positive evidence only (Q170); flushes stop at their first failed write, and a read-only volume writes nothing at the device layer.
 > - Lookup, readdir, the hash index, create, unlink and rename skip a stored name with no end; free inodes count from inode 2 everywhere.
-> - Not here: crash ordering and reclaiming leaked space (05-storage-filesystems/TODO-06 section 1), and registry hive recovery (TODO-14 section 17).
+> - Not here: crash ordering and reclaiming leaked space (05-storage-filesystems/TODO-06 sections 1 and 15), and registry hive recovery (TODO-14 section 17).
 
 - [x] The scratch-budget bypass admits unchecked writable volumes
   - an over-budget volume mounts read-only with a line saying why (Q170)
@@ -3359,7 +3490,7 @@ Split out of section 51 on 2026-12-18 by its last plan pass (2026-12-18 12:47), 
   - `hive_is_root`, `hive_is_parent`: `ERROR_ACCESS_DENIED` from all five paths; `test_hive_root_is_not_removed`
 - [x] Making, changing or deleting a volatile key had its whole hive written to disk again (performance)
   - `hive_mask_of` finds no hive for it, `reg_walk_path_ex` marks each lasting key made; `test_hive_volatile_key_marks_nothing`
-  - The save itself still runs on the desktop thread: the lazy writer item of 02-kernel-core/TODO-35 §1 moves it
+  - The save itself left the desktop thread with 02-kernel-core/TODO-35 §1
 - [x] Section 51 still described single reads, its stamp named a moved item, and the hive claims left out that saving is not on yet (completion)
   - The test that fails a real running save under a waiting flush goes with the hive tests of 02-kernel-core/TODO-14 §17
 - [x] The mount check and the repair tool treated an unreadable file block differently
@@ -3383,6 +3514,44 @@ Split out of section 51 on 2026-12-18 by its last plan pass (2026-12-18 12:47), 
 > **Accepted:** [L] No test fails a real running save under a waiting flush (reason: hive saving is not on yet) -> XREF: 02-kernel-core/TODO-14 §17 (item: "A test fails a real running save while a checked flush waits for it (TODO-12 §52 completion)" at line 805)
 > **Accepted:** [M] The periodic hive save runs on the desktop thread and can wait for the volume (reason: older than this section, hive saving is not on yet) -> XREF: 02-kernel-core/TODO-35 §1 (item: "Lazy writer: a worker thread saves marked hives on a 5 s cadence" at line 87)
 > **Quality reviewed:** 2026-12-18 | Astra, 11 passes (2 plan, 6 round, 2 performance, 1 completion) | round, performance and completion P3 at `9df606f27`, their open findings in TODO-14 section 17 | scope: kernel-code-quality
+
+## 53. Review follow-up 5: Native signatures of the file services
+
+**Release:** 1
+
+> **Spawned-by:** section 47 (review)
+
+> **User impact:** none today: the five findings are fixed. Until the NTFS section's review has read the fixes, a mistake in one could still show wrong file data.
+
+Section 47 (Review follow-up 4: Native signatures of the file services) stopped its review chain (the spiral detector) with these findings open. Filed by `scripts/review_spawn.py`; fix them as one change, not case by case.
+
+All five are in the NTFS driver and are fixed. The NTFS roadmap's section 8 reviews them with everything else that changed there, so this section starts no review of its own subject: it closes when that one is stamped.
+
+- [x] Missing compressed units are still reported as zero-filled data
+  - Fixed at `6419d6fa3`; reviewed there -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P2, round pass at `ad2e4bf27`, `src/kernel/fs/ntfs/ntfs_compress.c:272-296`
+  - Recommendation: Track logical coverage independently from allocated clusters. Require explicit sparse mappings for zero-filled initialized ranges and reject uncovered VCNs. Add a mounted-reader regression with an entirely missing second compression unit.
+- [x] Cache allocation failure bypasses MFT sector-tear verification
+  - Fixed at `6419d6fa3`; reviewed there -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P2, round pass at `ad2e4bf27`, `src/kernel/fs/ntfs/ntfs_cache.c:188-190`
+  - Recommendation: Apply fixup after every successful raw read regardless of cache availability. Make only lookup and insertion conditional on cache initialization. Exercise a record whose mapping pairs cross a sector trailer with caching disabled.
+- [x] Concurrent cache eviction can substitute another inode's data
+  - Fixed at `6419d6fa3`; reviewed there -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P2, round pass at `ad2e4bf27`, `src/kernel/fs/ntfs/ntfs_cache.c:192-199`
+  - Recommendation: Serialize cache lookup and copying with victim selection, replacement and invalidation using a per-volume lock. Keep disk I/O outside the lock and recheck the cache before inserting a miss.
+
+- [ ] Section 8 of the NTFS roadmap is stamped, and its review names none of the five findings -> XREF: 05-storage-filesystems/TODO-02 section 8
+
+- [x] The mount accepts an MFT map whose first VCN is nonzero
+  - Fixed at `6419d6fa3`; reviewed there -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P2, round pass at `ad2e4bf27`, `src/kernel/fs/ntfs/ntfs_mft_alloc.c:178-196`
+  - Recommendation: Require the base MFT map to begin at VCN zero, cover the required record range and contain no sparse extents. Translate records using the decoded VCNs and reject uncovered positions.
+- [x] Refusing a mount abandons the volume, MFT cache and bitmap
+  - Fixed at `6419d6fa3`; reviewed there -> XREF: 05-storage-filesystems/TODO-02 section 8
+  - P2, round pass at `ad2e4bf27`, `src/kernel/fs/partition.c:1098-1100`
+  - Recommendation: Provide a common NTFS volume teardown for partial initialization and invoke it before abandoning the mount. Verify allocation counts return to baseline after refusal.
+
+---
 
 ## OS Comparison
 

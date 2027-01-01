@@ -46,12 +46,15 @@ title: "TODO-02 -- NTFS Read/Write Driver"
 | 💎  |   5   | §5 Dirty volume recovery wiring -- `vol->volume_dirty` → `ntfs_recovery_replay()` at mount | `ntfs_recovery_replay()` exists (ntfs_recovery.c) |  [ ]   |
 | 💎  |   6   | §6 Format + crash + replay test -- 64 MiB image, 100 files, dirty crash, fsck verify  | §1–5 all complete                                    |  [ ]   |
 | 💎  |   7   | NTFS directory walks that lose blocks, and nodes a handle holds                       | --                                                   |  [/]   |
+| 💎  |   8   | NTFS damage, growth and recovery: the changes from the native file services review      | --                                                   |  [/]   |
 
 > All six sections are `💎` parity: they bring NTFS to the same read/write level as `ntfs3.ko` on Linux and `NTFS.sys` on Windows. There is no `⭐` exclusive claim here -- the goal is correctness and reliability, not architectural differentiation.
 
 ---
 
 ## 1. B+ Tree Mutation Audit + Journaling
+
+**Release:** later
 
 Audit `ntfs_index_insert()` and `ntfs_index_delete()` for split/merge completeness. Ensure all tree mutations are logged via the existing `$LogFile` journal engine and that `$BITMAP` is updated on every INDX buffer alloc/free.
 
@@ -70,6 +73,8 @@ Audit `ntfs_index_insert()` and `ntfs_index_delete()` for split/merge completene
 
 ## 2. Write Data Path Wiring
 
+**Release:** later
+
 Wire `ntfs_write_data()` and `ntfs_truncate()` from `ntfs_data_write.c` into `ntfs_vfs.c`'s VFS operation table. Confirm all cluster allocation and `$DATA` attribute extension are journaled.
 
 **Files:** `src/kernel/fs/ntfs/ntfs_vfs.c` (extend), `src/kernel/fs/ntfs/ntfs_data_write.c` (audit)
@@ -81,12 +86,17 @@ Wire `ntfs_write_data()` and `ntfs_truncate()` from `ntfs_data_write.c` into `nt
 - [ ] Wire `vfs_ops.truncate = ntfs_vfs_truncate` → call `ntfs_truncate(vol, inode, new_size)`
 - [ ] Audit `ntfs_write_data()`: verify `ntfs_alloc_clusters()` call journals the `$Bitmap` cluster allocation; verify `$DATA` attribute length update in MFT is journaled
 - [ ] Audit `ntfs_truncate()`: verify freed cluster range is journaled in `$LogFile` before `$Bitmap` bits are cleared; verify run-list shrink is journaled
+- [ ] `ntfs_write_encrypted_data()` ends in `ntfs_write_data()`, which hands an encrypted attribute straight back to it: write the encrypted bytes to the clusters instead, with a test
+- [ ] `ntfs_journal_init()` on an emptied `$LogFile` (no restart page): write fresh restart pages, with a test; until then `ntfs_txn_commit()` fails on such a volume
+- [ ] Files in more than 64 runs, or whose `$DATA` continues in extension records, read and write whole; today they are refused with an error, with a test of 65 runs and of two records
 - [ ] Dirty-on-write: before the first write to any mounted volume, set `vol->volume_dirty = 1` and write `VOLUME_IS_DIRTY` flag to `$Volume` `FLAGS` field; cleared by clean unmount or journal replay
 - [ ] Clean unmount: `ntfs_vfs_unmount()` → call `cache_flush(dev)` (block cache) → `ntfs_journal_checkpoint(vol)` → clear `VOLUME_IS_DIRTY` in `$Volume`
 - [ ] Compressed-write `$STANDARD_INFORMATION` timestamps: `ntfs_write_compressed_data()` skips `update_std_info_times()`, leaving compressed writes with stale mod/MFT-change times; stamp before the compressed MFT commit. (TODO-08 §13 review.)
 - [ ] Commit: `"fs/ntfs: wire write/truncate into VFS, dirty-on-write flag, clean unmount"`
 
 ## 3. NTFS Volume Initialiser
+
+**Release:** later
 
 Implement `ntfs_format(blkdev, label, cluster_size)` to create a mountable NTFS volume with VBR, `$MFT`, `$MFTMirr`, all 16 system files, and `$Bitmap`.
 
@@ -113,6 +123,8 @@ Implement `ntfs_format(blkdev, label, cluster_size)` to create a mountable NTFS 
 
 ## 4. `$Secure` Security Stream
 
+**Release:** later
+
 Implement `$Secure` stream write support: initialise `$SDS`/`$SDH`/`$SII` B+ tree indexes during format, and stamp a default security descriptor (`Everyone:Full-Control`) on each newly created file.
 
 **Files:** `src/kernel/fs/ntfs/ntfs_secure.c` (new), `include/kernel/fs/ntfs_internal.h` (extend), `src/kernel/fs/ntfs/ntfs_metadata.c` (fill stub at line ~312)
@@ -130,6 +142,8 @@ Implement `$Secure` stream write support: initialise `$SDS`/`$SDH`/`$SII` B+ tre
 
 ## 5. Dirty Volume Recovery Wiring
 
+**Release:** later
+
 Wire `ntfs_recovery_replay()` (which already exists in `ntfs_recovery.c`) into the `ntfs_vfs.c` mount path so a dirty volume is automatically recovered before returning a VFS handle.
 
 **Files:** `src/kernel/fs/ntfs/ntfs_vfs.c` (extend)
@@ -137,6 +151,8 @@ Wire `ntfs_recovery_replay()` (which already exists in `ntfs_recovery.c`) into t
 > [!NOTE]
 > The mount sequence must be: read BPB → init MFT cache → read `$Volume` FLAGS → if `VOLUME_IS_DIRTY (bit 0)` set in `$VOLUME_INFORMATION`, call `ntfs_recovery_replay(vol)` before registering the VFS node → if replay returns error: log warning, mount read-only, set `vol->read_only = 1`. This matches Windows' chkdsk-on-dirty and Linux's `ntfs3` `ntfs_load_sb()` dirty check.
 
+- [x] Replay reports a change that failed: `replay_pass()` returns the error, and `ntfs_recovery_replay()` keeps the log and the dirty flag (`ntfs: recovery is whole or stays dirty`)
+- [ ] Two commits at once do not write the restart pages at the same time: one lock around `ntfs_log_set_restart()` that may wait for the disk
 - [ ] In `ntfs_vfs_mount()`: after MFT cache init, read `$Volume` inode 3 `$VOLUME_INFORMATION` attribute; check `flags & NTFS_VOLUME_IS_DIRTY (0x0001)`; if set: log `[NTFS] Dirty volume on %s -- running journal replay`; call `ntfs_recovery_replay(vol)`
 - [ ] On replay success: `vol->volume_dirty = 0`; log `[NTFS] Recovery complete -- %u transactions replayed`; continue mount normally
 - [ ] On replay failure: log `[NTFS] Recovery failed on %s -- mounting read-only`; set `vol->read_only = 1`; return VFS handle with write ops nulled out
@@ -151,6 +167,8 @@ Wire `ntfs_recovery_replay()` (which already exists in `ntfs_recovery.c`) into t
 - [ ] Commit: `"fs/ntfs: wire dirty volume recovery -- mount checks VOLUME_IS_DIRTY, ntfs_recovery_replay()"`
 
 ## 6. NTFS Format + Crash + Replay Test
+
+**Release:** later
 
 Extend `ntfs_test.c` with an end-to-end scenario: format a 64 MiB in-memory image, write/read/rename/delete 100 files across all size classes, simulate a crash, verify journal replay, and confirm no corruption via an fsck-equivalent walk.
 
@@ -172,6 +190,8 @@ Extend `ntfs_test.c` with an end-to-end scenario: format a 64 MiB in-memory imag
 
 ## 7. NTFS directory walks that lose blocks, and nodes a handle holds
 
+**Release:** 1
+
 > **Spawned-by:** root
 
 > **User impact:** a large folder whose index blocks could not be read listed as empty, and the seventeenth file looked up reused the node of a file still open.
@@ -183,6 +203,49 @@ Filed from round 3 of the `02-kernel-core/TODO-12-native-api-ssdt.md` section 35
 - [ ] Commit: `"fs/ntfs: lost index blocks fail the walk; nodes a handle holds keep their slot"`
 
 **Test checkpoint:** `ntfs: lost child blocks fail the walk` and `ntfs: held nodes keep their slot` pass, and each fails with its fix removed.
+
+---
+
+## 8. NTFS damage, growth and recovery
+
+**Release:** 1
+
+> **Spawned-by:** root
+
+> **User impact:** a damaged or half-written NTFS disk could show another file's data, hang a reader, or have its journal thrown away before all of it was replayed.
+
+The review of `02-kernel-core/TODO-12-native-api-ssdt.md` section 47 led into this driver. Its NTFS changes are reviewed here as one subject, in full, from a plan pass on -> XREF: 02-kernel-core/TODO-12 section 47. The review range is `83f5480ee..HEAD` over `src/kernel/fs/ntfs/`, `include/kernel/fs/ntfs*.h`, the NTFS mount in `src/kernel/fs/partition.c` and `src/kernel/test/test_ntfs_parse.c`; the round numbers below are that section's.
+
+- [x] Round 3: a partial read of an NTFS cluster over 4 KiB reads into a buffer of the whole cluster (`ntfs: a partial read of a large cluster`); whole reads of 256 sectors now reach it
+- [x] Round 3: a log page size on disk that one frame does not hold is refused (`ntfs_log_page_size`); the restart page was read into one frame at any size
+- [x] Round 4: a damaged NTFS run list is refused when it is read (`ntfs_decode_data_runs`); a run whose bytes overflowed kept a reader going for ever
+- [x] Round 4: an NTFS file reads as zeros past its initialized size, and a write past it zeroes the gap first; before, both showed what the clusters last held
+- [x] Round 4: the journal's restart pages are read and written by their real layout in one place (`ntfs_log_set_restart`), for open, commit, close and recovery; a damaged pair is left as it is
+- [x] Round 5: an NTFS run list with no end, with damage after a sound run, or short of what it declares is refused; a file part with no cluster is an error, not its end
+- [x] Round 5: an attribute must lie inside the used part of its record (`attr_at`), and the used part inside the record
+- [x] Round 5: a compressed unit is read from every run it lies in; it was read from the first run on, into another file's clusters
+- [x] Round 5: a volume whose MFT run list is damaged is not mounted, and only the first 16 records are ever found without that list
+- [x] Round 5: one writer (`ntfs_write_clusters`) serves files and the journal, and puts each byte by its run's own start
+- [x] Round 5: a power cut always leaves one whole restart page: the sound copy is replaced last. Unreadable, empty and damaged logs are told apart
+- [x] Round 5: recovery that cannot read the whole log, or cannot reset it, fails and leaves the volume dirty
+- [x] Round 5: `$MFT`'s sizes and runs change together or not at all when it grows
+- [x] Found by that work: an NTFS write across two runs lost the second part, one into a sparse run was lost whole, and a file could not grow inside its last cluster
+- [x] Round 6: a compressed unit that no run names is an error, not zeros (`ntfs: damage is an error, not an end`)
+- [x] Round 6: `$MFT`'s map begins with the first record and has no hole, and every lookup goes by the run's own start (`ntfs: the MFT map is whole or unused`)
+- [x] Round 6: a volume refused at the mount gives back all it loaded (`ntfs_volume_free`)
+- [x] Round 6: a file record is checked with or without a cache, the cache has a lock, and a read that raced a write is not kept (`ntfs: the record cache keeps records apart`)
+- [x] Round 6: a restart page is used only as its last read left it, only a page of one byte is blank, and a client past the page is refused (`ntfs: a restart page survives a cut`)
+- [x] Round 6: recovery fails on a torn log page and on a change it cannot apply, and the log and the dirty flag stay (`ntfs: recovery is whole or stays dirty`)
+- [x] Round 6: `$MFT` grows on the disk first and in memory only after that; a refused growth changes nothing
+- [x] Found by that work: clearing the dirty flag stamped the `$Volume` record twice, over its own bytes
+- [ ] Recovery applies every operation this driver logs: `UPDATE_MAPPING`, `SET_ATTR_SIZES` and the four index operations are refused today, so a volume whose log holds one stays dirty; a test for each
+- [ ] `bitmap_set_range()` changes all of a range or none: a failed disk write leaves the bits before it set in memory, and those clusters are lost until the next mount
+- [ ] `$MFT`'s grown `$BITMAP` size is written to its record: it is kept in memory only, so after a mount the new records are not found; a test that mounts again and allocates one
+- [ ] `$MFT` grows under one lock, and a reader never follows a map that growth has freed (`ntfs_mft_extend()` frees the old one at once)
+  - A draft of 2026-12-24 for this item and the two above, unreviewed and never on main, is kept on the build PC as `.claude/state/draft-2026-12-24-ntfs-bitmaps.patch` (on `7f1e2dcd7`)
+- [ ] Commit: `"fs/ntfs: damage, growth and recovery reviewed as one"`
+
+**Test checkpoint:** the `ntfs:` tests of the FS suite pass, and each named one fails with its fix removed. The files in more than 64 runs and the emptied log are section 2's, the volume image for whole-mount tests is section 3's, and the lock around the restart pages is section 5's.
 
 ---
 

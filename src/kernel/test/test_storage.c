@@ -1043,7 +1043,7 @@ static int ata_fake_stall(uint32_t us)
     return 0;
 }
 
-static const struct ata_test_io s_ata_busy_io = { ata_busy_port_in, ata_busy_port_out, ata_fake_stall };
+static const struct ata_test_io s_ata_busy_io = { ata_busy_port_in, ata_busy_port_out, ata_fake_stall, 0, 0 };
 
 /* Start a holder thread and wait for it to own the channel; its tid, or -1
  * with no thread left behind, on which the caller must stop. */
@@ -1081,34 +1081,39 @@ static void test_ata_channel_serializes(void)
 {
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
-    uint32_t before, after;
+    uint32_t before, after, commands;
     uint8_t buf[512] = { 0 };
     int tid = ata_hold_channel(0);
+    int flush, write, read, busy;
 
     if (tid < 0)
         return;
+    TEST_KLOG_SUPPRESS("ata");      /* a reset logged to a disk would meet the stand-in */
     ata_test_set_io(&s_ata_busy_io);
     before = ata_test_channel(1, ATA_TEST_SKEW_NONE, 0);
-    TEST_ASSERT_EQ((uint64_t)(int64_t)ata_flush(), (uint64_t)(int64_t)-1,
-                   "a flush against a held channel fails");
-    TEST_ASSERT_EQ((uint64_t)(int64_t)ata_write_sectors(0x1000000u, 1, buf), (uint64_t)(int64_t)-1,
-                   "a write against a held channel fails");
-    TEST_ASSERT_EQ((uint64_t)(int64_t)ata_read_sectors(0x1000000u, 1, buf), (uint64_t)(int64_t)-1,
-                   "a read against a held channel fails");
+    flush = ata_flush();
+    write = ata_write_sectors(0x1000000u, 1, buf);
+    read = ata_read_sectors(0x1000000u, 1, buf);
     after = ata_test_channel(1, ATA_TEST_SKEW_NONE, 0);
-    TEST_ASSERT_EQ((uint64_t)after, (uint64_t)before,
-                   "no transaction reached the task file while another held the channel");
     ata_unhold_channel(tid);
 
     /* The channel free, as a failed holder would leave it: the write stops at
      * the stand-in and issues nothing. */
     s_ata_busy_commands = 0;
     (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 20u);
-    TEST_ASSERT_EQ((uint64_t)(int64_t)ata_write_sectors(0x1000000u, 1, buf), (uint64_t)(int64_t)-1,
-                   "a write to a channel that never goes idle fails");
-    TEST_ASSERT_EQ((uint64_t)s_ata_busy_commands, 0ull, "without issuing a command");
-    ata_test_set_io((const struct ata_test_io *)0);
+    busy = ata_write_sectors(0x1000000u, 1, buf);
+    commands = (uint32_t)s_ata_busy_commands;
+    ata_test_set_io((const struct ata_test_io *)0);     /* before an assertion logs to a disk */
     (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+
+    TEST_ASSERT_EQ((uint64_t)(int64_t)flush, (uint64_t)(int64_t)-1, "a flush against a held channel fails");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)write, (uint64_t)(int64_t)-1, "a write against a held channel fails");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)read, (uint64_t)(int64_t)-1, "a read against a held channel fails");
+    TEST_ASSERT_EQ((uint64_t)after, (uint64_t)before,
+                   "no transaction reached the task file while another held the channel");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)busy, (uint64_t)(int64_t)-1,
+                   "a write to a channel that never goes idle fails");
+    TEST_ASSERT_EQ((uint64_t)commands, 0ull, "without issuing a command");
 }
 
 /* The wait for a busy channel is bounded by elapsed time, not by a count of
@@ -1277,6 +1282,272 @@ static void ata_late_port_out(uint16_t port, uint8_t val)
         s_ata_fake_commands++;
 }
 
+/* The boot probe, by what the status register always reads: a master that stays busy, never
+ * offers its data or refuses may still be at work, so the slave gets no command. */
+static uint8_t s_ata_probe_status;
+static uint8_t ata_probe_port_in(uint16_t port)
+{
+    return port == 0x1F7u ? s_ata_probe_status : 0x00u;
+}
+
+static uint16_t ata_probe_word(uint16_t port)
+{
+    (void)port;
+    return 1u;
+}
+
+static void test_ata_probe_leaves_a_failed_channel(void)
+{
+    static const struct ata_test_io io = { ata_probe_port_in, ata_late_port_out, 0, ata_probe_word, 0 };
+    static const struct { uint8_t status; int commands; uint32_t answered; } rows[] = {
+        { 0x80u, 1, 1u },       /* busy for good */
+        { 0x40u, 1, 1u },       /* ready, the data phase never comes */
+        { 0x41u, 1, 1u },       /* refused */
+        { 0x48u, 1, 1u },       /* its data read, and still asking to be read */
+        { 0x00u, 2, 0u },       /* nothing there: the slave is asked too */
+    };
+    uint32_t answered[sizeof(rows) / sizeof(rows[0])], i;
+    int commands[sizeof(rows) / sizeof(rows[0])];
+
+    TEST_KLOG_SUPPRESS("ata");
+    ata_test_set_io(&io);
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        s_ata_probe_status = rows[i].status;
+        s_ata_fake_commands = 0;
+        answered[i] = ata_test_probe();
+        commands[i] = s_ata_fake_commands;
+    }
+    ata_test_set_io((const struct ata_test_io *)0);     /* before an assertion logs to a disk */
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        TEST_ASSERT_EQ(answered[i], rows[i].answered, "drives that answered");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)commands[i], (uint64_t)(int64_t)rows[i].commands, "IDENTIFY commands");
+    }
+}
+
+/* A disk that offers a sector to every command and then shows s_ata_end_status. */
+static uint32_t s_ata_words;
+static uint8_t s_ata_end_status;
+static uint8_t ata_ending_port_in(uint16_t port)
+{
+    if (port != 0x1F7u)
+        return 0x00u;
+    if (s_ata_fake_commands == 0)
+        return 0x40u;
+    return s_ata_words < 256u ? 0x48u : s_ata_end_status;
+}
+
+static uint16_t ata_ending_word(uint16_t port)
+{
+    (void)port;
+    s_ata_words++;
+    return 0x5A5Au;
+}
+
+static void test_ata_read_counts_once_it_ended(void)
+{
+    static const struct ata_test_io io = { ata_ending_port_in, ata_late_port_out, 0, ata_ending_word, 0 };
+    static const struct { uint8_t end; int rc; const char *what; } rows[] = {
+        { 0x50u, 0, "a read that ended is good" },
+        { 0xFFu, -1, "one whose disk went away is not" },
+        { 0x51u, -1, "nor one that ended in an error" },
+        { 0x70u, -1, "or a fault" },
+        { 0x48u, -1, "or that still asks to be read" },
+    };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    static uint8_t sector[512];
+    uint32_t words[sizeof(rows) / sizeof(rows[0])], i;
+    int rc[sizeof(rows) / sizeof(rows[0])];
+
+    TEST_KLOG_SUPPRESS("ata");
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 40u);
+        ata_test_set_io(&io);
+        s_ata_words = 0;
+        s_ata_fake_commands = 0;
+        s_ata_end_status = rows[i].end;
+        rc[i] = ata_read_sectors(0, 1, sector);
+        words[i] = s_ata_words;
+    }
+    ata_test_set_io((const struct ata_test_io *)0);
+    (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        TEST_ASSERT_EQ((uint64_t)(int64_t)rc[i], (uint64_t)(int64_t)rows[i].rc, rows[i].what);
+        TEST_ASSERT_EQ(words[i], 256u, "its sector was read");
+    }
+}
+
+/* A disk that hands out each word's own index, and notes the commands it got. */
+static uint32_t s_ata_asked, s_ata_lba, s_ata_count, s_ata_lbas[4];
+static uint8_t ata_serving_port_in(uint16_t port)
+{
+    if (port != 0x1F7u)
+        return 0x00u;
+    return s_ata_words < s_ata_asked * 256u ? 0x48u : 0x50u;
+}
+
+static void ata_serving_port_out(uint16_t port, uint8_t val)
+{
+    if (port == 0x1F2u)
+        s_ata_count = val ? val : 256u;
+    if (port == 0x1F3u)
+        s_ata_lba = val;
+    if (port == 0x1F4u)
+        s_ata_lba |= (uint32_t)val << 8;
+    if (port != 0x1F7u)
+        return;
+    s_ata_asked += s_ata_count;
+    if (s_ata_fake_commands < 4)
+        s_ata_lbas[s_ata_fake_commands] = s_ata_lba;
+    s_ata_fake_commands++;
+}
+
+/* The w-th word of the transfer: no two in a command are alike, nor two at one place in two commands. */
+static uint16_t ata_pattern(uint32_t w)
+{
+    return (uint16_t)(w + (w >> 16) * 257u);
+}
+
+static uint16_t ata_serving_word(uint16_t port)
+{
+    (void)port;
+    return ata_pattern(s_ata_words++);
+}
+
+/* The same disk written to: it checks every word is the one due, and refuses the
+ * command numbered s_ata_refused, 0 for none. */
+static uint32_t s_ata_wrong, s_ata_flushes;
+static int s_ata_refused;
+static uint8_t ata_storing_port_in(uint16_t port)
+{
+    if (port == 0x1F7u && s_ata_refused != 0 && s_ata_fake_commands == s_ata_refused)
+        return 0x51u;
+    return ata_serving_port_in(port);
+}
+
+static void ata_storing_port_out(uint16_t port, uint8_t val)
+{
+    if (port == 0x1F7u && val == 0xE7u)
+        s_ata_flushes++;
+    else
+        ata_serving_port_out(port, val);
+}
+
+static void ata_storing_word(uint16_t port, uint16_t val)
+{
+    (void)port;
+    if (val != ata_pattern(s_ata_words))
+        s_ata_wrong++;
+    s_ata_words++;
+}
+
+/* A stand-in takes the channel ready, and the disk gets back the state it had. */
+static void test_ata_stand_in_keeps_state(void)
+{
+    static const struct ata_test_io io = { ata_serving_port_in, ata_serving_port_out, 0, ata_serving_word, 0 };
+    int real = ata_test_state(-1), owed, seen, back;
+
+    for (owed = 0; owed < 4 && owed == real; owed++)
+        ;
+    (void)ata_test_state(owed);
+    ata_test_set_io(&io);
+    seen = ata_test_state(-1);
+    ata_test_set_io((const struct ata_test_io *)0);
+    back = ata_test_state(real);
+    TEST_ASSERT_EQ((uint64_t)back, (uint64_t)owed, "a state the disk was left in outlives the stand-in");
+    ata_test_set_io(&io);
+    back = ata_test_state(-1);
+    ata_test_set_io((const struct ata_test_io *)0);
+    TEST_ASSERT_EQ((uint64_t)seen, (uint64_t)back, "which starts the same whatever that was");
+}
+
+static void test_ata_write_of_any_count(void)
+{
+    static const struct ata_test_io io = { ata_storing_port_in, ata_storing_port_out, 0, 0, ata_storing_word };
+    static const struct { uint32_t count; int refused; int rc; int commands; uint32_t words; } rows[] = {
+        { 255u, 0, 0, 1, 255u * 256u },
+        { 256u, 0, 0, 1, 256u * 256u },
+        { 264u, 0, 0, 2, 264u * 256u },
+        { 520u, 2, -1, 2, 256u * 256u },    /* the second of three refused: the third is not sent */
+    };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    uint16_t *buf = (uint16_t *)pmm_alloc_run(65u);     /* 520 sectors */
+    uint32_t i, k, words, wrong, flushes, second;
+    int rc, commands;
+
+    TEST_ASSERT(buf != 0, "a buffer");
+    if (!buf)
+        return;
+    for (k = 0; k < 520u * 256u; k++)
+        buf[k] = ata_pattern(k);
+    TEST_KLOG_SUPPRESS("ata");
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        s_ata_words = s_ata_asked = s_ata_wrong = s_ata_flushes = 0;
+        s_ata_fake_commands = 0;
+        s_ata_refused = rows[i].refused;
+        (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 5000u);
+        ata_test_set_io(&io);
+        rc = ata_write(1000u, rows[i].count, buf);
+        ata_test_set_io((const struct ata_test_io *)0);
+        (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+        commands = s_ata_fake_commands;
+        words = s_ata_words;
+        wrong = s_ata_wrong;
+        flushes = s_ata_flushes;
+        second = s_ata_lbas[1];
+        TEST_ASSERT_EQ((uint64_t)(int64_t)rc, (uint64_t)(int64_t)rows[i].rc, "a write says how it ended");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)commands, (uint64_t)(int64_t)rows[i].commands, "in 256 sectors a command");
+        TEST_ASSERT_EQ(words, rows[i].words, "every word of the commands taken is sent");
+        TEST_ASSERT_EQ(wrong, 0u, "each word in its place");
+        TEST_ASSERT_EQ(flushes, words / 256u == rows[i].count ? (uint32_t)commands : 1u, "each command flushed");
+        TEST_ASSERT(commands < 2 || second == 1256u, "the second where the first ended");
+    }
+    pmm_free_run(buf, 65u);
+}
+
+static void test_ata_read_of_any_count(void)
+{
+    static const struct ata_test_io io = { ata_serving_port_in, ata_serving_port_out, 0, ata_serving_word, 0 };
+    static const struct { uint32_t count; int commands; } rows[] = { { 255u, 1 }, { 256u, 1 }, { 264u, 2 } };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    uint16_t *buf = (uint16_t *)pmm_alloc_run(33u);     /* 264 sectors */
+    uint32_t i, k, wrong, asked, second;
+    int rc, past, more, commands;
+
+    TEST_ASSERT(buf != 0, "a buffer");
+    if (!buf)
+        return;
+    TEST_KLOG_SUPPRESS("ata");
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (k = 0; k < 264u * 256u; k++)
+            buf[k] = (uint16_t)~ata_pattern(k);
+        s_ata_words = s_ata_asked = 0;
+        s_ata_fake_commands = 0;
+        (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 5000u);
+        ata_test_set_io(&io);
+        rc = ata_read(1000u, rows[i].count, buf);
+        commands = s_ata_fake_commands;
+        asked = s_ata_asked;
+        second = s_ata_lbas[1];
+        past = ata_read(0x0FFFFFFFu, 2u, buf);
+        more = ata_read_sectors(1000u, 257u, buf);
+        ata_test_set_io((const struct ata_test_io *)0);
+        (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+        for (wrong = 0, k = 0; k < rows[i].count * 256u; k++)
+            wrong += buf[k] != ata_pattern(k);
+        TEST_ASSERT_EQ((uint64_t)(int64_t)rc, 0ull, "a read of any count succeeds");
+        TEST_ASSERT_EQ(asked, rows[i].count, "after asking for all of it");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)commands, (uint64_t)(int64_t)rows[i].commands, "in 256 sectors a command");
+        TEST_ASSERT(commands < 2 || second == 1256u, "the second where the first ended");
+        TEST_ASSERT_EQ(wrong, 0u, "each word in its place");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)past, (uint64_t)(int64_t)-1, "one past the last LBA28 sector is refused");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)more, (uint64_t)(int64_t)-1, "and one command of 257 sectors");
+    }
+    pmm_free_run(buf, 33u);
+}
+
 /* What a disk that passed its reset leaves in the task file: diagnostic code 1
  * and the ATA signature. Any other port reads idle and ready. */
 static uint8_t s_ata_fake_diag = 0x01u;
@@ -1314,22 +1585,283 @@ static void ata_fake_port_out(uint16_t port, uint8_t val)
  * (performance pass 7 P2). */
 static void test_ata_reset_logged_after_channel_given(void)
 {
-    static const struct ata_test_io io = { ata_fake_port_in, ata_fake_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_fake_port_in, ata_fake_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
-    int rc;
+    int rc, held;
 
     TEST_KLOG_SUPPRESS("ata");
     s_ata_fake_was_reset = 0;
     (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 200u);
     ata_test_set_io(&io);
     rc = ata_flush();
+    held = ata_test_reset_logged_held();
+    ata_test_set_io((const struct ata_test_io *)0);
     (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
     TEST_ASSERT_EQ((uint64_t)(int64_t)rc, 0ull, "a flush on a channel left busy completes");
     TEST_ASSERT(s_ata_fake_was_reset, "after resetting the channel");
-    TEST_ASSERT_EQ((uint64_t)(int64_t)ata_test_reset_logged_held(), 0ull,
-                   "and logs the reset with the channel given back");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)held, 0ull, "and logs the reset with the channel given back");
+}
+
+/* A disk that never offers the data asked for: it may yet. Until a reset its status is s_ata_quiet. */
+static uint8_t s_ata_quiet;
+static uint32_t s_ata_quiet_resets;
+static int s_ata_reset_at_command;
+static void ata_quiet_port_out(uint16_t port, uint8_t val)
+{
+    if (port == 0x3F6u && (val & 0x04u))
+        s_ata_quiet_resets++;
+    if (port == 0x1F7u) {
+        s_ata_fake_commands++;
+        s_ata_reset_at_command = (int)s_ata_quiet_resets;
+    }
+}
+
+static uint8_t ata_quiet_port_in(uint16_t port)
+{
+    if (port == 0x1F7u && s_ata_fake_commands == 1 && s_ata_quiet_resets == 0)
+        return s_ata_quiet;
+    return ata_after_reset_in(port);
+}
+
+static void ata_late_data(uint8_t quiet)
+{
+    static const struct ata_test_io io = { ata_quiet_port_in, ata_quiet_port_out, ata_fake_stall, 0, 0 };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    static uint8_t sector[512];
+    int first, second;
+
+    TEST_KLOG_SUPPRESS("ata");
+    (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 200u);
+    ata_test_set_io(&io);
+    s_ata_fake_diag = 0x01u;
+    s_ata_fake_head = 0xA0u;
+    s_ata_fake_commands = 0;
+    s_ata_quiet_resets = 0;
+    s_ata_quiet = quiet;
+    first = ata_read_sectors(0, 1, sector);
+    s_ata_quiet = 0x40u;                            /* ready again, its data still to come */
+    second = ata_flush();
     ata_test_set_io((const struct ata_test_io *)0);
+    (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+    TEST_ASSERT_EQ((uint64_t)(int64_t)first, (uint64_t)(int64_t)-1, "a read with no data fails");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)second, 0ull, "the next command runs");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)s_ata_fake_commands, 2ull, "each was sent once");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)s_ata_reset_at_command, 1ull, "after the channel was reset");
+}
+
+static void test_ata_late_data_answers_no_other_command(void)
+{
+    ata_late_data(0x40u);       /* ready all the while */
+    ata_late_data(0x80u);       /* busy until the time ran out */
+}
+
+/* A disk that moves all the data of a command and then reads s_ata_quiet until it is reset. */
+static uint32_t s_ata_unended_words;                /* of the first command, still to be moved */
+static uint32_t s_ata_unended_reads;                /* of the status, before a reset */
+static uint8_t ata_unended_port_in(uint16_t port)
+{
+    if (port != 0x1F7u || s_ata_fake_commands != 1 || s_ata_quiet_resets != 0)
+        return ata_after_reset_in(port);
+    s_ata_unended_reads++;
+    return s_ata_unended_words ? 0x48u : s_ata_quiet;
+}
+
+static uint16_t ata_unended_word_in(uint16_t port)
+{
+    (void)port;
+    s_ata_unended_words--;
+    return 0;
+}
+
+static void ata_unended_word_out(uint16_t port, uint16_t val)
+{
+    (void)port;
+    (void)val;
+    s_ata_unended_words--;
+}
+
+/* What only a reset can end is reset by the next command at once. A write or a flush the disk is
+ * still busy with is left to end: here it does, and no reset cuts it off. */
+static void test_ata_unended_command(void)
+{
+    static const struct ata_test_io io = { ata_unended_port_in, ata_quiet_port_out, ata_fake_stall,
+                                           ata_unended_word_in, ata_unended_word_out };
+    static const struct { char op; uint8_t status; uint32_t resets, looks; } rows[] = {
+        { 'r', 0x80u, 1u, 0u }, { 'r', 0x48u, 1u, 0u }, { 'w', 0x48u, 1u, 0u }, { 'f', 0x48u, 1u, 0u },
+        /* An error with data still asked for: after the data, and ('e') in place of it. The second
+         * look is for the log. */
+        { 'r', 0x49u, 1u, 2u }, { 'w', 0x68u, 1u, 2u }, { 'f', 0x49u, 1u, 2u }, { 'e', 0x49u, 1u, 2u },
+        { 'w', 0x80u, 0u, 0u }, { 'f', 0x80u, 0u, 0u }, { 'r', 0x41u, 0u, 0u }, { 'r', 0x49u, 0u, 0u },
+        { 'e', 0x49u, 0u, 0u },
+    };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    static uint8_t sector[512];
+    uint32_t i, reads;
+    int first, second;
+
+    TEST_KLOG_SUPPRESS("ata");
+    s_ata_fake_diag = 0x01u;
+    s_ata_fake_head = 0xA0u;
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 100u);
+        ata_test_set_io(&io);
+        s_ata_fake_commands = 0;
+        s_ata_quiet_resets = 0;
+        s_ata_quiet = rows[i].status;
+        s_ata_unended_words = rows[i].op == 'f' || rows[i].op == 'e' ? 0u : 256u;
+        first = rows[i].op == 'r' || rows[i].op == 'e' ? ata_read_sectors(0, 1, sector)
+              : rows[i].op == 'w' ? ata_write_sectors(0, 1, sector) : ata_flush();
+        if (rows[i].resets == 0)
+            s_ata_quiet = 0x40u;                    /* it ended after all */
+        s_ata_unended_reads = 0;
+        second = ata_flush();
+        reads = s_ata_unended_reads;
+        ata_test_set_io((const struct ata_test_io *)0);
+        (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+        TEST_ASSERT_EQ((uint64_t)(int64_t)first, (uint64_t)(int64_t)-1, "a command that did not end fails");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)second, 0ull, "the next one runs");
+        TEST_ASSERT_EQ(s_ata_quiet_resets, rows[i].resets, "after a reset only where nothing else ends it");
+        TEST_ASSERT(rows[i].resets == 0 || reads == rows[i].looks, "and with no wait before that reset");
+    }
+}
+
+/* A disk that reads 0 for s_ata_blank reads of the status once a sector has moved. */
+static uint32_t s_ata_blank;
+static uint32_t s_ata_blank_ms;                     /* how long such a read takes */
+static uint8_t ata_gone_port_in(uint16_t port)
+{
+    if (port != 0x1F7u)
+        return s_ata_blank ? 0x00u : ata_after_reset_in(port);
+    s_ata_unended_reads++;
+    if (s_ata_unended_words <= 256u && s_ata_blank) {
+        uint64_t until = uptime_ns() + s_ata_blank_ms * 1000000ull;
+
+        s_ata_blank--;
+        while (uptime_ns() < until)
+            ;
+        return 0x00u;
+    }
+    return s_ata_unended_words && s_ata_fake_commands ? 0x48u : 0x40u;
+}
+
+/* A disk gone between two sectors is not waited for, and gets no other command. One that reads 0
+ * in passing is still there, and is not given up when the time runs out on that read. */
+static void test_ata_vanished_disk_is_not_waited_for(void)
+{
+    static const struct ata_test_io io = { ata_gone_port_in, ata_quiet_port_out, ata_fake_stall,
+                                           ata_unended_word_in, ata_unended_word_out };
+    static const struct { int write; uint32_t blank, ms; int rc; } rows[] = {
+        { 0, 0xFFFFFFFFu, 0u, -1 }, { 1, 0xFFFFFFFFu, 0u, -1 }, { 0, 1u, 0u, 0 }, { 1, 1u, 0u, 0 },
+        { 0, 1u, 120u, 0 }, { 1, 1u, 120u, 0 },
+    };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    static uint8_t sectors[1024];
+    uint32_t i, reads;
+    int first, second, commands;
+
+    TEST_KLOG_SUPPRESS("ata");
+    s_ata_fake_diag = 0x01u;
+    s_ata_fake_head = 0xA0u;
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 100u);
+        ata_test_set_io(&io);
+        s_ata_fake_commands = 0;
+        s_ata_quiet_resets = 0;
+        s_ata_unended_reads = 0;
+        s_ata_unended_words = 512u;
+        s_ata_blank = rows[i].blank;
+        s_ata_blank_ms = rows[i].ms;
+        first = rows[i].write ? ata_write_sectors(0, 2, sectors) : ata_read_sectors(0, 2, sectors);
+        reads = s_ata_unended_reads;
+        s_ata_fake_commands = 0;
+        second = ata_flush();
+        commands = s_ata_fake_commands;
+        ata_test_set_io((const struct ata_test_io *)0);
+        (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+        TEST_ASSERT_EQ((uint64_t)(int64_t)first, (uint64_t)(int64_t)rows[i].rc, "a disk that went away fails");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)second, (uint64_t)(int64_t)rows[i].rc, "and so does what comes next");
+        TEST_ASSERT_EQ(s_ata_quiet_resets, rows[i].rc ? 1u : 0u, "after a reset");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)commands, rows[i].rc ? 0ull : 1ull, "with no command sent to it");
+        TEST_ASSERT(rows[i].rc == 0 || reads <= 4u, "and nothing is waited for");
+    }
+}
+
+/* A good master with a slave that shows s_ata_quiet, before its data (s_ata_unended_words 0) or after. */
+static int s_ata_slave_selected;
+static uint32_t s_ata_pair_words;                   /* of the command under way, still to be read */
+static uint8_t ata_pair_port_in(uint16_t port)
+{
+    if (s_ata_quiet_resets != 0)
+        return ata_after_reset_in(port);
+    if (port != 0x1F7u)
+        return 0x00u;
+    s_ata_unended_reads++;
+    if (s_ata_pair_words)
+        return 0x48u;
+    return s_ata_slave_selected ? s_ata_quiet : 0x40u;
+}
+
+static void ata_pair_port_out(uint16_t port, uint8_t val)
+{
+    ata_quiet_port_out(port, val);
+    if (port == 0x1F6u)
+        s_ata_slave_selected = (val & 0x10u) != 0;
+    if (port == 0x1F7u)
+        s_ata_pair_words = val != 0xECu ? 0u : s_ata_slave_selected ? s_ata_unended_words : 256u;
+}
+
+static uint16_t ata_pair_word_in(uint16_t port)
+{
+    (void)port;
+    s_ata_pair_words--;
+    return 1u;
+}
+
+/* What the probe of the slave leaves behind does not hold up the master's first command. */
+static void test_ata_failed_slave_holds_up_no_master(void)
+{
+    static const struct ata_test_io io = { ata_pair_port_in, ata_pair_port_out, ata_fake_stall, ata_pair_word_in, 0 };
+    static const struct { uint8_t status; uint32_t words, answered, resets, looks; } rows[] = {
+        { 0x80u, 0u, 2u, 1u, 0u },          /* busy for good */
+        { 0x40u, 0u, 2u, 1u, 0u },          /* its data never comes */
+        { 0x49u, 0u, 2u, 1u, 2u },          /* refused, and asking for data: before it, and after */
+        { 0x49u, 256u, 2u, 1u, 2u },
+        { 0x48u, 256u, 2u, 1u, 0u },        /* read, and still asking to be read */
+        { 0x80u, 256u, 2u, 1u, 0u },        /* read, and then busy for good */
+        { 0x41u, 0u, 2u, 0u, 1u },          /* refused, and done */
+        { 0xFFu, 0u, 1u, 0u, 1u },          /* not there, on a floating bus */
+    };
+    const struct ata_drive *d = ata_get_drive(0);
+    int was_present = d ? d->present : 0;
+    uint32_t i, answered, reads;
+    int rc;
+
+    TEST_KLOG_SUPPRESS("ata");
+    s_ata_fake_diag = 0x01u;
+    s_ata_fake_head = 0xA0u;
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        ata_test_set_io(&io);
+        (void)ata_test_state(0);
+        s_ata_quiet_resets = 0;
+        s_ata_pair_words = 0;
+        s_ata_quiet = rows[i].status;
+        s_ata_unended_words = rows[i].words;
+        answered = ata_test_probe();
+        (void)ata_test_channel(1, ATA_TEST_SKEW_NONE, 100u);
+        s_ata_unended_reads = 0;
+        rc = ata_flush();
+        reads = s_ata_unended_reads;
+        ata_test_set_io((const struct ata_test_io *)0);
+        (void)ata_test_channel(was_present, ATA_TEST_SKEW_NONE, 5000u);
+        TEST_ASSERT_EQ(answered, rows[i].answered, "drives that answered");
+        TEST_ASSERT_EQ((uint64_t)(int64_t)rc, 0ull, "the master's first command runs");
+        TEST_ASSERT_EQ(s_ata_quiet_resets, rows[i].resets, "after a reset where the slave needs one");
+        TEST_ASSERT(rows[i].resets == 0 || reads == rows[i].looks, "with no wait before it");
+    }
 }
 
 /* A channel busy until reset that notes when the reset was asserted, when it
@@ -1372,8 +1904,8 @@ static void ata_timed_port_out(uint16_t port, uint8_t val)
  * is, without a second reset. */
 static void test_ata_reset_is_proven_by_the_diagnostic(void)
 {
-    static const struct ata_test_io bad_io = { ata_fake_port_in, ata_fake_port_out, ata_fake_stall };
-    static const struct ata_test_io slow_io = { ata_timed_port_in, ata_timed_port_out, ata_fake_stall };
+    static const struct ata_test_io bad_io = { ata_fake_port_in, ata_fake_port_out, ata_fake_stall, 0, 0 };
+    static const struct ata_test_io slow_io = { ata_timed_port_in, ata_timed_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     int first, second, head, passed, slow, slow2, aged, after, late;
@@ -1441,7 +1973,7 @@ static void test_ata_reset_is_proven_by_the_diagnostic(void)
  * owner resets again, and none reads a status or issues a command. */
 static void test_ata_unmeasured_reset_is_not_trusted(void)
 {
-    static const struct ata_test_io io = { ata_timed_port_in, ata_timed_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_timed_port_in, ata_timed_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     int first, second, third;
@@ -1478,7 +2010,7 @@ static void test_ata_unmeasured_reset_is_not_trusted(void)
  * controller may ignore a shorter reset or show a passing idle status. */
 static void test_ata_reset_keeps_the_standard_times(void)
 {
-    static const struct ata_test_io io = { ata_timed_port_in, ata_timed_port_out, 0 };
+    static const struct ata_test_io io = { ata_timed_port_in, ata_timed_port_out, 0, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     int rc;
@@ -1505,7 +2037,7 @@ static void test_ata_reset_keeps_the_standard_times(void)
  * next caller resets at once instead of waiting on a channel known stuck. */
 static void test_ata_reset_fits_the_deadline(void)
 {
-    static const struct ata_test_io io = { ata_timed_port_in, ata_timed_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_timed_port_in, ata_timed_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     uint64_t late_reset;
@@ -1557,7 +2089,7 @@ static uint8_t ata_busy_drq_port_in(uint16_t port)
  * returning 512 bytes the device never offered. */
 static void test_ata_drq_while_busy_moves_no_data(void)
 {
-    static const struct ata_test_io io = { ata_busy_drq_port_in, ata_late_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_busy_drq_port_in, ata_late_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     uint8_t buf[512] = { 0 };
@@ -1603,7 +2135,7 @@ static void ata_slow_port_out(uint16_t port, uint8_t val)
  * of status reads: the flush is bounded by time, not by the read count. */
 static void test_ata_slow_flush_completes(void)
 {
-    static const struct ata_test_io io = { ata_slow_port_in, ata_slow_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_slow_port_in, ata_slow_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     int rc;
@@ -1623,7 +2155,7 @@ static void test_ata_slow_flush_completes(void)
  * answers (performance pass at f29c23b1b, P2). */
 static void test_ata_deadline_covers_the_command(void)
 {
-    static const struct ata_test_io io = { ata_slow_port_in, ata_slow_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_slow_port_in, ata_slow_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     uint64_t start, ms;
@@ -1664,7 +2196,7 @@ static uint8_t ata_late_port_in(uint16_t port)
  * command, though the device is ready for one. */
 static void test_ata_no_command_after_the_deadline(void)
 {
-    static const struct ata_test_io io = { ata_late_port_in, ata_late_port_out, ata_fake_stall };
+    static const struct ata_test_io io = { ata_late_port_in, ata_late_port_out, ata_fake_stall, 0, 0 };
     const struct ata_drive *d = ata_get_drive(0);
     int was_present = d ? d->present : 0;
     int rc;
@@ -1799,13 +2331,17 @@ static void test_partition_extent_rules(void)
  * deleted while it is written. */
 #define TOLD_PORT "HARDWARE\\AHCI\\Port99"
 
-static uint32_t s_told_left;
+static const struct ahci_port *s_told_port;
+static uint32_t s_told_calls, s_told_whole;
 
-static void told_delete_cb(const char *key_path, uint32_t change_type, const char *value_name, void *ctx)
+static int told_level(const struct ahci_port *p);
+
+/* Called after each write: all that is said of the port is of one state of it. */
+static void told_cb(const char *key_path, uint32_t change_type, const char *value_name, void *ctx)
 {
-    (void)change_type; (void)value_name; (void)ctx;
-    if (s_told_left && --s_told_left == 0)
-        (void)RegDeleteKey(HKEY_LOCAL_MACHINE, strstr(key_path, "HARDWARE"));
+    (void)key_path; (void)change_type; (void)value_name; (void)ctx;
+    s_told_calls++;
+    s_told_whole += told_level(s_told_port) != 0;
 }
 
 static int told_level(const struct ahci_port *p)
@@ -1837,11 +2373,10 @@ static int told_level(const struct ahci_port *p)
 
 static void test_ahci_registry_told(void)
 {
-    enum { HANDLES = 512 };
-    static HKEY all[HANDLES];
     static struct ahci_port port;
     struct ahci_told told = { 0 };
-    uint32_t n, i;
+    char event[16] = "";
+    uint32_t was;
     uint64_t id;
     HKEY k = (HKEY)0;
 
@@ -1853,58 +2388,121 @@ static void test_ahci_registry_told(void)
     port.is_atapi = 1;
     __builtin_memcpy(port.model, "PLUGGED", 8);
     __builtin_memcpy(port.serial, "S1", 3);
+    was = registry_test_value_pool_swap(REG_VALUE_POOL_SIZE - 4u);
+    ahci_tell_port(&port, &told);
+    (void)registry_test_value_pool_swap(was);
+    TEST_ASSERT(RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT "\\Errors", 0, KEY_READ, &k) != ERROR_SUCCESS,
+                "room for four counts of five: none is told");
     ahci_tell_port(&port, &told);
     TEST_ASSERT(RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT "\\HotPlug", 0, KEY_READ, &k) != ERROR_SUCCESS,
                 "no drive has come or gone: no event");
     TEST_ASSERT_EQ(RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT "\\Errors", 0, KEY_READ, &k), ERROR_SUCCESS,
-                   "the counts are there from the start");
+                   "the counts are there when there is room");
 
     port.active = 1;
     port.changes++;
     port.errors = (struct ahci_error_counters){ 1, 2, 3, 4, 5 };
-    for (n = 0; n < HANDLES; n++)
-        if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, "HARDWARE", 0, KEY_READ, &all[n]) != ERROR_SUCCESS)
-            break;
-    TEST_ASSERT(n && n < HANDLES, "no handle is left");
+    was = registry_test_value_pool_swap(REG_VALUE_POOL_SIZE - 4u);
     ahci_tell_port(&port, &told);
-    while (n)
-        (void)RegCloseKey(all[--n]);
+    (void)registry_test_value_pool_swap(was);
     (void)RegCloseKey(k);
-    TEST_ASSERT(!told_level(&port), "so nothing is written");
+    TEST_ASSERT(RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT "\\HotPlug", 0, KEY_READ, &k) != ERROR_SUCCESS,
+                "room for four values of five: nothing is said of the drive");
     ahci_tell_port(&port, &told);
     TEST_ASSERT(told_level(&port), "the next run writes the drive, by its own sectors, and the counts");
 
-    (void)RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT, 0, KEY_ALL_ACCESS, &k);
-    id = reg_notify_register(k, REG_NOTIFY_CHANGE_LAST_SET, 1, told_delete_cb, NULL, 0);
+    (void)RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT "\\HotPlug", 0, KEY_ALL_ACCESS, &k);
+    id = reg_notify_register(k, REG_NOTIFY_CHANGE_LAST_SET, 0, told_cb, NULL, 0);
     TEST_ASSERT(id != 0, "a watcher");
-    for (i = 1; i < 10; i++) {
-        if (i == 5)
-            continue;       /* the last write of a key: nothing is left to fail */
-        port.changes++;
-        port.model[0]++;
-        port.errors.cmd_failures++;
-        s_told_left = i;
-        ahci_tell_port(&port, &told);
-        TEST_ASSERT(s_told_left == 0 && !told_level(&port), "a key deleted while it is written is not level");
-        ahci_tell_port(&port, &told);
-        TEST_ASSERT(told_level(&port), "until the next run");
-    }
+    s_told_port = &port;
+    s_told_calls = s_told_whole = 0;
+    port.changes++;
+    port.model[0]++;
+    port.serial[0]++;
+    ahci_tell_port(&port, &told);
+    TEST_ASSERT(s_told_calls == 1u && s_told_whole == 1u, "another drive is told in one step");
+    port.errors.cmd_failures++;
+    ahci_tell_port(&port, &told);
+    TEST_ASSERT(s_told_calls == 1u && told_level(&port), "a count alone says nothing of the drive");
     (void)RegUnregisterNotify(id);
     (void)RegCloseKey(k);
 
-    port.active = 0;        /* put out of use by a command that would not end */
     port.errors.link_resets++;
-    port.changes++;
+    was = port.changes;
+    ahci_port_retire(&port);        /* as after a command that would not end */
+    TEST_ASSERT(!port.active && port.retired == 1u && port.changes == was + 1u, "out of use for good, one change");
+    TEST_ASSERT_EQ(port_issue_cmd(&port, 3), -1, "it takes no command");
     ahci_tell_port(&port, &told);
-    TEST_ASSERT(told_level(&port), "a port out of use is told too");
+    (void)RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT "\\HotPlug", 0, KEY_READ, &k);
+    TEST_ASSERT(RegGetString(k, "Event", event, sizeof(event)) == ERROR_SUCCESS && strcmp(event, "Removed") == 0 &&
+                    told_level(&port), "its drive is gone");
+    (void)RegCloseKey(k);
     (void)RegDeleteTree(HKEY_LOCAL_MACHINE, TOLD_PORT);
     ahci_tell_port(&port, &told);
     TEST_ASSERT(RegOpenKeyEx(HKEY_LOCAL_MACHINE, TOLD_PORT, 0, KEY_READ, &k) != ERROR_SUCCESS,
                 "what has not changed is not written again");
 }
 
+/* A device may name the most bytes it takes in one request. */
+static void test_virtio_blk_piece(void)
+{
+    TEST_ASSERT_EQ(virtio_blk_piece(0, 512u, 128u), 128u, "a device with no limit takes it whole");
+    TEST_ASSERT_EQ(virtio_blk_piece(4096u, 512u, 128u), 8u, "one of 4 KiB takes eight sectors");
+    TEST_ASSERT_EQ(virtio_blk_piece(4096u, 512u, 3u), 3u, "and a shorter rest whole");
+    TEST_ASSERT_EQ(virtio_blk_piece(5000u, 4096u, 2u), 1u, "only whole blocks");
+    TEST_ASSERT_EQ(virtio_blk_piece(100u, 512u, 2u), 2u, "a limit below one block leaves the driver to refuse it");
+}
+
+/* A disk request is timed by the clock's TSC rate and by no other. */
+static void test_virtio_latency_follows_clock(void)
+{
+    const struct latency_hist *h = &lat_hists[LAT_TYPE_DISCARD];
+    int had = mono_clock_source_stopped(MONO_SRC_TSC);
+    uint64_t per_us, rate;
+    uint32_t before, after;
+
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 0);
+    rate = boot_timing_tsc_freq() / 1000000u;
+    per_us = blk_tsc_per_us();
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 1);
+    before = h->total_requests;
+    latency_record(rdtsc_read(), LAT_TYPE_DISCARD);
+    after = h->total_requests;
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, had);
+    TEST_ASSERT_EQ(per_us, rate, "the disk driver has no rate of its own");
+    TEST_ASSERT_EQ(after, before, "a refused TSC records no latency");
+}
+
+/* The spin saves an interrupt of a few microseconds. Without a rate it would end
+ * by its looks, and take longer than the interrupt. */
+static void test_hybrid_spin_needs_a_rate(void)
+{
+    static struct virtq_used used;
+    struct virtqueue vq = { .size = 0 };
+    int was = mono_clock_source_stopped(MONO_SRC_TSC), empty, done;
+    unsigned long flags = local_irq_save();
+    uint32_t reads, cpu = smp_cpu_id();
+
+    vq.used = &used;
+    used.idx = 0;
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 1);
+    smp_wait_test_freeze(cpu, 1000u);
+    reads = smp_wait_test_reads();
+    empty = hybrid_spin_poll(&vq, 4u);
+    reads = smp_wait_test_reads() - reads;
+    used.idx = 1u;
+    done = hybrid_spin_poll(&vq, 4u);
+    smp_wait_test_freeze(cpu, 0);
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, was);
+    local_irq_restore(flags);
+    TEST_ASSERT_EQ(empty, 0, "a request that is not done waits for its interrupt");
+    TEST_ASSERT(reads <= 1u, "at once, without a spin");
+    TEST_ASSERT_EQ(done, 1, "one that is done is seen");
+}
+
 void test_register_storage(void)
 {
+    test_suite_register_cat("VirtIO: a request is cut to the device's limit", test_virtio_blk_piece, TEST_CAT_STORAGE);
     test_suite_register_cat("AHCI: the registry is told of a port", test_ahci_registry_told, TEST_CAT_STORAGE);
     test_suite_register_cat("partition: one extended container is walked once",
                             test_mbr_duplicate_extended, TEST_CAT_STORAGE);
@@ -1944,6 +2542,21 @@ void test_register_storage(void)
                             test_ata_deadline_covers_the_command, TEST_CAT_STORAGE);
     test_suite_register_cat("Storage: no ATA command starts past the deadline",
                             test_ata_no_command_after_the_deadline, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: the ATA probe leaves a failed channel alone",
+                            test_ata_probe_leaves_a_failed_channel, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: an ATA read counts once it ended",
+                            test_ata_read_counts_once_it_ended, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: an ATA stand-in keeps the state", test_ata_stand_in_keeps_state,
+                            TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: an ATA write of any count", test_ata_write_of_any_count, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: an ATA read of any count", test_ata_read_of_any_count, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: late ATA data answers no other command",
+                            test_ata_late_data_answers_no_other_command, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: an ATA command that never ended", test_ata_unended_command, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: a failed ATA slave holds up no master",
+                            test_ata_failed_slave_holds_up_no_master, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: a vanished ATA disk is not waited for",
+                            test_ata_vanished_disk_is_not_waited_for, TEST_CAT_STORAGE);
     test_suite_register_cat("Storage: an ATA command ending in ERR fails", test_ata_command_result_reads_errors,
                             TEST_CAT_STORAGE);
     test_suite_register_cat("Storage: VirtIO layout is checked", test_virtio_untrusted_layout,
@@ -1994,6 +2607,10 @@ void test_register_storage(void)
                             test_ahci_link_storage_attempt, TEST_CAT_STORAGE);
     test_suite_register_cat("Storage: AHCI read", test_ahci_read, TEST_CAT_STORAGE);
     test_suite_register_cat("Storage: VirtIO read", test_virtio_read, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: no disk spin without a rate",
+                            test_hybrid_spin_needs_a_rate, TEST_CAT_STORAGE);
+    test_suite_register_cat("Storage: VirtIO latency follows the clock",
+                            test_virtio_latency_follows_clock, TEST_CAT_STORAGE);
 }
 
 #endif /* KERNEL_TESTS */

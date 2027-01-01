@@ -15,6 +15,17 @@ import review_pin as rp  # noqa: E402
 GOOD = (REPO / ".conclave/reviewers.toml").read_text()
 
 
+@pytest.fixture
+def tmp_path():
+    """A short folder: under pytest's own long one a pass directory would be made in the folder for long bases
+    (scripts/lib/pass-dir.sh), and the checks here of reviews/.cp would look at a place nothing is made in."""
+    import shutil
+    import tempfile
+    made = pathlib.Path(tempfile.mkdtemp(prefix="rp", dir="/tmp"))
+    yield made
+    shutil.rmtree(made, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
 def _own_git_config(monkeypatch):
     """Every git these tests start, directly or through the dispatchers, reads no config of the operator's:
@@ -228,6 +239,7 @@ fs.writeFileSync(process.env.FAKE_PROMPT_OUT + '.argv', JSON.stringify(tail));
 process.stdout.write('[codex] prompt: ' + prompt + '\\n# Codex Adversarial Review\\n\\n');
 process.stdout.write(fs.readFileSync(process.env.FAKE_REVIEW, 'utf8'));
 """
+COMPANION_THAT_REVIEWS = FAKE_COMPANION
 
 
 def _fixture_repo(tmp_path):
@@ -284,6 +296,112 @@ def test_the_dispatcher_appends_the_lenses_and_passes_a_review_with_every_verdic
     assert "- plan-delivery: " in prompt and "- record: " in prompt and "HIGHEST: none" in prompt
     log = next((tmp_path / "reviews").glob("*-completion-direct.out")).read_text()
     assert log.rstrip().endswith("Turn completed (rc=0)")
+
+
+REFUSING = ("console.log('[codex] Codex error: This content was flagged for possible cybersecurity risk.'); "
+            "process.exit(1);")
+FAKE_AGY = """#!/usr/bin/env bash
+[ "$1" != usage ] || { printf 'Gemini Models\\tWeekly\\t%s%%\\n' "$FAKE_LEFT"; exit 0; }
+printf '%s\\n' "$@" > "$FAKE_AGY_ARGS"
+cat "$FAKE_REVIEW"
+"""
+
+
+def _refused_twice(tmp_path, monkeypatch, left="50"):
+    """A completion pass refused twice on one candidate, with a fake agy on PATH; the rows of its manifest."""
+    rows = _with_agy(tmp_path, monkeypatch, REFUSING, left)
+    first, _ = _dispatch(tmp_path, "completion", "")
+    second, _ = _dispatch(tmp_path, "completion", "")
+    assert "REFUSED" in first.stdout + first.stderr and "FALLBACK --" in second.stdout + second.stderr
+    return rows
+
+
+def test_the_third_pass_after_two_refusals_on_one_candidate_goes_to_the_fallback(tmp_path, monkeypatch):
+    import datetime
+    rows = _refused_twice(tmp_path, monkeypatch)
+    assert [(r["rc"], r["provider_refused"], r.get("reviewer")) for r in rows()] == [(1, True, None)] * 2
+    pin = _pin()
+    full = "\n".join(f"LENS {n}: clean" for n in pin["lenses"]["completion"]) + "\nHIGHEST: none\n"
+    third, _ = _dispatch(tmp_path, "completion", full)
+    assert third.returncode == 0, third.stderr
+    row = rows()[-1]
+    assert (row["reviewer"], row["highest"], len(row["refusals"])) == (pin["fallback"]["model"], "none", 2)
+    assert {r["head"] for r in row["refusals"]} == {row["head"]} and "fallback_end" not in row
+    asked = (tmp_path / "agy.txt").read_text()
+    assert "--sandbox" in asked and "--effort=high" in asked and "- plan-delivery: " in asked and "Review it." in asked
+    monkeypatch.setenv("REVIEW_AFTER_REFUSALS", datetime.date.today().isoformat())
+    assert _dispatch(tmp_path, "completion", full)[0].returncode == 1       # sent to the first reviewer, refused again
+
+
+def test_a_fallback_that_cannot_review_says_how_it_ended(tmp_path, monkeypatch):
+    rows = _refused_twice(tmp_path, monkeypatch)
+    assert _dispatch(tmp_path, "completion", "I cannot help with this.\n")[0].returncode == 3
+    monkeypatch.setenv("FAKE_LEFT", "0")
+    assert _dispatch(tmp_path, "completion", "never asked\n")[0].returncode == 1
+    assert [(r["fallback_end"], r["provider_refused"]) for r in rows()[2:]] == [("no verdict", False), ("no usage", False)]
+
+
+NO_USAGE = ("console.log(\"[codex] Codex error: You've hit your usage limit. Try again at 02:03.\"); "
+            "process.exit(1);")
+
+
+def _with_agy(tmp_path, monkeypatch, companion, left="50"):
+    """A fake agy on PATH beside a companion that answers `companion`; the finished rows of the manifest."""
+    import json
+    import os
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "agy").write_text(FAKE_AGY)
+    (bin_dir / "agy").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_LEFT", left)
+    monkeypatch.setenv("FAKE_AGY_ARGS", str(tmp_path / "agy.txt"))
+    monkeypatch.setitem(globals(), "FAKE_COMPANION", companion)
+    return lambda: [r for r in map(json.loads, (tmp_path / "reviews/manifest.jsonl").read_text().splitlines()) if "rc" in r]
+
+
+def test_a_pass_codex_has_no_usage_for_is_read_by_the_fallback_at_once(tmp_path, monkeypatch):
+    rows = _with_agy(tmp_path, monkeypatch, NO_USAGE)
+    pin = _pin()
+    full = "\n".join(f"LENS {n}: clean" for n in pin["lenses"]["completion"]) + "\nHIGHEST: none\n"
+    done, _ = _dispatch(tmp_path, "completion", full)
+    assert done.returncode == 0, done.stderr
+    assert [(r["rc"], r["reviewer"], [w["why"] for w in r["refusals"]], r["highest"]) for r in rows()] == [
+        (0, pin["fallback"]["model"], ["usage"], "none")]
+    assert "Review it." in (tmp_path / "agy.txt").read_text()
+    # Codex has usage again: it reads the next pass, whatever the fallback read before.
+    monkeypatch.setitem(globals(), "FAKE_COMPANION", COMPANION_THAT_REVIEWS)
+    assert _dispatch(tmp_path, "completion", full)[0].returncode == 0
+    assert "reviewer" not in rows()[-1]
+
+
+def test_a_kind_outside_the_pin_never_reaches_the_fallback(tmp_path, monkeypatch):
+    _with_agy(tmp_path, monkeypatch, NO_USAGE)
+    assert _dispatch(tmp_path, "adversarial", "never asked\n")[0].returncode == 1
+    assert not (tmp_path / "agy.txt").exists()
+
+
+def test_a_verdict_of_codex_that_quotes_the_limit_stands(tmp_path, monkeypatch):
+    rows = _with_agy(tmp_path, monkeypatch, COMPANION_THAT_REVIEWS)
+    full = "\n".join(f"LENS {n}: clean" for n in _pin()["lenses"]["completion"]) + "\nHIGHEST: none\n"
+    quoted = "[codex] Codex error: You've hit your usage limit.\n" + full
+    assert _dispatch(tmp_path, "completion", quoted)[0].returncode == 0
+    assert "reviewer" not in rows()[-1] and not (tmp_path / "agy.txt").exists()
+
+
+def test_no_usage_at_either_reviewer_is_on_the_receipt(tmp_path, monkeypatch):
+    rows = _with_agy(tmp_path, monkeypatch, NO_USAGE, left="0")
+    assert _dispatch(tmp_path, "completion", "never asked\n")[0].returncode == 1
+    assert [(r["fallback_end"], r["provider_refused"], len(r["refusals"])) for r in rows()] == [("no usage", False, 1)]
+
+
+def test_two_passes_that_failed_otherwise_never_reach_the_fallback(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setitem(globals(), "FAKE_COMPANION", "console.log('[codex] Codex error: stream disconnected'); process.exit(1);")
+    for _ in range(3):
+        assert _dispatch(tmp_path, "completion", "")[0].returncode == 1
+    rows = map(json.loads, (tmp_path / "reviews/manifest.jsonl").read_text().splitlines())
+    assert not [r for r in rows if r.get("reviewer")]
 
 
 def test_refusal_a_review_that_skips_a_lens_is_incomplete_not_clean(tmp_path):

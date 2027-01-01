@@ -34,6 +34,9 @@ Environment:
   SMOKE_KEEP_DISK=1  Second boot of the same machine: keep the previous
                  run's disk and variable store instead of a fresh image.
   SMOKE_TREND_BOOTS=N  Require X:\Perf\boot-trend.json to hold N boots.
+  SMOKE_BOOT_NUMBER=N  Require the registry's saved boot number to be N.
+                 Without SMOKE_SHUTDOWN the machine is cut off only once the
+                 settings of this boot are saved.
   SMOKE_MACHINE  QEMU machine type (default: QEMU's own). The release boots
                  q35, the machine docs/getting-started/qemu.md tells people to use.
   SMOKE_DESKTOP=1  Also require the wallpaper, the icon pack and the compositor
@@ -562,6 +565,31 @@ kernel_reached_checks() {
     echo -e "  ${GREEN}✓${NC} Phase 1 runs high: RIP resolves to boot_phase1 in this build's kernel.debug"
 }
 
+# What the kernel wrote on C: also reads with the host reader (tools/ixfs-mount), its last commit
+# included, which a machine stopped without a shutdown may hold in the journal only.
+host_reader_check() {
+    local part out commits=0
+    grep -qF 'mounted "IXFS" at C:' "$STRIPPED_LOG" || return 0
+    if ! gcc -O2 -std=c11 -D_FILE_OFFSET_BITS=64 -I "$REPO_ROOT/include" -o "$BUILD/ixfs-read" \
+         "$REPO_ROOT"/tools/ixfs-mount/{test_ixfs_core,ixfs-core,ixfs-disk}.c; then
+        echo -e "${RED}SMOKE TEST FAILED: the host IXFS reader does not compile${NC}"; exit 1
+    fi
+    for part in $(sed -n 's/.*blk: Disk 0, Partition \([0-9]*\): IXFS.*/\1/p' "$STRIPPED_LOG" | sort -u); do
+        if ! out=$(timeout 60 "$BUILD/ixfs-read" "$DISK" "$part" 2>&1) || grep -q '^ixfs:' <<< "$out"; then
+            echo -e "${RED}SMOKE TEST FAILED: the host reader cannot read partition $part as the kernel left it${NC}"
+            grep -E '^ixfs:|could not|Failed' <<< "$out" | sed 's/^/    /' | head -5
+            exit 1
+        fi
+        part=$(sed -n 's/^Last commit: //p' <<< "$out")
+        [ "${part:-0}" -le "$commits" ] || commits=$part
+    done
+    # A first boot that is cut off early has changed no file. One that shut down has saved the registry.
+    if [ "$commits" -eq 0 ] && [ "$SHUTDOWN" = "1" ]; then
+        echo -e "${RED}SMOKE TEST FAILED: the host reader found no commit of the kernel's on C:${NC}"; exit 1
+    fi
+    echo -e "  ${GREEN}✓${NC} the host reader reads C: as the kernel left it (commit $commits)"
+}
+
 # The wrong-map transcript: the control build said so, the check refused it, and
 # neither a passed check nor any kernel output follows.
 HW_FAIL_MSG=""
@@ -833,6 +861,13 @@ TREND_BOOTS="${SMOKE_TREND_BOOTS:-}"
 case "$TREND_BOOTS" in
     ''|[1-9]|[1-9][0-9]) ;;
     *) echo -e "${RED}SMOKE TEST FAILED: SMOKE_TREND_BOOTS=$TREND_BOOTS is not a boot count from 1 to 99${NC}"; exit 1 ;;
+esac
+# SMOKE_BOOT_NUMBER=N: the number comes from the SYSTEM hive the last boot saved,
+# so the wrong one means settings did not survive how that boot ended.
+BOOT_NUMBER="${SMOKE_BOOT_NUMBER:-}"
+case "$BOOT_NUMBER" in
+    ''|[1-9]|[1-9][0-9]) ;;
+    *) echo -e "${RED}SMOKE TEST FAILED: SMOKE_BOOT_NUMBER=$BOOT_NUMBER is not a boot number from 1 to 99${NC}"; exit 1 ;;
 esac
 if { [ -n "$STORE_RECORD" ] && [ "$STORE_RECORD" != "written" ]; } || [ "${SMOKE_MENU:-0}" = "saved" ] || [ "$KEEP_DISK" = "1" ]; then
     REUSED_VARS=1
@@ -1129,7 +1164,8 @@ EBS_FAIL="${SMOKE_EBS_FAIL:-0}"
 EBS_NORESET="${SMOKE_EBS_NORESET:-0}"
 LOWRES_MODE="${SMOKE_LOWRES_MODE:-640x480}"
 FORCE_MODE="${SMOKE_FORCE_MODE:-}"
-# SMOKE_DEGRADE=rtc|fb forces one non-critical init to fail (resilient-boot roadmap):
+# SMOKE_DEGRADE=rtc|fb|kworker forces one non-critical init to fail (resilient-boot roadmap;
+# kworker: the system worker is refused once, must be made later and run the jobs that waited):
 # the fixture boot.conf carries cmdline=test_fail_<name>=1, and the leg passes
 # only when the boot STILL reaches the prompt AND serial names the failure
 # twice -- at the moment it happens and in the end-of-boot summary.
@@ -1191,8 +1227,8 @@ if { [ -n "$CT_MODE" ] || [ "$CRASH_TEST" = double-cut ]; } && [ "${SMOKE_SMP:-2
     echo -e "${RED}SMOKE TEST FAILED: SMOKE_CRASH_TEST=$CRASH_TEST needs SMOKE_SMP >= 2 (got: ${SMOKE_SMP})${NC}"; exit 1
 fi
 case "$DEGRADE" in
-    ""|rtc|fb) ;;
-    *) echo -e "${RED}SMOKE TEST FAILED: SMOKE_DEGRADE must be rtc or fb (got: $DEGRADE)${NC}"; exit 1 ;;
+    ""|rtc|fb|kworker) ;;
+    *) echo -e "${RED}SMOKE TEST FAILED: SMOKE_DEGRADE must be rtc, fb or kworker (got: $DEGRADE)${NC}"; exit 1 ;;
 esac
 # SMOKE_EXPECT_TIER states the REQUIRED outcome rather than merely requiring
 # the two reports to agree. Agreement alone accepts a downgrade: raising the
@@ -1581,6 +1617,11 @@ fi
 if [ -n "$TREND_BOOTS" ]; then
     PASS_PATTERNS_ALL+=('boot_trend: wrote X:\Perf\boot-trend.json (')
 fi
+# The saving thread runs a few seconds after the prompt. A leg that ends with the
+# power button does not wait for it: the last save at shutdown is what it proves.
+if [ -n "$BOOT_NUMBER" ] && [ "$SHUTDOWN" != "1" ]; then
+    PASS_PATTERNS_ALL+=("hive: Saved 'C:\\Impossible\\System\\Config\\Registry\\SYSTEM.hive'")
+fi
 
 # Boot the canonical GPT image via AHCI (matches Makefile run: target).
 QEMU_FLAGS=(
@@ -1801,6 +1842,15 @@ elif [ "$BOOT_PASSED" = true ] && [ -z "${SMOKE_NO_GRACE:-}" ] && [ -z "$CT_END"
     sleep "$GRACE_SEC"
     strip_ansi
     printf "\r"
+fi
+
+# The worker's retry may come after the prompt: wait for its last line, 20 s at most.
+if [ "$BOOT_PASSED" = true ] && [ "$DEGRADE" = "kworker" ]; then
+    for _ in $(seq 1 40); do
+        grep -qaF "waiting jobs run" "$SERIAL_LOG" 2>/dev/null && break
+        sleep 0.5
+    done
+    strip_ansi
 fi
 
 # A guest that reset sits paused under -no-reboot, its transcript as whole as a halt's.
@@ -2120,6 +2170,22 @@ if [ -n "$DEGRADE" ] && [ "$BOOT_PASSED" = true ]; then
     if ! grep -qF "test_fail_${DEGRADE}=1" "$STRIPPED_LOG" 2>/dev/null; then
         BOOT_PASSED=false; BOOT_FAILED=true
         FAIL_REASON="SMOKE_DEGRADE=$DEGRADE: the injection never fired (cmdline fixture not applied?)"
+    elif [ "$DEGRADE" = "kworker" ]; then
+        # Not a failed subsystem: late. The boot registers four jobs, each once:
+        # Secure Boot check (due after 5 minutes), clock watchdog, time discipline
+        # and disk reports (due after 1 s, so perhaps not yet in the first pass).
+        kw_once() { [ "$(grep -cF "$1" "$STRIPPED_LOG")" = "1" ]; }
+        if kw_once "the system worker could not be made: periodic jobs wait" &&
+           kw_once "SecureBoot drift monitor waits for the system worker" &&
+           kw_once "NTP wall-time discipline applier registered" &&
+           kw_once "system worker made after 1 refusals" &&
+           kw_once "system worker thread started" &&
+           grep -qE "kworker: [23] of 4 waiting jobs run" "$STRIPPED_LOG"; then
+            echo -e "  ${GREEN}✓${NC} the system worker was refused, made later, and ran the jobs that waited"
+        else
+            BOOT_PASSED=false; BOOT_FAILED=true
+            FAIL_REASON="SMOKE_DEGRADE=kworker: the worker was not made later, or the four jobs of the boot did not wait for it once each"
+        fi
     elif ! grep -qF "${DEG_UP}: init failed -- degraded" "$STRIPPED_LOG" 2>/dev/null; then
         BOOT_PASSED=false; BOOT_FAILED=true
         FAIL_REASON="SMOKE_DEGRADE=$DEGRADE: no '${DEG_UP}: init failed -- degraded' line"
@@ -2509,6 +2575,9 @@ if [ -f "$STRIPPED_LOG" ]; then
         if [ "$is_baselined" = false ] && [ "$DEGRADE" = "fb" ]; then
             case "$fail_line" in *"gfx: Framebuffer refused: unsupported pixel format (format 255,"*) is_baselined=true ;; esac
         fi
+        if [ "$is_baselined" = false ] && [ "$DEGRADE" = "kworker" ]; then
+            case "$fail_line" in *"kworker: the system worker could not be made: periodic jobs wait"*) is_baselined=true ;; esac
+        fi
         if [ "$is_baselined" = false ]; then
             UNEXPECTED_FAILS="${UNEXPECTED_FAILS}${fail_line}"$'\n'
         fi
@@ -2586,6 +2655,27 @@ elif [ "$BOOT_PASSED" = true ]; then
             exit 1
         fi
         echo -e "  ${GREEN}✓${NC} boot-trend file holds $TREND_BOOTS boots"
+    fi
+
+    # ---- Saved boot number --------------------------------------------------
+    if [ -n "$BOOT_NUMBER" ]; then
+        if ! grep -qaE "registry: Boot number $BOOT_NUMBER[[:space:]]*$" "$STRIPPED_LOG" 2>/dev/null; then
+            echo -e "${RED}SMOKE TEST FAILED: the registry does not hold boot number $BOOT_NUMBER, so settings did not survive the last boot${NC}"
+            grep -aE 'registry: (Boot number|Hive load)|hive: ' "$STRIPPED_LOG" 2>/dev/null | head -8
+            exit 1
+        fi
+        # Both hives every start writes to, not only the one the number is in. Nothing
+        # is in the third, SOFTWARE, until a program or the user puts something there.
+        if [ "$BOOT_NUMBER" != "1" ]; then
+            for hive in SYSTEM DEFAULT; do
+                if ! grep -qaE "registry: Loaded hive: .*$hive\.hive" "$STRIPPED_LOG" 2>/dev/null; then
+                    echo -e "${RED}SMOKE TEST FAILED: the $hive hive of the last boot was not loaded${NC}"
+                    grep -aE 'registry: (Loaded hive|Hive load)|hive: ' "$STRIPPED_LOG" 2>/dev/null | head -8
+                    exit 1
+                fi
+            done
+        fi
+        echo -e "  ${GREEN}✓${NC} the registry holds boot number $BOOT_NUMBER"
     fi
 
     # ---- Valid-store assertions -------------------------------------------
@@ -2873,6 +2963,7 @@ elif [ "$BOOT_PASSED" = true ]; then
     fi
 
     kernel_reached_checks
+    host_reader_check
     echo ""
     echo -e "${GREEN}══════════════════════════════════════════════════${NC}"
     echo -e "${GREEN}  SMOKE TEST PASSED${NC}"

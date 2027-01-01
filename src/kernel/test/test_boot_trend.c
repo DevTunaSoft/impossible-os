@@ -5,6 +5,8 @@
 
 #include "kernel/test/test.h"
 #include "kernel/boot_trend.h"
+#include "kernel/boot_timing.h"
+#include "kernel/util/json_builder.h"
 
 static void test_median3_basic(void)
 {
@@ -49,8 +51,29 @@ static void test_growth_pct_threshold_boundary(void)
                    "100 -> 116 yields 16%% (warns)");
 }
 
+static int trend_refused(void) { return 0; }
+static int trend_trusted(void) { return 1; }
+
+/* A boot whose TSC was refused adds nothing: zeros would be the measure of the next ones. */
+static void test_trend_entry_needs_times(void)
+{
+    static char out[8192];
+    static boot_step_time_t t[BOOT_TIMING_MAX_STEPS];
+    struct json_builder jb;
+    /* A machine whose TSC has no rate has no times, whoever trusts them. */
+    int have = boot_perf_times(t, trend_trusted) != 0u;
+
+    jb_init(&jb, out, sizeof(out));
+    TEST_ASSERT_EQ(boot_trend_emit_current(&jb, 7u, 8u, trend_refused), 0, "no entry without trusted times");
+    TEST_ASSERT_EQ(jb_pos(&jb), 0u, "and nothing written");
+    TEST_ASSERT_EQ(boot_trend_emit_current(&jb, 7u, 8u, trend_trusted), have, "a boot with them has one");
+    TEST_ASSERT_EQ(jb_pos(&jb) > 0u && out[0] == '{', have, "of its steps");
+}
+
 void test_register_boot_trend(void)
 {
+    test_suite_register_cat("Boot trend: no entry without trusted times",
+        test_trend_entry_needs_times, TEST_CAT_BOOT);
     test_suite_register_cat("Boot trend: median3 truth table",
         test_median3_basic, TEST_CAT_BOOT);
     test_suite_register_cat("Boot trend: growth-pct prior=0 returns 0",

@@ -56,6 +56,8 @@ title: "TODO-03 -- Volume Management & Auto-mount"
 
 ## 1. Filesystem Probe Chain + Drive-Letter Assignment
 
+**Release:** 1
+
 Implement `vfs_probe(blkdev)` as a priority-ordered filesystem probe that auto-assigns drive letters and populates Registry entries. Replace the hardcoded type-field checks in `partition_mount_filesystems()`.
 
 **Files:** `src/kernel/fs/vfs_probe.c` (new), `include/kernel/fs/vfs.h` (extend), `src/kernel/fs/partition.c` (demote)
@@ -71,9 +73,13 @@ Implement `vfs_probe(blkdev)` as a priority-ordered filesystem probe that auto-a
 - [ ] exFAT probe: if detected, log `[VFS] %c: exFAT detected -- driver not yet loaded (TODO)` and skip (driver comes in a later TODO)
 - [ ] ext4/Btrfs probe: same stub log -- detected but not mounted
 - [ ] Log: `[VFS] Mounted %c: (%s, "%s", %llu GB)` for each successful mount
+- [ ] One read that fails or goes wrong hides no volume: the partition tables, the file system probe and the A/B record are read again before they count as absent
+  - `scan_device_in`, `probe_filesystem_in` and `ab_read_meta_copy_k` (`src/kernel/fs/partition.c`) read once today, so one wrong read of sector 0 leaves C: unmounted. Done when each read of a scan in turn goes wrong, as in `test_ixfs_any_read_may_go_wrong_once`, and every volume is still found.
 - [ ] Commit: `"fs: vfs_probe() -- priority probe chain, drive-letter assignment, Registry population"`
 
 ## 2. Boot Mount Sequence Rewrite
+
+**Release:** 1
 
 Replace the hardcoded `partition_mount_filesystems()` call in `boot_storage.c` with `vfs_auto_assign_letters()`. Preserve existing X: (BlackBox) and debug-flag detection behaviour.
 
@@ -98,6 +104,8 @@ Replace the hardcoded `partition_mount_filesystems()` call in `boot_storage.c` w
 
 ## 3. USB Hot-Plug Volume Arrival
 
+**Release:** 1
+
 On USB MSC hot-plug event from the xHCI driver, probe the new block device, auto-assign a drive letter, mount the filesystem, update the File Manager sidebar, and show a desktop toast.
 
 **Files:** `src/kernel/fs/vfs_probe.c` (extend), `src/kernel/main/boot_storage.c` (add hotplug callback), `src/desktop/toast.c` (extend)
@@ -114,6 +122,8 @@ On USB MSC hot-plug event from the xHCI driver, probe the new block device, auto
 
 ## 4. USB Safe Removal
 
+**Release:** 1
+
 Implement safe-remove: tray icon right-click menu → flush + journal + unmount → USB stack port power-down → toast confirmation.
 
 **Files:** `src/desktop/tray.c` (extend), `src/kernel/fs/vfs_probe.c` (extend)
@@ -129,6 +139,8 @@ Implement safe-remove: tray icon right-click menu → flush + journal + unmount 
 
 ## 5. Manual `mount` / `umount` Shell Commands
 
+**Release:** later
+
 Add `mount` and `umount` as built-in shell commands. `mount` with no args prints a drive table. `umount` flushes and unmounts gracefully.
 
 **Files:** `src/shell/cmd_mount.c` (new), `src/shell/shell.c` (register)
@@ -143,6 +155,8 @@ Add `mount` and `umount` as built-in shell commands. `mount` with no args prints
 - [ ] Commit: `"shell: mount/umount commands -- drive table, probe-mount, safe unmount"`
 
 ## 6. Win32 Volume Query APIs
+
+**Release:** 1
 
 Implement `GetLogicalDrives()`, `GetDriveTypeW()`, `GetVolumeInformationW()`, `SetVolumeLabelW()`, and `QueryDosDeviceW()` backed by the Registry entries written in §1.
 
@@ -162,6 +176,8 @@ Implement `GetLogicalDrives()`, `GetDriveTypeW()`, `GetVolumeInformationW()`, `S
 
 ## 7. Optical Drive Handling
 
+**Release:** later
+
 Auto-detect ATAPI/SCSI CD-ROM drives, assign next drive letter, mount as ISO 9660 (read-only). Implement tray-open command. Add autorun stub (disabled by default).
 
 **Files:** `src/kernel/fs/iso9660.c` (new), `include/kernel/fs/iso9660.h` (new), `src/kernel/drivers/ahci/atapi.c` (extend)
@@ -178,6 +194,8 @@ Auto-detect ATAPI/SCSI CD-ROM drives, assign next drive letter, mount as ISO 966
 - [ ] Commit: `"fs: ISO9660/Joliet mount, ATAPI eject, autorun stub (disabled by default)"`
 
 ## 8. Volume Control Ioctls
+
+**Release:** later
 
 Implement `NtFsControlFile` FSCTL codes needed by backup software and system tools: `FSCTL_IS_VOLUME_DIRTY`, `FSCTL_LOCK_VOLUME`, `FSCTL_UNLOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`. Add `ixfs_snapshot_create()` as a VSS shadow copy stub.
 
@@ -198,6 +216,8 @@ Implement `NtFsControlFile` FSCTL codes needed by backup software and system too
 ---
 
 ## 9. Boot-Disk Volume Identity
+
+**Release:** 1
 
 > **Spawned-by:** root
 

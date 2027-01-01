@@ -26,9 +26,12 @@
 
 #include "kernel/timer.h"
 #include "registry.h"
+#include "registry_hive_files.h"
 #include "kernel/mm/heap.h"
 #include "kernel/sched/spinlock.h"
 #include "kernel/sched/mutex.h"
+#include "kernel/sched/event.h"
+#include "kernel/sched/sched.h"
 #include "kernel/time/mono_clock.h"
 #include "kernel/mm/pmm.h"          /* frame-backed key/value pools via the HHDM */
 #include "kernel/nt/nls_cp.h"
@@ -48,7 +51,7 @@
 #include "kernel/uefi_runtime.h"
 #include "kernel/smp.h"
 #include "kernel/sched/irql.h"
-#include "kernel/sched/task.h"            /* thread_current -- who runs a callback */
+#include "kernel/sched/task.h"            /* thread_current -- who runs a callback; the saving thread */
 
 /* ---- String helpers ---- */
 
@@ -79,8 +82,8 @@ static void reg_memcpy(void *dst, const void *src, uint32_t n)
 /* ---- Key/value pools ----
  *
  * Frame-backed, reached through their HHDM aliases -- NOT static arrays. At
- * REG_KEY_POOL_SIZE keys and REG_VALUE_POOL_SIZE values these are ~228 KiB and
- * ~784 KiB, far past the 4 KiB kmalloc bar, and as BSS they were the kernel
+ * REG_KEY_POOL_SIZE keys and REG_VALUE_POOL_SIZE values these are ~870 KiB and
+ * ~3.8 MiB, far past the 4 KiB kmalloc bar, and as BSS they were the kernel
  * image's two largest static consumers (CLAUDE.md: pmm_alloc_contiguous() for
  * anything larger than 4 KiB). Both are NULL until registry_init() allocates
  * them; every pool access is downstream of the NULL-root gate in
@@ -125,6 +128,7 @@ static spinlock_t reg_lock = SPINLOCK_INIT;
 
 /* Keys in use when the pool passed 90%, until the line about it is logged. */
 static uint32_t reg_pool_warn;
+static uint32_t reg_pool_warn_of;
 
 /* The time a stop is recorded under, 0 otherwise: the clock may take a lock of its
  * own, which a CPU stopped for good may hold. Guarded by reg_lock. */
@@ -145,13 +149,12 @@ static uint64_t reg_enter(void)
 
 static void reg_leave(uint64_t flags)
 {
-    uint32_t warn = reg_pool_warn;
+    uint32_t warn = reg_pool_warn, of = reg_pool_warn_of;
 
     reg_pool_warn = 0;
     spin_unlock_irqrestore(&reg_lock, flags);
     if (warn)
-        klog(LOG_WARN, "reg", "key pool at 90%% (%u/%u)",
-             (uint64_t)warn, (uint64_t)REG_KEY_POOL_SIZE);
+        klog(LOG_WARN, "reg", "key pool at 90%% (%u/%u)", (uint64_t)warn, (uint64_t)of);
 }
 
 /* ---- What a change has to tell ----
@@ -234,11 +237,42 @@ static uint32_t reg_fnv1a(const char *name)
     return hash;
 }
 
-/* Compute bucket index from hash */
-static uint32_t reg_bucket(const char *name)
+#ifdef KERNEL_TESTS
+static const struct thread *s_work_thread;
+static uint32_t s_work[REG_WORK_COUNT];
+
+static void reg_work(enum reg_work what)
 {
-    return reg_fnv1a(name) & (REG_CHILD_BUCKETS - 1);
+    const struct thread *t = __atomic_load_n(&s_work_thread, __ATOMIC_RELAXED);
+
+    if (t && t == thread_current())
+        s_work[what]++;
 }
+
+void registry_test_work_begin(void)
+{
+    reg_memset(s_work, 0, sizeof(s_work));
+    __atomic_store_n(&s_work_thread, thread_current(), __ATOMIC_RELAXED);
+}
+
+uint32_t registry_test_work_end(uint32_t out[REG_WORK_COUNT])
+{
+    uint32_t i, all = 0;
+
+    __atomic_store_n(&s_work_thread, (const struct thread *)0, __ATOMIC_RELAXED);
+    for (i = 0; i < REG_WORK_COUNT; i++)
+        all += out[i] = s_work[i];
+    return all;
+}
+
+uint32_t registry_test_name_hash(const char *name)
+{
+    return reg_fnv1a(name);
+}
+#define REG_WORK(what) reg_work(what)
+#else
+#define REG_WORK(what) ((void)0)
+#endif
 
 /* ---- Pool allocators ---- */
 
@@ -257,18 +291,115 @@ static int reg_key_in_pool(const reg_key_t *key)
            (at - base) % sizeof(reg_key_t) == 0;
 }
 
-static reg_key_t *reg_alloc_key(const char *name)
+/* Set once this boot's hives, defaults and number are in, when persistence is on. */
+static uint8_t s_defaults_in;
+static uint8_t hive_table_inited;
+
+/* Whether KEY, or one above it, is gone after this boot. */
+static int reg_is_volatile_locked(const reg_key_t *key)
+{
+    for (; key; key = key->parent)
+        if (key->flags & REG_FLAG_VOLATILE)
+            return 1;
+    return 0;
+}
+
+/* Each hive has room of its own in the pools, by its number in the table; the last is
+ * for what no hive saves, and for everything while persistence is off. The state
+ * of a key says its room, and for one that a fact is in, which of those it is: so the
+ * state of a key below it is known before either is there. Guarded by reg_lock, like
+ * the pools. */
+#define REG_ROOMS        (REG_HIVE_COUNT + 1u)
+#define REG_ROOM_UNSAVED REG_HIVE_COUNT
+
+typedef struct {
+    uint32_t keys[REG_ROOMS];
+    uint32_t values[REG_ROOMS];
+} reg_rooms_t;
+
+static reg_rooms_t s_reg_used;
+
+/* The state of a key NAME: in PARENT, and in a key of STATE that is not there yet. */
+static uint32_t reg_new_state_locked(const reg_key_t *parent, const char *name);
+static uint32_t reg_state_below(uint32_t state, const char *name);
+
+static uint32_t reg_room_of(uint32_t state)
+{
+    return state % REG_ROOMS;
+}
+
+static uint32_t reg_key_state_locked(const reg_key_t *key)
+{
+    return key->flags & REG_FLAG_VOLATILE ? REG_ROOM_UNSAVED : reg_new_state_locked(key->parent, key->name);
+}
+
+static uint32_t reg_min(uint32_t a, uint32_t b)
+{
+    return a < b ? a : b;
+}
+
+static uint32_t reg_keys_limit(uint32_t room)
+{
+    if (!hive_table_inited)
+        return REG_KEY_POOL_SIZE;
+    return room == REG_ROOM_UNSAVED ? REG_KEYS_UNSAVED : REG_KEYS_HIVE + (s_defaults_in ? 0u : REG_KEYS_DEFAULTS);
+}
+
+static uint32_t reg_values_limit(uint32_t room)
+{
+    if (!hive_table_inited)
+        return REG_VALUE_POOL_SIZE;
+    return room == REG_ROOM_UNSAVED ? REG_VALUES_UNSAVED : REG_VALUES_HIVE + (s_defaults_in ? 0u : REG_VALUES_DEFAULTS);
+}
+
+static uint32_t reg_keys_left(uint32_t room)
+{
+    uint32_t limit = reg_keys_limit(room), used = s_reg_used.keys[room], slots = REG_KEY_POOL_SIZE - reg_key_pool_next;
+
+    return hive_table_inited ? reg_min(limit > used ? limit - used : 0u, slots) : slots;
+}
+
+static uint32_t reg_values_left(uint32_t room)
+{
+    uint32_t limit = reg_values_limit(room), used = s_reg_used.values[room];
+    uint32_t slots = REG_VALUE_POOL_SIZE - reg_value_pool_next;
+
+    return hive_table_inited ? reg_min(limit > used ? limit - used : 0u, slots) : slots;
+}
+
+static void reg_rooms_left(reg_rooms_t *left)
+{
+    uint32_t i;
+
+    for (i = 0; i < REG_ROOMS; i++) {
+        left->keys[i] = reg_keys_left(i);
+        left->values[i] = reg_values_left(i);
+    }
+}
+
+/* Take N slots for STATE out of LEFT, the keys or the values of a reg_rooms_t: 0 if
+ * there are not as many. */
+static int reg_take_room(uint32_t left[REG_ROOMS], uint32_t state, uint32_t n)
+{
+    if (left[reg_room_of(state)] < n)
+        return 0;
+    left[reg_room_of(state)] -= n;
+    return 1;
+}
+
+static reg_key_t *reg_alloc_key(const char *name, uint32_t room)
 {
     reg_key_t *k;
 
     /* The pool is frame-backed, so it is NULL until registry_init() has run. */
-    if (!reg_key_pool || reg_key_pool_next >= REG_KEY_POOL_SIZE)
+    if (!reg_key_pool || reg_keys_left(room) == 0)
         return (reg_key_t *)0;
 
     /* reg_leave() logs this: nothing is written to the serial line under the lock. */
-    if (reg_key_pool_next == (REG_KEY_POOL_SIZE * 9) / 10)
-        reg_pool_warn = reg_key_pool_next;
-
+    if (++s_reg_used.keys[room] == reg_keys_limit(room) * 9u / 10u) {
+        reg_pool_warn_of = reg_keys_limit(room);
+        reg_pool_warn = s_reg_used.keys[room];
+    }
     k = &reg_key_pool[reg_key_pool_next++];
     reg_memset(k, 0, sizeof(reg_key_t));
     reg_strcpy(k->name, name, REG_MAX_KEY_NAME + 1);
@@ -329,14 +460,17 @@ static reg_value_t *reg_find_value(const reg_key_t *key, const char *name)
     return (reg_value_t *)0;
 }
 
-/* A new value at the head of the key's list, with no data yet. NULL: pool is full. */
+/* A new value after the others of the key, with no data yet. NULL: pool is full. In that
+ * order a hive is written and read, so an old value keeps its place in the file. */
 static reg_value_t *reg_add_value(reg_key_t *key, const char *name, uint32_t type)
 {
     reg_value_t *v;
     uint16_t *head;
+    uint32_t room = reg_room_of(reg_key_state_locked(key));
 
-    if (!reg_value_pool || reg_value_pool_next >= REG_VALUE_POOL_SIZE)
+    if (!reg_value_pool || reg_values_left(room) == 0)
         return (reg_value_t *)0;
+    s_reg_used.values[room]++;
 
     v = &reg_value_pool[reg_value_pool_next++];
     reg_memset(v, 0, sizeof(reg_value_t));
@@ -347,8 +481,15 @@ static reg_value_t *reg_add_value(reg_key_t *key, const char *name, uint32_t typ
     head = &reg_value_index[v->hash & (REG_VALUE_INDEX_SIZE - 1u)];
     v->index_next = *head;
     *head = (uint16_t)(v - reg_value_pool + 1);
-    v->next = key->values;
-    key->values = v;
+    if (!key->values)
+        key->values = v;
+    else {
+        if (!key->last_value)
+            for (key->last_value = key->values; key->last_value->next;)
+                key->last_value = key->last_value->next;
+        key->last_value->next = v;
+    }
+    key->last_value = v;
     key->value_count++;
     return v;
 }
@@ -386,22 +527,36 @@ static reg_key_t *reg_predefined_locked(HKEY hkey)
 
 /* ---- Child key management ---- */
 
+/* After the others of its bucket: a hive is written and read in that order, so an old
+ * key keeps its place in the file. */
 static void reg_add_child(reg_key_t *parent, reg_key_t *child)
 {
-    uint32_t b = reg_bucket(child->name);
+    reg_key_t **at;
+    uint32_t b;
 
-    child->hash_next = parent->children[b];
-    parent->children[b] = child;
+    child->name_hash = reg_fnv1a(child->name);
+    b = child->name_hash & (REG_CHILD_BUCKETS - 1);
+    for (at = &parent->children[b]; *at;)
+        at = &(*at)->hash_next;
+    child->hash_next = (reg_key_t *)0;
+    *at = child;
     child->parent = parent;
     parent->child_count++;
 }
 
 static reg_key_t *reg_find_child(const reg_key_t *parent, const char *name)
 {
-    reg_key_t *c = parent->children[reg_bucket(name)];
+    const uint32_t hash = reg_fnv1a(name);
+    reg_key_t *c = parent->children[hash & (REG_CHILD_BUCKETS - 1)];
 
-    while (c && reg_stricmp(c->name, name) != 0)
-        c = c->hash_next;
+    /* A load looks up each of hundreds of names in one hold: the hash says no first. */
+    for (; c; c = c->hash_next) {
+        if (c->name_hash != hash)
+            continue;
+        REG_WORK(REG_WORK_CHILD_COMPARE);
+        if (reg_stricmp(c->name, name) == 0)
+            break;
+    }
     return c;
 }
 
@@ -412,12 +567,124 @@ static int reg_key_is_detached_locked(const reg_key_t *key)
     return !key || !reg_key_in_pool(key) || key->name[0] == '\0';
 }
 
+/* Under HKLM: what each boot finds out anew about the machine. Volatile whoever
+ * makes them and whenever, so no hive holds them and a start never shows what
+ * an earlier one found. Everything below them is as volatile. */
+static const char *const s_fact_keys[] = {
+    "HARDWARE",
+    "SYSTEM\\Boot\\Device", "SYSTEM\\Boot\\Decision", "SYSTEM\\Boot\\Firmware", "SYSTEM\\Boot\\Trust",
+    "SYSTEM\\Boot\\Entropy\\Diagnostics", "SYSTEM\\SecureBoot",
+    "SOFTWARE\\Impossible\\FirmwareAdvisor",
+};
+
+/* Whether a key NAME in PARENT is at the first END characters of PATH, under HKLM. */
+static int reg_is_at_locked(const reg_key_t *parent, const char *name, const char *path, uint32_t end)
+{
+    for (;;) {
+        char part[REG_MAX_KEY_NAME + 1];
+        uint32_t at = end, i;
+
+        while (at > 0 && path[at - 1u] != '\\')
+            at--;
+        for (i = 0; at + i < end; i++)
+            part[i] = path[at + i];
+        part[i] = '\0';
+        if (reg_stricmp(name, part) != 0 || !parent)
+            return 0;
+        if (at == 0)
+            return parent == reg_root_hklm;
+        end = at - 1u;
+        name = parent->name;
+        parent = parent->parent;
+    }
+}
+
+/* Every key that one of those is in, which is saved like any other. */
+static const char *const s_above_facts[] = {
+    "SYSTEM", "SYSTEM\\Boot", "SYSTEM\\Boot\\Entropy", "SOFTWARE", "SOFTWARE\\Impossible",
+};
+
+#define REG_FACTS  (sizeof(s_fact_keys) / sizeof(s_fact_keys[0]))
+#define REG_ABOVE  (sizeof(s_above_facts) / sizeof(s_above_facts[0]))
+#define REG_STATES (REG_ROOMS * (1u + REG_ABOVE))
+
+/* Whether a key NAME in PARENT is one of the facts. */
+static int reg_is_fact_locked(const reg_key_t *parent, const char *name)
+{
+    uint32_t i;
+
+    for (i = 0; i < REG_FACTS; i++)
+        if (reg_is_at_locked(parent, name, s_fact_keys[i], (uint32_t)reg_strlen(s_fact_keys[i])))
+            return 1;
+    return 0;
+}
+
+/* Which of the keys above a fact a key NAME in PARENT is, from 1; 0 for none. */
+static uint32_t reg_above_fact_locked(const reg_key_t *parent, const char *name)
+{
+    uint32_t i;
+
+    for (i = 0; i < REG_ABOVE; i++)
+        if (reg_is_at_locked(parent, name, s_above_facts[i], (uint32_t)reg_strlen(s_above_facts[i])))
+            return i + 1u;
+    return 0;
+}
+
+/* Whether PATH is NAME, in the key at ABOVE. */
+static int reg_path_is_below(const char *path, const char *above, const char *name)
+{
+    while (*above && *above == *path) {
+        above++;
+        path++;
+    }
+    return !*above && *path == '\\' && reg_stricmp(path + 1, name) == 0;
+}
+
+static uint32_t reg_state_below(uint32_t state, const char *name)
+{
+    const char *above;
+    uint32_t i;
+
+    if (state < REG_ROOMS)
+        return state;
+    above = s_above_facts[state / REG_ROOMS - 1u];
+    for (i = 0; i < REG_FACTS; i++)
+        if (reg_path_is_below(s_fact_keys[i], above, name))
+            return REG_ROOM_UNSAVED;
+    for (i = 0; i < REG_ABOVE; i++)
+        if (reg_path_is_below(s_above_facts[i], above, name))
+            return reg_room_of(state) + REG_ROOMS * (i + 1u);
+    return reg_room_of(state);
+}
+
+/* How deep KEY is in the hive that saves it, whose root is 0; -1 if none does. */
+static int hive_depth_of(const reg_key_t *key)
+{
+    int depth = 0;
+
+    if (!hive_mask_of(key))
+        return -1;
+    for (; key->parent->parent; key = key->parent)
+        depth++;
+    return depth;
+}
+
+/* Whether LEVELS of keys may go below KEY: a hive that nests deeper than its
+ * reader goes could not be saved, for one key. */
+static int hive_takes_levels(const reg_key_t *key, uint32_t levels)
+{
+    int depth = hive_depth_of(key);
+
+    return depth < 0 || (uint32_t)depth + levels <= HIVE_MAX_PARSE_DEPTH;
+}
+
 /* The child named `name`, made when there is none. *created says which. NULL when the
  * parent is gone or the pool is full. */
 static reg_key_t *reg_make_child_locked(reg_changes_t *ch, reg_key_t *parent, const char *name,
                                         uint32_t new_flags, int *created)
 {
     reg_key_t *child;
+    uint32_t room;
 
     *created = 0;
     if (reg_key_is_detached_locked(parent))
@@ -425,7 +692,12 @@ static reg_key_t *reg_make_child_locked(reg_changes_t *ch, reg_key_t *parent, co
     child = reg_find_child(parent, name);
     if (child)
         return child;
-    child = reg_alloc_key(name);
+    if (reg_is_fact_locked(parent, name))
+        new_flags |= REG_FLAG_VOLATILE;
+    room = new_flags & REG_FLAG_VOLATILE ? REG_ROOM_UNSAVED : reg_room_of(reg_new_state_locked(parent, name));
+    if (room != REG_ROOM_UNSAVED && !hive_takes_levels(parent, 1u))
+        return (reg_key_t *)0;
+    child = reg_alloc_key(name, room);
     if (!child)
         return (reg_key_t *)0;
     child->flags |= new_flags;
@@ -475,10 +747,31 @@ void reg_set_current_user(const char *username)
 
 /* ---- Initialization ---- */
 
+static long reg_make_path_locked(reg_changes_t *ch, reg_key_t *start, const char *path, uint32_t final_flags,
+                                 reg_key_t **out, reg_key_t **first_made);
+
+/* The frames of both pools, or of neither: the first is given back when there are none
+ * for the second, and *pools is then empty. */
+int registry_make_pools(reg_pools_t *pools, uint64_t key_bytes, uint64_t value_bytes, reg_frames_alloc_fn alloc,
+                        reg_frames_free_fn give_back)
+{
+    reg_memset(pools, 0, sizeof(*pools));
+    pools->keys = alloc(key_bytes, &pools->keys_phys, &pools->keys_pages);
+    if (!pools->keys)
+        return 0;
+    pools->values = alloc(value_bytes, &pools->values_phys, &pools->values_pages);
+    if (pools->values)
+        return 1;
+    (void)give_back(pools->keys_phys, pools->keys_pages);
+    reg_memset(pools, 0, sizeof(*pools));
+    return 0;
+}
+
 boot_result_t registry_init(void)
 {
-    reg_key_t *sw;
+    reg_key_t *sw, *fact, *made;
     uint64_t flags;
+    uint32_t i;
     int created, roots;
 
     /* Back the key/value pools with frames reached through the HHDM. PMM is up
@@ -487,7 +780,7 @@ boot_result_t registry_init(void)
      * Allocation failure is fatal: without pools there is no tree to serve, so
      * the caller branches to boot recovery on BOOT_FATAL.
      *
-     * Each pool is zeroed through a LOCAL and published LAST: pmm_alloc_pages_hhdm
+     * The pools are zeroed through LOCALS and published LAST: pmm_alloc_pages_hhdm
      * does not zero, so assigning the global first would briefly expose a pool of
      * stale frame contents. Unreachable today (nothing reaches a pool before the
      * root keys exist, and x86 is TSO), but this file is arch-neutral and the
@@ -495,62 +788,44 @@ boot_result_t registry_init(void)
      *
      * NOTE: the byte counts are explicit. These are pointers now, so
      * sizeof(reg_key_pool) would silently collapse to the size of a pointer
-     * and zero only the first 8 bytes of a 228 KiB pool. */
+     * and zero only the first 8 bytes of the pool. */
     const uint32_t key_bytes =
         (uint32_t)((uint64_t)REG_KEY_POOL_SIZE * sizeof(reg_key_t));
     const uint32_t value_bytes =
         (uint32_t)((uint64_t)REG_VALUE_POOL_SIZE * sizeof(reg_value_t));
 
     if (!reg_key_pool) {
-        uintptr_t phys = 0;
-        uint64_t  pages = 0;
-        reg_key_t *kp = (reg_key_t *)pmm_alloc_pages_hhdm(key_bytes, &phys, &pages);
-        if (!kp) {
-            klog(LOG_ERROR, "registry", "Registry: failed to allocate key pool");
+        reg_pools_t pools;
+
+        if (!registry_make_pools(&pools, key_bytes, value_bytes, pmm_alloc_pages_hhdm, pmm_free_contiguous)) {
+            klog(LOG_ERROR, "registry", "Registry: failed to allocate the key and value pools");
             return BOOT_FATAL;
         }
-        reg_memset(kp, 0, key_bytes);
-        reg_key_pool_phys  = phys;
-        reg_key_pool_pages = pages;
-        reg_key_pool = kp;
+        reg_memset(pools.keys, 0, key_bytes);
+        reg_memset(pools.values, 0, value_bytes);
+        reg_key_pool_phys    = pools.keys_phys;
+        reg_key_pool_pages   = pools.keys_pages;
+        reg_value_pool_phys  = pools.values_phys;
+        reg_value_pool_pages = pools.values_pages;
+        reg_value_pool = (reg_value_t *)pools.values;
+        reg_key_pool = (reg_key_t *)pools.keys;
     } else {
         reg_memset(reg_key_pool, 0, key_bytes);
-    }
-
-    if (!reg_value_pool) {
-        uintptr_t phys = 0;
-        uint64_t  pages = 0;
-        reg_value_t *vp = (reg_value_t *)pmm_alloc_pages_hhdm(value_bytes, &phys, &pages);
-        if (!vp) {
-            klog(LOG_ERROR, "registry", "Registry: failed to allocate value pool");
-            /* Roll back the key pool completely, and clear its bookkeeping with
-             * it -- leaving phys/pages set would park a double-free primitive in
-             * a static for whoever adds a registry teardown path. */
-            pmm_free_contiguous(reg_key_pool_phys, reg_key_pool_pages);
-            reg_key_pool       = (reg_key_t *)0;
-            reg_key_pool_phys  = 0;
-            reg_key_pool_pages = 0;
-            return BOOT_FATAL;
-        }
-        reg_memset(vp, 0, value_bytes);
-        reg_value_pool_phys  = phys;
-        reg_value_pool_pages = pages;
-        reg_value_pool = vp;
-    } else {
         reg_memset(reg_value_pool, 0, value_bytes);
     }
 
     flags = reg_enter();
     reg_key_pool_next = 0;
     reg_value_pool_next = 0;
+    reg_memset(&s_reg_used, 0, sizeof(s_reg_used));
     reg_memset(reg_value_index, 0, sizeof(reg_value_index));
 
     /* Create the five predefined root keys */
-    reg_root_hklm = reg_alloc_key("HKEY_LOCAL_MACHINE");
-    reg_root_hkcu = reg_alloc_key("HKEY_CURRENT_USER");
-    reg_root_hkcr = reg_alloc_key("HKEY_CLASSES_ROOT");
-    reg_root_hku  = reg_alloc_key("HKEY_USERS");
-    reg_root_hkcc = reg_alloc_key("HKEY_CURRENT_CONFIG");
+    reg_root_hklm = reg_alloc_key("HKEY_LOCAL_MACHINE", REG_ROOM_UNSAVED);
+    reg_root_hkcu = reg_alloc_key("HKEY_CURRENT_USER", REG_ROOM_UNSAVED);
+    reg_root_hkcr = reg_alloc_key("HKEY_CLASSES_ROOT", REG_ROOM_UNSAVED);
+    reg_root_hku  = reg_alloc_key("HKEY_USERS", REG_ROOM_UNSAVED);
+    reg_root_hkcc = reg_alloc_key("HKEY_CURRENT_CONFIG", REG_ROOM_UNSAVED);
     roots = reg_root_hklm && reg_root_hkcu && reg_root_hkcr && reg_root_hku && reg_root_hkcc;
     if (roots) {
         reg_root_hkcu->flags |= REG_FLAG_HKCU_REDIRECT;
@@ -559,9 +834,11 @@ boot_result_t registry_init(void)
         /* HKLM\SOFTWARE\Classes is what HKCR shows; HKU\Default what HKCU does. */
         (void)reg_make_child_locked((reg_changes_t *)0, reg_root_hklm, "SYSTEM", 0, &created);
         sw = reg_make_child_locked((reg_changes_t *)0, reg_root_hklm, "SOFTWARE", 0, &created);
-        (void)reg_make_child_locked((reg_changes_t *)0, reg_root_hklm, "HARDWARE", 0, &created);
         if (sw)
             (void)reg_make_child_locked((reg_changes_t *)0, sw, "Classes", 0, &created);
+        for (i = 0; i < sizeof(s_fact_keys) / sizeof(s_fact_keys[0]); i++)
+            (void)reg_make_path_locked((reg_changes_t *)0, reg_root_hklm, s_fact_keys[i], 0,
+                                       &fact, &made);
         reg_strcpy(reg_current_user, "Default", REG_MAX_KEY_NAME + 1);
         (void)reg_hkcu_locked();
     }
@@ -928,12 +1205,17 @@ int RegIsPredefinedKey(HKEY hKey)
  *
  * Predefined roots (HKLM/HKCU/...) carry full access: boot code and kernel subsystems
  * address them directly. A handle on a deleted or unloaded key is refused. */
+/* Set under reg_lock when the last save begins. */
+static uint8_t s_reg_closed;
+
 static long reg_handle_key_locked(HKEY hKey, uint32_t required_mask, reg_key_t **key)
 {
     reg_key_t *k;
     int slot;
 
     *key = (reg_key_t *)0;
+    if (s_reg_closed && (required_mask & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY | DELETE)))
+        return ERROR_SHUTDOWN_IN_PROGRESS;
     if (reg_is_predefined(hKey)) {
         *key = reg_predefined_locked(hKey);
         return *key ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
@@ -1130,6 +1412,31 @@ static reg_key_t *reg_find_path(reg_key_t *start, const char *path)
     return key && !*rest ? key : (reg_key_t *)0;
 }
 
+/* Whether the keys of PATH, the first of which is not in KEY, can all be made: takes
+ * the room of each out of LEFT. *state is that of the last, volatile with LAST_VOLATILE. */
+static long reg_path_fits_locked(const reg_key_t *key, const char *path, int last_volatile, reg_rooms_t *left,
+                                 uint32_t *state)
+{
+    int depth = hive_depth_of(key), first = 1;
+    long rc = ERROR_SUCCESS;
+
+    for (; *path; first = 0) {
+        uint32_t n = reg_take_component(path);
+
+        if (n == 0)
+            return ERROR_INVALID_PARAMETER;
+        path = reg_skip_slashes(path + n);
+        *state = first ? reg_new_state_locked(key, reg_component) : reg_state_below(*state, reg_component);
+        if (last_volatile && !*path)
+            *state = REG_ROOM_UNSAVED;
+        if (*state != REG_ROOM_UNSAVED && ++depth > (int)HIVE_MAX_PARSE_DEPTH)
+            return ERROR_INVALID_PARAMETER;
+        if (!reg_take_room(left->keys, *state, 1u))
+            rc = ERROR_OUTOFMEMORY;
+    }
+    return rc;
+}
+
 /* Make every key of `path` that is missing below `start`: all of them, or none when
  * the pool has no room. Only the last one gets `final_flags`. Marks the hive dirty
  * once, and notes one new name per parent. *first_made is the topmost key made, NULL
@@ -1139,21 +1446,20 @@ static long reg_make_path_locked(reg_changes_t *ch, reg_key_t *start, const char
 {
     const char *rest = "", *p;
     reg_key_t *cur = path ? reg_walk(start, path, &rest) : start;
-    uint32_t missing = 0;
+    uint32_t state = 0;
+    reg_rooms_t left;
+    long rc;
 
     *out = (reg_key_t *)0;
     *first_made = (reg_key_t *)0;
     if (!cur)
         return ERROR_FILE_NOT_FOUND;
-    for (p = rest; *p; missing++) {
-        uint32_t n = reg_take_component(p);
-
-        if (n == 0)
-            return ERROR_INVALID_PARAMETER;
-        p = reg_skip_slashes(p + n);
+    if (*rest) {
+        reg_rooms_left(&left);
+        rc = reg_path_fits_locked(cur, rest, (final_flags & REG_FLAG_VOLATILE) != 0, &left, &state);
+        if (rc != ERROR_SUCCESS)
+            return rc;
     }
-    if (missing > REG_KEY_POOL_SIZE - reg_key_pool_next)
-        return ERROR_OUTOFMEMORY;
     for (p = rest; *p; ) {
         uint32_t n = reg_take_component(p);
         reg_key_t *child;
@@ -1285,10 +1591,9 @@ static void reg_note(reg_changes_t *ch, reg_key_t *key, uint32_t kind)
     }
 }
 
-/* Build the root-to-leaf backslash path of `key` into buf (bounded, always
- * NUL-terminated). Fills from the back of the buffer walking up, then moves the
- * result to the front; a path that does not fit loses its start. */
-static void reg_build_key_path(const reg_key_t *key, char *buf, uint32_t size)
+/* The root-to-leaf backslash path of `key`, built in buf from its end walking up: where
+ * it starts. A path that does not fit loses its start. */
+static const char *reg_build_key_path(const reg_key_t *key, char *buf, uint32_t size)
 {
     uint32_t pos = size;
 
@@ -1306,7 +1611,7 @@ static void reg_build_key_path(const reg_key_t *key, char *buf, uint32_t size)
             buf[--pos] = '\\';
         }
     }
-    __builtin_memmove(buf, buf + pos, size - pos);
+    return buf + pos;
 }
 
 /* Call the watchers of one kind, the newest first. Entered with the lock, which is free
@@ -1318,6 +1623,8 @@ static void reg_tell_kind(reg_changes_t *ch, uint32_t kind, const char *value_na
     uint32_t n = 0;
     uint64_t now_ms;
 
+    if (!ch->now[kind])
+        return;
     for (uint32_t i = reg_watchers_live; i-- > 0; )
         if (ch->now[kind] & (1ULL << reg_watcher_order[i]))
             slots[n++] = reg_watcher_order[i];
@@ -1327,7 +1634,7 @@ static void reg_tell_kind(reg_changes_t *ch, uint32_t kind, const char *value_na
         const reg_key_t *key = &reg_key_pool[ch->key[kind][slots[i]]];
         reg_notify_fn callback = w->callback;
         void *ctx = w->ctx;
-        const char *one;
+        const char *one, *where = "";      /* deleted since: there is no path to give */
 
         if (!(ch->now[kind] & bit))
             continue;
@@ -1338,14 +1645,12 @@ static void reg_tell_kind(reg_changes_t *ch, uint32_t kind, const char *value_na
         w->last_fired_ms = now_ms;
         w->hit_count++;
         if (key->name[0])
-            reg_build_key_path(key, path, REG_MAX_PATH);
-        else
-            path[0] = '\0';            /* deleted since: there is no path to give */
+            where = reg_build_key_path(key, path, REG_MAX_PATH);
         ch->calling = w->watcher_id;
         one = ch->round == 1 && !(ch->joined[kind] & bit) ? value_name : (const char *)0;
         reg_leave(*flags);
 
-        callback(path, kind == REG_TELL_NAME ? REG_NOTIFY_CHANGE_NAME : REG_NOTIFY_CHANGE_LAST_SET,
+        callback(where, kind == REG_TELL_NAME ? REG_NOTIFY_CHANGE_NAME : REG_NOTIFY_CHANGE_LAST_SET,
                  one, ctx);
 
         *flags = reg_enter();
@@ -1752,7 +2057,7 @@ long RegCloseKey(HKEY hKey)
 /* Take a child out of its parent's hash buckets. */
 static void reg_remove_child(reg_key_t *parent, reg_key_t *child)
 {
-    reg_key_t **pp = &parent->children[reg_bucket(child->name)];
+    reg_key_t **pp = &parent->children[child->name_hash & (REG_CHILD_BUCKETS - 1)];
 
     while (*pp && *pp != child)
         pp = &(*pp)->hash_next;
@@ -1808,27 +2113,25 @@ static int reg_value_affects_policy(const char *vname)
  * Memory or an ancestor). Published under reg_lock, so it is
  * serialized with every mutation and enforced before any watcher is
  * notified; lock order is registry then heap. A missing or malformed value
- * means the default, once a Memory key has existed: before it first does
- * (defaults still populating) the heap keeps its boot cap. Only a changed
+ * means the default when it takes the place of one that was in force; without
+ * one the heap keeps its own cap, or that of the boot command line. Only a changed
  * value is published, so an unrelated policy write never resets the cap. */
 static uint32_t s_heap_policy_mib;
-static int      s_heap_policy_published;   /* a binding has been published */
+static int      s_heap_policy_bound;       /* the cap is the one the tree holds */
 static uint64_t s_heap_max_cfg_gen;
 
 /* Publish heap policy from an already-resolved HeapMaxMiB value (NULL when
  * deleted/absent). Avoids re-walking HKLM\SYSTEM\Memory on direct writes. */
-static void reg_publish_heap_policy_value_locked(const reg_value_t *v,
-                                                 int mem_exists)
+static void reg_publish_heap_policy_value_locked(const reg_value_t *v)
 {
     uint32_t mib = HEAP_DEFAULT_MAX_MIB_VALUE;
+    int bound = v && v->type == REG_DWORD && v->data_size == sizeof(uint32_t);
 
-    if (v && v->type == REG_DWORD && v->data_size == sizeof(uint32_t))
+    if (bound)
         reg_memcpy(&mib, v->data, sizeof(uint32_t));
-    else if (!mem_exists && !s_heap_policy_published)
-        return;   /* no binding yet (defaults still populating): the boot cap stays */
-    if (s_heap_policy_published && mib == s_heap_policy_mib)
+    if (bound == s_heap_policy_bound && (!bound || mib == s_heap_policy_mib))
         return;
-    s_heap_policy_published = 1;
+    s_heap_policy_bound = bound;
     s_heap_policy_mib = mib;
     (void)heap_set_max_mib_gen(mib, ++s_heap_max_cfg_gen);
 }
@@ -1841,7 +2144,7 @@ static void reg_publish_heap_policy_locked(void)
     sys = reg_root_hklm ? reg_find_child(reg_root_hklm, "SYSTEM") : (reg_key_t *)0;
     mem = sys ? reg_find_child(sys, "Memory") : (reg_key_t *)0;
     v = mem ? reg_find_value(mem, "HeapMaxMiB") : (reg_value_t *)0;
-    reg_publish_heap_policy_value_locked(v, mem != (reg_key_t *)0);
+    reg_publish_heap_policy_value_locked(v);
 }
 
 /* Publish only the panic policy (CrashOnCtrlScroll + AutoRestart), skipping
@@ -1888,6 +2191,7 @@ static void reg_drop_values(reg_key_t *key)
         reg_value_t *v = key->values;
 
         key->values = v->next;
+        key->last_value = (reg_value_t *)0;
         reg_unindex_value(v);
         v->name[0] = '\0';
         v->next = (reg_value_t *)0;
@@ -2019,7 +2323,7 @@ static int reg_is_structural_key(const reg_key_t *key)
 static long reg_rename_locked(reg_changes_t *ch, reg_key_t *key, const char *new_name)
 {
     reg_key_t *parent = key->parent, *existing;
-    uint32_t len = 0;
+    uint32_t len = 0, room;
     int affects;
 
     if (!parent || reg_is_structural_key(key))
@@ -2035,6 +2339,17 @@ static long reg_rename_locked(reg_changes_t *ch, reg_key_t *key, const char *new
     existing = reg_find_child(parent, new_name);
     if (existing && existing != key)
         return ERROR_ALREADY_EXISTS;
+
+    /* What is in it would be a fact at the next start, and left out. */
+    if (!existing && !reg_is_volatile_locked(key) &&
+        (reg_is_fact_locked(parent, new_name) || reg_above_fact_locked(parent, new_name)))
+        return ERROR_ACCESS_DENIED;
+
+    /* The next start may make the old name again, beside what is saved of this one. A
+     * hive with room left has enough for all that a start makes; a full one has not. */
+    room = reg_room_of(reg_key_state_locked(key));
+    if (!existing && room != REG_ROOM_UNSAVED && (reg_keys_left(room) == 0 || reg_values_left(room) == 0))
+        return ERROR_OUTOFMEMORY;
 
     affects = reg_key_affects_panic_policy_locked(key);
     reg_remove_child(parent, key);
@@ -2085,7 +2400,7 @@ long reg_unload_key(HKEY root, const char *path)
 
     reg_changes_init(&ch);
     flags = reg_enter();
-    rc = reg_handle_key_locked(root, 0, &key);
+    rc = s_reg_closed ? ERROR_SHUTDOWN_IN_PROGRESS : reg_handle_key_locked(root, 0, &key);
     if (rc == ERROR_SUCCESS)
         rc = reg_validate_path_limits(path);
     if (rc == ERROR_SUCCESS) {
@@ -2194,7 +2509,7 @@ static long reg_store_value_locked(reg_changes_t *ch, reg_key_t *key, const char
 
     if (reg_stricmp(name, "HeapMaxMiB") == 0) {
         if (reg_key_is_memory_locked(key))
-            reg_publish_heap_policy_value_locked(v, 1);
+            reg_publish_heap_policy_value_locked(v);
     } else if (reg_key_is_panic_leaf_locked(key) && reg_value_affects_policy(name)) {
         reg_publish_panic_only_policy_locked();
     }
@@ -2292,6 +2607,9 @@ void registry_record_stop(uint32_t code, const uint64_t params[4], uint64_t now_
 
 /* Where each key on the worklist is copied to. Guarded by reg_lock. */
 static uint16_t reg_copy_to[REG_KEY_POOL_SIZE];
+static uint8_t  reg_copy_state[REG_KEY_POOL_SIZE];
+#define REG_COPY_NEW 0xFFFFu        /* to a key that is not there yet */
+_Static_assert(REG_KEY_POOL_SIZE < REG_COPY_NEW, "a worklist entry is 16 bits");
 
 static int reg_is_at_or_below(const reg_key_t *key, const reg_key_t *top)
 {
@@ -2302,6 +2620,7 @@ static int reg_is_at_or_below(const reg_key_t *key, const reg_key_t *top)
 
 static long reg_copy_locked(reg_changes_t *ch, reg_key_t *src, reg_key_t *dst, uint32_t *nkeys, uint32_t *nvals)
 {
+    reg_rooms_t left;
     uint32_t sp;
     long rc;
 
@@ -2310,19 +2629,38 @@ static long reg_copy_locked(reg_changes_t *ch, reg_key_t *src, reg_key_t *dst, u
     if (reg_is_at_or_below(dst, src) || reg_is_at_or_below(src, dst))
         return ERROR_INVALID_PARAMETER;
 
-    /* Pool slots are not given back, so a copy that would run out makes nothing. A key
-     * or a value that `dst` has already is counted too: this may ask for too much room,
-     * never too little. */
-    *nvals = src->value_count;
-    *nkeys = 0;
-    for (sp = reg_push_children(src, 0); sp > 0; (*nkeys)++) {
-        const reg_key_t *cur = &reg_key_pool[reg_worklist[--sp]];
+    /* Pool slots are not given back, so a copy that would run out, or go deeper than a
+     * hive is read, makes nothing: the same walk as below, on what is there now. */
+    reg_rooms_left(&left);
+    *nvals = *nkeys = 0;
+    reg_worklist[0] = (uint16_t)(src - reg_key_pool);
+    reg_copy_to[0] = (uint16_t)(dst - reg_key_pool);
+    reg_copy_state[0] = (uint8_t)reg_key_state_locked(dst);
+    for (sp = 1; sp > 0; ) {
+        const reg_key_t *from = &reg_key_pool[reg_worklist[--sp]], *up;
+        const reg_key_t *to = reg_copy_to[sp] == REG_COPY_NEW ? (reg_key_t *)0 : &reg_key_pool[reg_copy_to[sp]];
+        uint32_t state = reg_copy_state[sp], end = reg_push_children(from, sp);
 
-        *nvals += cur->value_count;
-        sp = reg_push_children(cur, sp);
+        for (const reg_value_t *v = from->values; v; v = v->next, (*nvals)++)
+            if (!(to && reg_find_value(to, v->name)) && !reg_take_room(left.values, state, 1u))
+                return ERROR_OUTOFMEMORY;
+        for (; sp < end; sp++, (*nkeys)++) {
+            const reg_key_t *kid = &reg_key_pool[reg_worklist[sp]];
+            const reg_key_t *have = to ? reg_find_child(to, kid->name) : (reg_key_t *)0;
+            uint32_t its = have ? reg_key_state_locked(have) : to ? reg_new_state_locked(to, kid->name)
+                                     : reg_state_below(state, kid->name);
+            int depth = dst->parent ? hive_depth_of(dst) : -1;     /* a hive's root is one below HKLM or HKU */
+
+            if (!have && !reg_take_room(left.keys, its, 1u))
+                return ERROR_OUTOFMEMORY;
+            for (up = kid; up != src; up = up->parent)
+                depth++;
+            if (its != REG_ROOM_UNSAVED && depth > (int)HIVE_MAX_PARSE_DEPTH)
+                return ERROR_INVALID_PARAMETER;
+            reg_copy_to[sp] = have ? (uint16_t)(have - reg_key_pool) : REG_COPY_NEW;
+            reg_copy_state[sp] = (uint8_t)its;
+        }
     }
-    if (*nkeys > REG_KEY_POOL_SIZE - reg_key_pool_next || *nvals > REG_VALUE_POOL_SIZE - reg_value_pool_next)
-        return ERROR_OUTOFMEMORY;
 
     sp = 0;
     reg_worklist[sp] = (uint16_t)(src - reg_key_pool);
@@ -2451,21 +2789,34 @@ static long reg_give_value_locked(const reg_value_t *v, uint32_t *type, uint8_t 
     return rc;
 }
 
-/* The value `name` of the key `path` names below a handle, NULL *v when it fails. */
-static long reg_locate_value_locked(HKEY hKey, const char *path, const char *name, const reg_value_t **v)
+/* The key `path` names below a handle, to read its values. */
+static long reg_locate_key_locked(HKEY hKey, const char *path, reg_key_t **key)
 {
-    reg_key_t *key;
-    long rc = reg_handle_key_locked(hKey, KEY_QUERY_VALUE, &key);
+    long rc = reg_handle_key_locked(hKey, KEY_QUERY_VALUE, key);
 
-    *v = (const reg_value_t *)0;
     if (rc == ERROR_SUCCESS)
         rc = reg_validate_path_limits(path);
     if (rc != ERROR_SUCCESS)
         return rc;
-    key = reg_find_path(key, path);
-    if (key)
-        *v = reg_find_value(key, name ? name : "");
-    return *v ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+    *key = reg_find_path(*key, path);
+    return *key ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+}
+
+long RegReadKeyValue(HKEY hRootKey, const char *lpPath,
+                     const char *lpValueName, uint32_t *lpType,
+                     uint8_t *lpData, uint32_t *lpcbData)
+{
+    uint64_t flags = reg_enter();
+    const reg_value_t *v;
+    reg_key_t *key;
+    long rc = reg_locate_key_locked(hRootKey, lpPath, &key);
+
+    if (rc == ERROR_SUCCESS) {
+        v = reg_find_value(key, lpValueName ? lpValueName : "");
+        rc = v ? reg_give_value_locked(v, lpType, lpData, lpcbData) : ERROR_FILE_NOT_FOUND;
+    }
+    reg_leave(flags);
+    return rc;
 }
 
 long RegQueryValueEx(HKEY hKey, const char *lpValueName,
@@ -2473,16 +2824,8 @@ long RegQueryValueEx(HKEY hKey, const char *lpValueName,
                      uint32_t *lpType, uint8_t *lpData,
                      uint32_t *lpcbData)
 {
-    uint64_t flags = reg_enter();
-    const reg_value_t *v;
-    long rc = reg_locate_value_locked(hKey, (const char *)0, lpValueName, &v);
-
     (void)lpReserved;
-
-    if (rc == ERROR_SUCCESS)
-        rc = reg_give_value_locked(v, lpType, lpData, lpcbData);
-    reg_leave(flags);
-    return rc;
+    return RegReadKeyValue(hKey, (const char *)0, lpValueName, lpType, lpData, lpcbData);
 }
 
 /* ---- RegGetValue ---- */
@@ -2515,48 +2858,134 @@ static uint32_t reg_missing_ends(const reg_value_t *v)
     return need - n;
 }
 
+/* Give one value as RegGetValue does: V says what is wanted and where it goes, and is
+ * told its type, its whole length and how it went. */
+static void reg_get_one_locked(const reg_value_t *v, reg_get_t *g)
+{
+    uint8_t *out = (uint8_t *)g->data;
+    int expand = v->type == REG_EXPAND_SZ && !(g->flags & RRF_NOEXPAND);
+    uint32_t type = expand ? REG_SZ : v->type, room = out ? g->size : 0u;
+
+    if (!reg_type_wanted(type, g->flags)) {
+        g->rc = ERROR_UNSUPPORTED_TYPE;
+        return;
+    }
+    g->type = type;
+    if (expand) {
+        /* One walk writes and measures. What was cut short is no text to use. */
+        g->size = reg_expand_sz_locked((const char *)v->data, reg_text_len(v), (char *)out, room);
+        if (room && room < g->size)
+            out[0] = '\0';
+    } else {
+        g->size = v->data_size + reg_missing_ends(v);
+        if (out && room >= g->size) {
+            reg_memcpy(out, v->data, v->data_size);
+            reg_memset(out + v->data_size, 0, g->size - v->data_size);
+        }
+    }
+    g->rc = out && room < g->size ? ERROR_MORE_DATA : ERROR_SUCCESS;
+}
+
+/* What is expanded is a REG_SZ, so REG_EXPAND_SZ is asked for unexpanded. */
+static int reg_get_flags_ok(uint32_t flags)
+{
+    uint32_t want = flags & RRF_RT_ANY;
+
+    return !(want & RRF_RT_REG_EXPAND_SZ) || want == RRF_RT_ANY || (flags & RRF_NOEXPAND);
+}
+
+long reg_get_values(HKEY hKey, const char *subkey, reg_get_t *values, uint32_t n)
+{
+    const reg_value_t *v;
+    uint64_t flags;
+    reg_key_t *key;
+    uint32_t i;
+    long rc;
+
+    if (n > REG_GET_MAX)
+        return ERROR_INVALID_PARAMETER;
+    flags = reg_enter();
+    rc = reg_locate_key_locked(hKey, subkey, &key);
+    for (i = 0; i < n && rc == ERROR_SUCCESS; i++) {
+        if (!reg_get_flags_ok(values[i].flags)) {
+            values[i].rc = ERROR_INVALID_PARAMETER;
+            continue;
+        }
+        v = reg_find_value(key, values[i].name ? values[i].name : "");
+        if (v)
+            reg_get_one_locked(v, &values[i]);
+        else
+            values[i].rc = ERROR_FILE_NOT_FOUND;
+    }
+    reg_leave(flags);
+    return rc;
+}
+
 long RegGetValue(HKEY hKey, const char *lpSubKey, const char *lpValue,
                  uint32_t dwFlags, uint32_t *pdwType,
                  void *pvData, uint32_t *pcbData)
 {
-    uint32_t want = dwFlags & RRF_RT_ANY, type, len;
-    uint8_t *out = (uint8_t *)pvData;
-    const reg_value_t *v;
-    uint64_t flags;
-    int expand;
+    reg_get_t one = { .name = lpValue, .flags = dwFlags, .data = pvData, .size = pvData && pcbData ? *pcbData : 0u };
     long rc;
 
-    /* What is expanded is a REG_SZ, so REG_EXPAND_SZ is asked for unexpanded. */
-    if ((pvData && !pcbData) ||
-        ((want & RRF_RT_REG_EXPAND_SZ) && want != RRF_RT_ANY && !(dwFlags & RRF_NOEXPAND)))
+    if ((pvData && !pcbData) || !reg_get_flags_ok(dwFlags))
+        return ERROR_INVALID_PARAMETER;
+    rc = reg_get_values(hKey, lpSubKey, &one, 1u);
+    if (rc == ERROR_SUCCESS)
+        rc = one.rc;
+    if (rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA) {
+        if (pdwType)
+            *pdwType = one.type;
+        if (pcbData)
+            *pcbData = one.size;
+    }
+    return rc;
+}
+
+/* ---- All the values of several keys ---- */
+
+/* The length of a record. Every value of as many keys as one call takes fits in 32 bits. */
+#define REG_RECORD_LEN(name_len, size) ((uint32_t)(sizeof(reg_record_t) + (name_len) + 1u + (size) + 1u + 7u) & ~7u)
+_Static_assert((uint64_t)REG_SNAPSHOT_MAX * REG_VALUE_POOL_SIZE *
+               REG_RECORD_LEN(REG_MAX_VALUE_NAME, REG_MAX_VALUE_SIZE) < 0xFFFFFFFFull, "a snapshot's size wraps");
+
+long reg_snapshot_values(const reg_source_t *sources, uint32_t n, void *buf, uint32_t size, uint32_t *needed)
+{
+    uint32_t at = 0;
+    uint64_t flags;
+
+    *needed = 0;
+    if (n > REG_SNAPSHOT_MAX)
         return ERROR_INVALID_PARAMETER;
     flags = reg_enter();
-    rc = reg_locate_value_locked(hKey, lpSubKey, lpValue, &v);
-    if (rc == ERROR_SUCCESS) {
-        expand = v->type == REG_EXPAND_SZ && !(dwFlags & RRF_NOEXPAND);
-        type = expand ? REG_SZ : v->type;
-        if (!reg_type_wanted(type, dwFlags))
-            rc = ERROR_FILE_NOT_FOUND;
-    }
-    if (rc == ERROR_SUCCESS) {
-        len = expand ? reg_expand_sz_locked((const char *)v->data, reg_text_len(v), (char *)0, 0)
-                     : v->data_size + reg_missing_ends(v);
-        if (out && *pcbData < len) {
-            rc = ERROR_MORE_DATA;
-        } else if (out && expand) {
-            (void)reg_expand_sz_locked((const char *)v->data, reg_text_len(v), (char *)out, len);
-        } else if (out) {
-            reg_memcpy(out, v->data, v->data_size);
-            for (uint32_t i = v->data_size; i < len; i++)
-                out[i] = '\0';
+    for (uint32_t i = 0; i < n; i++) {
+        reg_key_t *key;
+
+        if (reg_locate_key_locked(sources[i].root, sources[i].path, &key) != ERROR_SUCCESS)
+            continue;
+        for (const reg_value_t *v = key->values; v; v = v->next) {
+            uint32_t name_len = reg_strlen(v->name);
+            uint32_t len = REG_RECORD_LEN(name_len, v->data_size);
+
+            if (at + len <= size) {
+                reg_record_t *r = (reg_record_t *)((uint8_t *)buf + at);
+                uint8_t *data = (uint8_t *)(r + 1) + name_len + 1u;
+
+                r->length = len;
+                r->source = i;
+                r->type = v->type;
+                r->name_len = name_len;
+                r->size = v->data_size;
+                reg_memcpy(r + 1, v->name, name_len + 1u);
+                reg_memcpy(data, v->data, v->data_size);
+                data[v->data_size] = '\0';
+            }
+            at += len;
         }
-        if (pdwType)
-            *pdwType = type;
-        if (pcbData)
-            *pcbData = len;
     }
     reg_leave(flags);
-    return rc;
+    *needed = at;
+    return at > size ? ERROR_MORE_DATA : ERROR_SUCCESS;
 }
 
 /* ---- RegDeleteValue ---- */
@@ -2571,6 +3000,7 @@ static long reg_delete_value_locked(reg_changes_t *ch, reg_key_t *key, const cha
     while (*pp != v)
         pp = &(*pp)->next;
     *pp = v->next;
+    key->last_value = (reg_value_t *)0;     /* looked for when the next is added */
     key->value_count--;
     reg_unindex_value(v);
     v->name[0] = '\0';
@@ -2578,7 +3008,7 @@ static long reg_delete_value_locked(reg_changes_t *ch, reg_key_t *key, const cha
 
     if (reg_stricmp(name, "HeapMaxMiB") == 0) {
         if (reg_key_is_memory_locked(key))
-            reg_publish_heap_policy_value_locked((const reg_value_t *)0, 1);
+            reg_publish_heap_policy_value_locked((const reg_value_t *)0);
     } else if (reg_key_is_panic_leaf_locked(key) && reg_value_affects_policy(name)) {
         reg_publish_panic_only_policy_locked();
     }
@@ -2602,6 +3032,103 @@ long RegDeleteValue(HKEY hKey, const char *lpValueName)
         rc = reg_delete_value_locked(&ch, key, lpValueName ? lpValueName : "");
     reg_leave_tell(flags, &ch, lpValueName);
     return rc;
+}
+
+/* ---- Several values of one key ---- */
+
+/* Whether all of VALUES can be put in a key: nothing has changed when the answer is no. */
+static long reg_puts_fit(const reg_put_t *values, uint32_t n)
+{
+    if (n == 0 || n > REG_PUT_MAX)
+        return ERROR_INVALID_PARAMETER;
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = values[i].name ? values[i].name : "";
+
+        if (reg_strlen(name) > REG_MAX_VALUE_NAME || values[i].size > REG_MAX_VALUE_SIZE ||
+            (!values[i].data && values[i].size > 0))
+            return ERROR_INVALID_PARAMETER;
+        for (uint32_t j = 0; j < i; j++)
+            if (reg_stricmp(name, values[j].name ? values[j].name : "") == 0)
+                return ERROR_INVALID_PARAMETER;
+    }
+    return ERROR_SUCCESS;
+}
+
+static long reg_put_values_locked(reg_changes_t *ch, HKEY hKey, const char *subkey, const reg_put_t *values,
+                                  uint32_t n)
+{
+    const char *rest = "";
+    reg_key_t *base, *key, *made;
+    reg_rooms_t left;
+    uint32_t state, sets = 0, i;
+    long rc = reg_handle_key_locked(hKey, KEY_SET_VALUE, &base);
+
+    if (rc == ERROR_SUCCESS)
+        rc = reg_validate_path_limits(subkey);
+    if (rc != ERROR_SUCCESS)
+        return rc;
+    key = subkey ? reg_walk(base, subkey, &rest) : base;
+    if (!key)
+        return ERROR_FILE_NOT_FOUND;
+    if (reg_key_is_detached_locked(key))
+        return ERROR_INVALID_HANDLE;
+
+    /* Slots are not given back, so what does not fit whole is not begun. */
+    for (i = 0; i < n; i++)
+        sets += !values[i].remove && (*rest || !reg_find_value(key, values[i].name ? values[i].name : ""));
+    reg_rooms_left(&left);
+    state = reg_key_state_locked(key);
+    if (*rest) {
+        if (sets == 0)
+            return ERROR_SUCCESS;           /* nothing to take out of a key that is not there */
+        rc = reg_handle_key_locked(hKey, KEY_CREATE_SUB_KEY, &base);
+        if (rc == ERROR_SUCCESS)
+            rc = reg_path_fits_locked(key, rest, 0, &left, &state);
+        if (rc != ERROR_SUCCESS)
+            return rc;
+    }
+    if (!reg_take_room(left.values, state, sets))
+        return ERROR_OUTOFMEMORY;
+
+    rc = reg_make_path_locked(ch, key, rest, 0, &key, &made);
+    for (i = 0; i < n && rc == ERROR_SUCCESS; i++) {
+        const char *name = values[i].name ? values[i].name : "";
+
+        if (!values[i].remove)
+            rc = reg_put_value_locked(ch, key, name, values[i].type, (const uint8_t *)values[i].data,
+                                      values[i].size);
+        else
+            (void)reg_delete_value_locked(ch, key, name);   /* none of that name is no error */
+    }
+    return rc;
+}
+
+long reg_put_values(HKEY hKey, const char *subkey, const reg_put_t *values, uint32_t n)
+{
+    reg_changes_t ch;
+    uint64_t flags;
+    long rc = reg_puts_fit(values, n);
+
+    if (rc != ERROR_SUCCESS)
+        return rc;
+    reg_changes_init(&ch);
+    flags = reg_enter();
+    rc = reg_put_values_locked(&ch, hKey, subkey, values, n);
+    reg_leave_tell(flags, &ch, n == 1u ? values[0].name : (const char *)0);
+    return rc;
+}
+
+reg_put_t reg_put_string(const char *name, const char *text)
+{
+    reg_put_t put = { .name = name, .type = REG_SZ, .data = text, .remove = !text };
+
+    put.size = text ? reg_strlen(text) + 1u : 0u;
+    return put;
+}
+
+reg_put_t reg_put_dword(const char *name, const uint32_t *value)
+{
+    return (reg_put_t){ .name = name, .type = REG_DWORD, .data = value, .size = 4u };
 }
 
 /* ============================================================================
@@ -2838,6 +3365,35 @@ long RegGetDword(HKEY hKey, const char *lpValueName, uint32_t *pValue)
     return ERROR_SUCCESS;
 }
 
+/* Set a value that HKEY has none of, of any type: looked up and set in one hold, so a
+ * value someone else sets meanwhile stays. */
+static void reg_default_value(HKEY hKey, const char *name, uint32_t type, const uint8_t *data, uint32_t size)
+{
+    reg_changes_t ch;
+    reg_key_t *key;
+    uint64_t flags;
+    long rc;
+
+    reg_changes_init(&ch);
+    flags = reg_enter();
+    rc = reg_handle_key_locked(hKey, KEY_SET_VALUE, &key);
+    if (rc == ERROR_SUCCESS && !reg_find_value(key, name))
+        rc = reg_put_value_locked(&ch, key, name, type, data, size);
+    reg_leave_tell(flags, &ch, name);
+    if (rc != ERROR_SUCCESS)
+        klog(LOG_ERROR, "registry", "The default '%s' was not set (error %u)", name, (uint64_t)rc);
+}
+
+void reg_default_dword(HKEY hKey, const char *name, uint32_t value)
+{
+    reg_default_value(hKey, name, REG_DWORD, (const uint8_t *)&value, sizeof(value));
+}
+
+void reg_default_string(HKEY hKey, const char *name, const char *value)
+{
+    reg_default_value(hKey, name, REG_SZ, (const uint8_t *)value, (uint32_t)reg_strlen(value) + 1u);
+}
+
 long RegSetDword(HKEY hKey, const char *lpValueName, uint32_t dwValue)
 {
     return RegSetValueEx(hKey, lpValueName, 0, REG_DWORD,
@@ -2901,22 +3457,6 @@ long RegSetQword(HKEY hKey, const char *lpValueName, uint64_t qwValue)
                          (const uint8_t *)&qwValue, sizeof(uint64_t));
 }
 
-/* ---- One-shot read ---- */
-
-long RegReadKeyValue(HKEY hRootKey, const char *lpPath,
-                     const char *lpValueName, uint32_t *lpType,
-                     uint8_t *lpData, uint32_t *lpcbData)
-{
-    uint64_t flags = reg_enter();
-    const reg_value_t *v;
-    long rc = reg_locate_value_locked(hRootKey, lpPath, lpValueName, &v);
-
-    if (rc == ERROR_SUCCESS)
-        rc = reg_give_value_locked(v, lpType, lpData, lpcbData);
-    reg_leave(flags);
-    return rc;
-}
-
 /* ============================================================================
  * Populate Factory Defaults (Win32 paths)
  * ============================================================================ */
@@ -2950,26 +3490,24 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Display", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetDword(hKey, "Width",  fb_get_width());
-        RegSetDword(hKey, "Height", fb_get_height());
-        RegSetDword(hKey, "DPI",    96);
-        RegSetDword(hKey, "Scale",  100);
+        reg_default_dword(hKey, "DPI",    96);
+        reg_default_dword(hKey, "Scale",  100);
         RegCloseKey(hKey);
-        count += 4;
+        count += 2;
     }
 
     /* --- HKLM\SYSTEM\Theme --- */
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Theme", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "AccentColor",  "#0078D4");
-        RegSetDword(hKey, "DarkMode",       1);
-        RegSetString(hKey, "Font",         "Selawik");
-        RegSetDword(hKey, "FontSize",      12);
-        RegSetDword(hKey, "CornerRadius",  8);
-        RegSetString(hKey, "Wallpaper",    "C:\\Impossible\\Web\\Wallpaper\\default.jpg");
-        RegSetString(hKey, "WallpaperMode", "stretch");
-        RegSetDword(hKey, "EnableAnimations", 1);
+        reg_default_string(hKey, "AccentColor",  "#0078D4");
+        reg_default_dword(hKey, "DarkMode",       1);
+        reg_default_string(hKey, "Font",         "Selawik");
+        reg_default_dword(hKey, "FontSize",      12);
+        reg_default_dword(hKey, "CornerRadius",  8);
+        reg_default_string(hKey, "Wallpaper",    "C:\\Impossible\\Web\\Wallpaper\\default.jpg");
+        reg_default_string(hKey, "WallpaperMode", "stretch");
+        reg_default_dword(hKey, "EnableAnimations", 1);
         RegCloseKey(hKey);
         count += 8;
     }
@@ -2983,8 +3521,8 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\PowerControl", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetDword(hKey, "PowerButtonAction", 3);
-        RegSetDword(hKey, "SleepButtonAction", 1);
+        reg_default_dword(hKey, "PowerButtonAction", 3);
+        reg_default_dword(hKey, "SleepButtonAction", 1);
         RegCloseKey(hKey);
         count += 2;
     }
@@ -2993,10 +3531,10 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Shell", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetDword(hKey, "TaskbarHeight",    48);
-        RegSetString(hKey, "TaskbarPosition", "bottom");
-        RegSetDword(hKey, "ShowClock",         1);
-        RegSetDword(hKey, "ShowStartButton",   1);
+        reg_default_dword(hKey, "TaskbarHeight",    48);
+        reg_default_string(hKey, "TaskbarPosition", "bottom");
+        reg_default_dword(hKey, "ShowClock",         1);
+        reg_default_dword(hKey, "ShowStartButton",   1);
         RegCloseKey(hKey);
         count += 4;
     }
@@ -3005,9 +3543,9 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Network", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "Hostname", "IMPOSSIBLE-PC");
-        RegSetDword(hKey, "DHCP",      1);
-        RegSetString(hKey, "DNS",      "8.8.8.8");
+        reg_default_string(hKey, "Hostname", "IMPOSSIBLE-PC");
+        reg_default_dword(hKey, "DHCP",      1);
+        reg_default_string(hKey, "DNS",      "8.8.8.8");
         RegCloseKey(hKey);
         count += 3;
     }
@@ -3016,12 +3554,11 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\DateTime", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetDword(hKey, "Use24Hour",       0);
-        RegSetString(hKey, "DateFormat",    "MM/DD/YYYY");
-        if (RegQueryValueEx(hKey, "TimezoneOffsetMin", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND)
-            RegSetDword(hKey, "TimezoneOffsetMin", 0);
-        RegSetString(hKey, "TimezoneName",  "UTC");
-        RegSetDword(hKey, "NTPEnabled",      1);
+        reg_default_dword(hKey, "Use24Hour",       0);
+        reg_default_string(hKey, "DateFormat",    "MM/DD/YYYY");
+        reg_default_dword(hKey, "TimezoneOffsetMin", 0);
+        reg_default_string(hKey, "TimezoneName",  "UTC");
+        reg_default_dword(hKey, "NTPEnabled",      1);
         RegCloseKey(hKey);
         count += 5;
     }
@@ -3030,7 +3567,7 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Recovery", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetDword(hKey, "AutoRestart", 30);
+        reg_default_dword(hKey, "AutoRestart", 30);
         RegCloseKey(hKey);
         count += 1;
     }
@@ -3039,13 +3576,7 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SYSTEM\\Memory", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetDword(hKey, "SwapSlots", 64);
-        {
-            uint32_t init_heap_mib = (uint32_t)(heap_get_max() / (1024ULL * 1024ULL));
-            if (init_heap_mib == 0U)
-                init_heap_mib = 16U;
-            RegSetDword(hKey, "HeapMaxMiB", init_heap_mib);
-        }
+        reg_default_dword(hKey, "SwapSlots", 64);
         RegCloseKey(hKey);
         count += 1;
     }
@@ -3115,12 +3646,22 @@ void registry_populate_defaults(void)
         count += 2;
     }
 
+    /* --- HKLM\HARDWARE\Display: the screen this boot found --- */
+    if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, "HARDWARE\\Display", 0,
+                       (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
+                       &hKey, &disp) == ERROR_SUCCESS) {
+        RegSetDword(hKey, "Width",  fb_get_width());
+        RegSetDword(hKey, "Height", fb_get_height());
+        RegCloseKey(hKey);
+        count += 2;
+    }
+
     /* --- HKU\Default --- */
     if (RegCreateKeyEx(HKEY_USERS, "Default", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "HomeDir", "C:\\Users\\Default");
-        RegSetString(hKey, "Shell",   "C:\\cmd.exe");
+        reg_default_string(hKey, "HomeDir", "C:\\Users\\Default");
+        reg_default_string(hKey, "Shell",   "C:\\cmd.exe");
         RegCloseKey(hKey);
         count += 2;
     }
@@ -3128,7 +3669,7 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_USERS, "Default\\Shell", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "Prompt", "C:\\>");
+        reg_default_string(hKey, "Prompt", "C:\\>");
         RegCloseKey(hKey);
         count += 1;
     }
@@ -3136,7 +3677,7 @@ void registry_populate_defaults(void)
     if (RegCreateKeyEx(HKEY_USERS, "Default\\Desktop", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "Wallpaper", "C:\\Impossible\\Web\\Wallpaper\\default.jpg");
+        reg_default_string(hKey, "Wallpaper", "C:\\Impossible\\Web\\Wallpaper\\default.jpg");
         RegCloseKey(hKey);
         count += 1;
     }
@@ -3147,7 +3688,7 @@ void registry_populate_defaults(void)
                        "SYSTEM\\ComputerName\\ActiveComputerName", 0,
                        (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "ComputerName", "IMPOSSIBLE-PC");
+        reg_default_string(hKey, "ComputerName", "IMPOSSIBLE-PC");
         RegCloseKey(hKey);
         count += 1;
     }
@@ -3160,10 +3701,10 @@ void registry_populate_defaults(void)
                        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
                        0, (const char *)0, 0, KEY_ALL_ACCESS, (void *)0,
                        &hKey, &disp) == ERROR_SUCCESS) {
-        RegSetString(hKey, "ComSpec",                "C:\\cmd.exe");
-        RegSetString(hKey, "OS",                     "Impossible_OS");
-        RegSetString(hKey, "PROCESSOR_ARCHITECTURE", "AMD64");
-        RegSetString(hKey, "windir",                 "C:\\Impossible");
+        reg_default_string(hKey, "ComSpec",                "C:\\cmd.exe");
+        reg_default_string(hKey, "OS",                     "Impossible_OS");
+        reg_default_string(hKey, "PROCESSOR_ARCHITECTURE", "AMD64");
+        reg_default_string(hKey, "windir",                 "C:\\Impossible");
         RegCloseKey(hKey);
         count += 4;
     }
@@ -3242,9 +3783,6 @@ void registry_populate_defaults(void)
 /* External: PIT ticks for timestamp */
 
 
-/* VFS flags shorthand */
-#define HIVE_VFS_O_READ  VFS_O_READ
-#define HIVE_VFS_O_WRITE VFS_O_WRITE
 
 /* ---- CRC32 (IEEE) -- delegates to the shared kcrc32 (byte-identical to the
  * former bitwise loop; ~crc == crc ^ 0xFFFFFFFF), so existing hive checksums
@@ -3252,6 +3790,7 @@ void registry_populate_defaults(void)
 
 static uint32_t hive_crc32(const uint8_t *data, uint32_t len)
 {
+    REG_WORK(REG_WORK_CRC);
     return kcrc32(data, len);
 }
 
@@ -3261,6 +3800,7 @@ typedef struct {
     uint8_t *buf;
     uint32_t pos;
     uint32_t cap;
+    uint32_t keys, values;  /* written so far */
 } hive_buf_t;
 
 static int hive_buf_write_u16(hive_buf_t *b, uint16_t v)
@@ -3302,6 +3842,8 @@ static int hive_measure(const reg_key_t *key, uint32_t depth, uint32_t *nkeys, u
 
     if (depth > HIVE_MAX_PARSE_DEPTH)
         return -1;
+    if (depth == 0)
+        REG_WORK(REG_WORK_MEASURE);
     (*nkeys)++;
     *bytes += 6u + (uint32_t)reg_strlen(key->name);
 
@@ -3322,35 +3864,31 @@ static int hive_measure(const reg_key_t *key, uint32_t depth, uint32_t *nkeys, u
     return 0;
 }
 
-/* Serialize one key and its values, then recurse into children */
-static int hive_serialize_key(hive_buf_t *buf, const reg_key_t *key)
+/* Serialize one key and its values, then recurse into children: 0, or -1 when
+ * it does not fit or nests too deep, which hive_measure then tells apart. */
+static int hive_serialize_key(hive_buf_t *buf, const reg_key_t *key, uint32_t depth)
 {
     uint16_t name_len = (uint16_t)reg_strlen(key->name);
     uint16_t val_count = (uint16_t)key->value_count;
     uint16_t child_count = 0;
     reg_value_t *v;
-    uint32_t b;
+    uint32_t b, count_at;
 
-    /* Count only NON-volatile children: volatile keys are RAM-only and are not
-     * emitted below, so the written child_count must match the records actually
-     * serialized or reload walks past the payload. */
-    for (b = 0; b < REG_CHILD_BUCKETS; b++) {
-        reg_key_t *c = key->children[b];
-        while (c) {
-            if (!(c->flags & REG_FLAG_VOLATILE)) child_count++;
-            c = c->hash_next;
-        }
-    }
+    if (depth > HIVE_MAX_PARSE_DEPTH)
+        return -1;
+    buf->keys++;
 
     /* Write key record: [name_len][name][value_count][child_count] */
     if (hive_buf_write_u16(buf, name_len) < 0) return -1;
     if (hive_buf_write_bytes(buf, (const uint8_t *)key->name, name_len) < 0) return -1;
     if (hive_buf_write_u16(buf, val_count) < 0) return -1;
-    if (hive_buf_write_u16(buf, child_count) < 0) return -1;
+    count_at = buf->pos;
+    if (hive_buf_write_u16(buf, 0) < 0) return -1;      /* written over below */
 
     /* Write values: [name_len][name][type][data_size][data] */
     for (v = key->values; v; v = v->next) {
         uint16_t vname_len = (uint16_t)reg_strlen(v->name);
+        buf->values++;
         if (hive_buf_write_u16(buf, vname_len) < 0) return -1;
         if (hive_buf_write_bytes(buf, (const uint8_t *)v->name, vname_len) < 0) return -1;
         if (hive_buf_write_u32(buf, v->type) < 0) return -1;
@@ -3365,226 +3903,18 @@ static int hive_serialize_key(hive_buf_t *buf, const reg_key_t *key)
         reg_key_t *c = key->children[b];
         while (c) {
             if (!(c->flags & REG_FLAG_VOLATILE)) {
-                if (hive_serialize_key(buf, c) < 0) return -1;
+                if (hive_serialize_key(buf, c, depth + 1u) < 0) return -1;
+                child_count++;
             }
             c = c->hash_next;
         }
     }
 
+    /* Volatile keys are RAM-only: a count with them in it would have a load walk
+     * past the payload. */
+    buf->buf[count_at] = (uint8_t)(child_count & 0xFF);
+    buf->buf[count_at + 1u] = (uint8_t)(child_count >> 8);
     return 0;
-}
-
-/* ---- String helpers for journal paths ---- */
-
-static void hive_str_append(char *dst, uint32_t cap,
-                            const char *base, const char *suffix)
-{
-    uint32_t i = 0, j;
-    for (j = 0; base[j] && i < cap - 1; j++)
-        dst[i++] = base[j];
-    for (j = 0; suffix[j] && i < cap - 1; j++)
-        dst[i++] = suffix[j];
-    dst[i] = '\0';
-}
-
-/* ---- Hive file helpers: each copy is on the device before another is touched ---- */
-
-/* Write LEN bytes at the start of F and have the device hold them: 0, or -1. */
-static int hive_write_through(struct vfs_node *f, uint32_t len, const uint8_t *buf)
-{
-    if (vfs_write(f, 0, len, buf) != (int)len)
-        return -1;
-    return vfs_flush(f) == 0 ? 0 : -1;
-}
-
-/* ---- One copy of a hive, read and checked ---- */
-
-/* What reading a copy says. Only a copy read to its end is ever NONE: one the
- * device, or memory, did not let us look at may be the newest, so it is never
- * written over and never taken as missing. */
-#define HIVE_WHOLE   0      /* every check passed: the image holds its bytes */
-#define HIVE_NONE   (-1)    /* not there, cut short, or damaged */
-#define HIVE_UNREAD (-2)    /* not known */
-
-typedef struct {
-    uint8_t *buf;           /* the header page, then the payload */
-    uint32_t pages;
-    uint32_t len;           /* header and payload */
-} hive_image_t;
-
-static hive_header_t *hive_image_header(const hive_image_t *img)
-{
-    return (hive_header_t *)img->buf;
-}
-
-static void hive_image_free(hive_image_t *img)
-{
-    if (img->buf)
-        pmm_free_run(img->buf, img->pages);
-    img->buf = (uint8_t *)0;
-}
-
-/* Read LEN bytes at OFF: a read may stop early, and only one of no bytes is
- * the file's end. */
-static int hive_read_all(struct vfs_node *f, uint32_t off, uint32_t len, uint8_t *buf)
-{
-    uint32_t done = 0;
-
-    while (done < len) {
-        int n = vfs_read(f, off + done, len - done, buf + done);
-
-        if (n < 0)
-            return HIVE_UNREAD;
-        if (n == 0)
-            return HIVE_NONE;
-        done += (uint32_t)n;
-    }
-    return HIVE_WHOLE;
-}
-
-static int hive_read_header(struct vfs_node *f, const char *path, hive_header_t *hdr)
-{
-    uint32_t saved, computed;
-    int rc = hive_read_all(f, 0, HIVE_HEADER_SIZE, (uint8_t *)hdr);
-
-    if (rc != HIVE_WHOLE)
-        return rc;
-    if (hdr->magic == 0)
-        return HIVE_NONE;       /* a retired journal, or one whose writing was cut short */
-    if (hdr->magic != HIVE_MAGIC) {
-        klog(LOG_WARN, "hive", "Bad magic in '%s': 0x%x (expected REGH)", path, (uint64_t)hdr->magic);
-        return HIVE_NONE;
-    }
-    saved = hdr->checksum;
-    hdr->checksum = 0;
-    computed = hive_crc32((const uint8_t *)hdr, HIVE_HEADER_SIZE);
-    hdr->checksum = saved;
-    if (computed != saved) {
-        klog(LOG_WARN, "hive", "CRC32 mismatch in '%s': file=0x%x computed=0x%x", path, (uint64_t)saved,
-             (uint64_t)computed);
-        return HIVE_NONE;
-    }
-    if (hdr->version > HIVE_VERSION) {
-        klog(LOG_WARN, "hive", "'%s' is of hive version %u, newer than this system reads", path,
-             (uint64_t)hdr->version);
-        return HIVE_UNREAD;
-    }
-    return hive_header_fields_ok(hdr) ? HIVE_WHOLE : HIVE_NONE;
-}
-
-static int hive_check_payload(const hive_image_t *img)
-{
-    const hive_header_t *hdr = hive_image_header(img);
-    const uint8_t *data = img->buf + HIVE_HEADER_SIZE;
-
-    if (hive_crc32(data, hdr->data_size) != hdr->data_crc)
-        return HIVE_NONE;
-    return hive_validate_payload(data, hdr->data_size, hdr->total_keys, hdr->total_values, (uint32_t *)0,
-                                 (uint32_t *)0) == 0 ? HIVE_WHOLE : HIVE_NONE;
-}
-
-/* Read the file at PATH; one that does not open is UNREAD, whatever the reason.
- * The image is the caller's to free only when WHOLE. */
-static int hive_read_file(const char *path, hive_image_t *img)
-{
-    struct vfs_node *f = vfs_open(path, HIVE_VFS_O_READ);
-    hive_header_t *hdr;
-    int rc = HIVE_UNREAD;
-
-    img->buf = (uint8_t *)0;
-    if (!f)
-        return HIVE_UNREAD;
-    hdr = (hive_header_t *)pmm_alloc_run(1);
-    if (hdr)
-        rc = hive_read_header(f, path, hdr);
-    if (rc == HIVE_WHOLE) {
-        img->len = HIVE_HEADER_SIZE + hdr->data_size;
-        img->pages = (img->len + (uint32_t)PMM_FRAME_SIZE - 1u) / (uint32_t)PMM_FRAME_SIZE;
-        img->buf = (uint8_t *)pmm_alloc_run(img->pages);
-        rc = HIVE_UNREAD;
-        if (img->buf) {
-            __builtin_memcpy(img->buf, hdr, HIVE_HEADER_SIZE);
-            rc = hive_read_all(f, HIVE_HEADER_SIZE, hdr->data_size, img->buf + HIVE_HEADER_SIZE);
-        }
-        if (rc == HIVE_WHOLE)
-            rc = hive_check_payload(img);
-        if (rc == HIVE_NONE)
-            klog(LOG_WARN, "hive", "The contents of '%s' are damaged", path);
-        if (rc != HIVE_WHOLE)
-            hive_image_free(img);
-    }
-    if (hdr)
-        pmm_free_run(hdr, 1);
-    vfs_close(f);
-    return rc;
-}
-
-/* Read the copy at PATH, for a caller that acts on one that is not there: only
- * a name proven missing is NONE, at the cost of asking its folder again. */
-static int hive_read_image(const char *path, hive_image_t *img)
-{
-    int rc = hive_read_file(path, img);
-
-    return rc == HIVE_UNREAD && vfs_name_state(path) == VFS_NAME_ABSENT ? HIVE_NONE : rc;
-}
-
-/* Open PATH to be written over, making it when it is not there. A crash can
- * leave a name with no file behind it, which opens nothing and refuses a create:
- * it is deleted first. Only called while another whole copy of PATH's data exists. */
-static struct vfs_node *hive_open_write(const char *path)
-{
-    struct vfs_node *f;
-
-    vfs_create(path, 1);
-    f = vfs_open(path, HIVE_VFS_O_WRITE);
-    if (!f && vfs_unlink(path) == 0) {
-        vfs_create(path, 1);
-        f = vfs_open(path, HIVE_VFS_O_WRITE);
-    }
-    return f;
-}
-
-/* Write an image over the copy at PATH and have the device hold it. */
-static int hive_write_image(const char *path, const hive_image_t *img)
-{
-    struct vfs_node *f = hive_open_write(path);
-    int rc;
-
-    if (!f)
-        return -1;
-    rc = hive_write_through(f, img->len, img->buf);
-    vfs_close(f);
-    return rc;
-}
-
-/* A whole copy read back may still be only in the device's cache, when the
- * flush after it was written failed: nothing that rests on it is written over
- * before a flush has succeeded. */
-static int hive_settle(const char *path)
-{
-    struct vfs_node *f = vfs_open(path, HIVE_VFS_O_WRITE);
-    int rc;
-
-    if (!f)
-        return -1;
-    rc = vfs_flush(f);
-    vfs_close(f);
-    return rc == 0 ? 0 : -1;
-}
-
-/* ---- Retire a journal by zeroing its magic; the file stays for the next save ---- */
-
-static int hive_invalidate_log(const char *log_path)
-{
-    uint32_t zero = 0;
-    struct vfs_node *f = vfs_open(log_path, HIVE_VFS_O_WRITE);
-    int rc;
-
-    if (!f)
-        return -1;
-    rc = hive_write_through(f, 4, (const uint8_t *)&zero);
-    vfs_close(f);
-    return rc;
 }
 
 /* ---- hive_save (journal-safe) ---- */
@@ -3617,43 +3947,51 @@ uint32_t registry_test_unlocked_reads(void)
 {
     return __atomic_exchange_n(&s_unlocked_reads, 0u, __ATOMIC_SEQ_CST);
 }
+
+static uint64_t s_test_hive_time;
+
+void registry_test_hive_time(uint64_t t)
+{
+    s_test_hive_time = t;
+}
 #endif
 
 /* The tree at ROOT as a hive file, into IMG: 0, or -1 with nothing to free.
  * Read in one hold of the lock every change is made under, so no value is half
  * old and half new; the copy is at most HIVE_MAX_DATA_SIZE bytes, and the
- * memory is found, and the device written, with the lock free. */
+ * memory is found, and the device written, with the lock free. The first hold
+ * only sizes the tree; the next writes it, or sizes it again when it has grown. */
 static int hive_snapshot(const reg_key_t *root, const char *filepath, hive_image_t *img)
 {
     char name[HIVE_ROOT_NAME_MAX];
     uint32_t keys, values, bytes, tries, i;
     uint64_t flags;
     hive_header_t *hdr;
-    hive_buf_t ser;
-    int rc = -1;
+    hive_buf_t ser = {0};
+    int rc = -1, written = 0;
 
-    img->buf = (uint8_t *)0;
-    img->pages = 0;
+    __builtin_memset(img, 0, sizeof(*img));
     for (tries = 0; tries < 4u; tries++) {
         keys = values = bytes = 0;
-        ser.pos = 0;
+        ser.pos = ser.keys = ser.values = 0;
         flags = reg_enter();
         if (!root->name[0]) {      /* deleted since it was looked up: an empty tree is not its last state */
             reg_leave(flags);
             hive_image_free(img);
             return -1;
         }
-        rc = hive_measure(root, 0, &keys, &values, &bytes);
-        if (rc == 0 && bytes <= HIVE_MAX_DATA_SIZE && img->buf &&
-            bytes <= img->pages * (uint32_t)PMM_FRAME_SIZE - HIVE_HEADER_SIZE) {
+        if (img->buf) {
             ser.buf = img->buf + HIVE_HEADER_SIZE;
-            ser.cap = bytes;
-            rc = hive_serialize_key(&ser, root);
+            ser.cap = img->pages * (uint32_t)PMM_FRAME_SIZE - HIVE_HEADER_SIZE;
+            if (ser.cap > HIVE_MAX_DATA_SIZE)
+                ser.cap = HIVE_MAX_DATA_SIZE;
+            written = hive_serialize_key(&ser, root, 0) == 0;
 #ifdef KERNEL_TESTS
             if (!spin_is_locked(&reg_lock))
                 s_unlocked_reads++;
 #endif
         }
+        rc = written ? 0 : hive_measure(root, 0, &keys, &values, &bytes);
         for (i = 0; i < HIVE_ROOT_NAME_MAX - 1 && root->name[i]; i++)
             name[i] = root->name[i];
         for (; i < HIVE_ROOT_NAME_MAX; i++)     /* nothing of the name an earlier try saw */
@@ -3665,18 +4003,17 @@ static int hive_snapshot(const reg_key_t *root, const char *filepath, hive_image
             hive_image_free(img);
             return -1;
         }
-        if (ser.pos != 0)
+        if (written)
             break;
-        /* The first pass only sizes it; a later one found it grown meanwhile. */
         hive_image_free(img);
-        img->pages = (HIVE_HEADER_SIZE + bytes) / (uint32_t)PMM_FRAME_SIZE + 1u;
+        img->pages = hive_pages_for(HIVE_HEADER_SIZE + bytes + 1u);
         img->buf = (uint8_t *)pmm_alloc_run(img->pages);
         if (!img->buf) {
             klog(LOG_ERROR, "hive", "Failed to alloc %u pages for hive save", (uint64_t)img->pages);
             return -1;
         }
     }
-    if (ser.pos == 0) {
+    if (!written) {
         hive_image_free(img);
         return -1;
     }
@@ -3685,18 +4022,23 @@ static int hive_snapshot(const reg_key_t *root, const char *filepath, hive_image
     hdr = hive_image_header(img);
     hdr->magic        = HIVE_MAGIC;
     hdr->version      = HIVE_VERSION;
+#ifdef KERNEL_TESTS
+    hdr->timestamp    = s_test_hive_time ? s_test_hive_time : uptime_ns();
+#else
     hdr->timestamp    = uptime_ns();
-    hdr->total_keys   = keys;
-    hdr->total_values = values;
+#endif
+    hdr->total_keys   = ser.keys;
+    hdr->total_values = ser.values;
     hdr->data_offset  = HIVE_HEADER_SIZE;
     hdr->data_size    = ser.pos;
     hdr->data_crc     = hive_crc32(img->buf + HIVE_HEADER_SIZE, ser.pos);
     __builtin_memcpy(hdr->root_name, name, sizeof(name));
-    hdr->checksum = hive_crc32(img->buf, HIVE_HEADER_SIZE);
     img->len = HIVE_HEADER_SIZE + ser.pos;
 
     /* What a load would say of it, before it replaces what one accepts. */
-    if (!hive_header_fields_ok(hdr) || hive_check_payload(img) != HIVE_WHOLE) {
+    if (!hive_header_fields_ok(hdr) ||
+        hive_validate_payload(img->buf + HIVE_HEADER_SIZE, hdr->data_size, hdr->total_keys, hdr->total_values,
+                              (uint32_t *)0, (uint32_t *)0) != 0) {
         klog(LOG_ERROR, "hive", "'%s' not saved: no load would take the tree; the last copy is kept", filepath);
         hive_image_free(img);
         return -1;
@@ -3704,118 +4046,24 @@ static int hive_snapshot(const reg_key_t *root, const char *filepath, hive_image
     return 0;
 }
 
-/* Finish or drop the journal at LOG_PATH before a save writes its own there.
- * OLD is the hive as it is on the disk after it, or empty when that is not
- * whole. -1, with nothing lost, when the hive or the journal cannot be read,
- * or a whole journal, then the only such copy, cannot be put in the hive. */
-static int hive_settle_old(const char *filepath, const char *log_path, hive_image_t *old)
-{
-    hive_image_t log;
-    int log_rc, rc = 0;
-    int old_rc = hive_read_image(filepath, old);
-
-    if (old_rc == HIVE_UNREAD) {
-        klog(LOG_ERROR, "hive", "'%s' cannot be read; not saved over", filepath);
-        return -1;
-    }
-    log_rc = hive_read_image(log_path, &log);
-    if (log_rc == HIVE_UNREAD) {
-        klog(LOG_ERROR, "hive", "Journal '%s' cannot be read; not saved", log_path);
-        rc = -1;
-    } else if (log_rc == HIVE_WHOLE) {
-        klog(LOG_WARN, "hive", "Recovering from journal: %s", log_path);
-        hive_image_free(old);
-        *old = log;                     /* what the hive now holds */
-        if (hive_settle(log_path) != 0 || hive_write_image(filepath, old) != 0) {
-            klog(LOG_ERROR, "hive", "Journal '%s' cannot be finished; not saved", log_path);
-            rc = -1;
-        }
-    }
-    if (rc != 0)
-        hive_image_free(old);
-    return rc;
-}
-
-/* Put the old hive, proven whole, in the backup; not over a backup that cannot
- * be read. The save goes on without it: its journal is on the device. */
-static void hive_back_up(const char *bak_path, const hive_image_t *old)
-{
-    hive_image_t bak;
-    int rc = hive_read_image(bak_path, &bak);
-
-    hive_image_free(&bak);
-    if (rc == HIVE_UNREAD)
-        klog(LOG_WARN, "hive", "Backup '%s' kept as it is", bak_path);
-    else if (hive_write_image(bak_path, old) != 0)
-        klog(LOG_WARN, "hive", "Backup '%s' could not be written", bak_path);
-}
-
-/* Write the journal: the magic goes last, so one that validates is whole. */
-static int hive_write_log(const char *log_path, hive_image_t *img)
-{
-    struct vfs_node *f = hive_open_write(log_path);
-    int rc;
-
-    if (!f)
-        return -1;
-    hive_image_header(img)->magic = 0;
-    rc = hive_write_through(f, img->len, img->buf);
-    hive_image_header(img)->magic = HIVE_MAGIC;
-    if (rc == 0)
-        rc = hive_write_through(f, HIVE_HEADER_SIZE, img->buf);
-    vfs_close(f);
-    return rc;
-}
-
 #define HIVE_KEY_PATH_MAX 2048u  /* the path of a key a hive is loaded into */
-#define HIVE_PATH_MAX 160u      /* a hive's path with ".log" or ".bak" on its end */
 
-/* Cut short, the journal's path would be the hive's own. */
-static int hive_path_fits(const char *filepath)
-{
-    return reg_strlen(filepath) + sizeof(".log") <= HIVE_PATH_MAX;
-}
+static const char *hive_name_at(const char *path);
 
-/* A copy is written over only when another, proven whole, is on the device:
- * the journal while the hive holds the last save, the backup and the hive
- * while the journal holds this one. */
 static int hive_save_locked(reg_key_t *root, const char *filepath)
 {
-    hive_image_t img, old;
-    char log_path[HIVE_PATH_MAX];
-    char bak_path[HIVE_PATH_MAX];
+    hive_image_t img;
     int rc;
 
     if (!root || !filepath || !hive_path_fits(filepath)) return -1;
     if (!vfs_is_mounted(filepath[0])) return -1;
-
-    hive_str_append(log_path, sizeof(log_path), filepath, ".log");
-    hive_str_append(bak_path, sizeof(bak_path), filepath, ".bak");
-
     if (hive_snapshot(root, filepath, &img) != 0)
         return -1;
-    if (hive_settle_old(filepath, log_path, &old) != 0) {
-        hive_image_free(&img);
-        return -1;
-    }
-
-    rc = hive_write_log(log_path, &img);
-    if (rc != 0) {
-        klog(LOG_ERROR, "hive", "Journal write failed for '%s'", log_path);
-    } else {
-        if (old.buf)
-            hive_back_up(bak_path, &old);
-        rc = hive_write_image(filepath, &img);
-        if (rc != 0)
-            klog(LOG_ERROR, "hive", "Write failed for '%s'", filepath);
-        else
-            (void)hive_invalidate_log(log_path);   /* still whole: the next load takes the same bytes */
-    }
+    rc = hive_files_save(filepath, hive_name_at(filepath), &img);
     if (rc == 0)
         klog(LOG_DEBUG, "hive", "Saved '%s': %u keys, %u values (%u bytes)", filepath,
              (uint64_t)hive_image_header(&img)->total_keys, (uint64_t)hive_image_header(&img)->total_values,
              (uint64_t)img.len);
-    hive_image_free(&old);
     hive_image_free(&img);
     return rc;
 }
@@ -3829,16 +4077,6 @@ int hive_save(reg_key_t *root, const char *filepath)
     rc = hive_save_locked(root, filepath);
     mutex_unlock(lock);
     return rc;
-}
-
-/* 1 when the periodic flush may write again, and sets when the one after may:
- * each save waits for the device several times on the caller's thread. */
-int hive_flush_due(uint64_t now_ns, uint64_t *next_ns)
-{
-    if (now_ns < *next_ns)
-        return 0;
-    *next_ns = now_ns + HIVE_FLUSH_PERIOD_NS;
-    return 1;
 }
 
 #ifdef KERNEL_TESTS
@@ -3873,13 +4111,24 @@ uint32_t registry_test_save_waiters(const char *path)
 typedef struct hive_applied {
     reg_changes_t *ch;          /* who hears of it, each change at its own key; may be NULL */
     uint32_t       values;      /* put in the tree so far */
+    int            facts;       /* volatile keys take what the image says of them */
 } hive_applied_t;
+
+/* What a start's own hive says of a volatile key is old: this boot's key stands as
+ * it is. A hive someone loads says what they want in it. */
+static int hive_leaves_out(int facts, const reg_key_t *key)
+{
+    return !facts && (key->flags & REG_FLAG_VOLATILE);
+}
 
 static void *hive_apply_key(void *ctx, void *parent, const char *name)
 {
+    hive_applied_t *applied = (hive_applied_t *)ctx;
     int created;
 
-    return reg_make_child_locked(((hive_applied_t *)ctx)->ch, (reg_key_t *)parent, name, 0, &created);
+    if (hive_leaves_out(applied->facts, (reg_key_t *)parent))
+        return parent;
+    return reg_make_child_locked(applied->ch, (reg_key_t *)parent, name, 0, &created);
 }
 
 static int hive_apply_value(void *ctx, void *key, const char *vname,
@@ -3887,6 +4136,8 @@ static int hive_apply_value(void *ctx, void *key, const char *vname,
 {
     hive_applied_t *applied = (hive_applied_t *)ctx;
 
+    if (hive_leaves_out(applied->facts, (reg_key_t *)key))
+        return 0;
     if (reg_store_value_locked(applied->ch, (reg_key_t *)key, vname, vtype, data, size) != ERROR_SUCCESS)
         return -1;
     applied->values++;
@@ -3904,76 +4155,127 @@ int hive_validate_payload_for_test(const uint8_t *data, uint32_t data_size,
 }
 #endif
 
-/* ---- Which copy to load ---- */
+/* ---- Which state to load ---- */
 
-enum hive_copy { HIVE_COPY_LOG, HIVE_COPY_MAIN, HIVE_COPY_BAK };
-
-/* The best whole copy of the hive at FILEPATH, read into IMG, and which it is:
- * 0, or -1 when none is whole. *UNREAD when a copy that would have come before
- * it could not be read. Writes nothing: the next save finishes a journal and
- * replaces a damaged hive. */
-static int hive_pick(const char *filepath, hive_image_t *img, enum hive_copy *which, uint8_t *unread)
+/* Say in the log that what is loaded is not the hive as its file has it. */
+static void hive_log_source(const hive_set_t *set, enum hive_copy from)
 {
-    hive_image_t log;
     char path[HIVE_PATH_MAX];
-    int log_rc, rc;
 
-    *unread = 0;
-    if (!hive_path_fits(filepath))
-        return -1;
-    hive_str_append(path, sizeof(path), filepath, ".log");
-    log_rc = hive_read_image(path, &log);
-    rc = hive_read_image(filepath, img);
-    if (log_rc == HIVE_UNREAD || rc == HIVE_UNREAD)
-        *unread = 1;
-    if (log_rc == HIVE_WHOLE) {
-        klog(LOG_WARN, "hive", "Loading the journal of a save that was cut short: %s", path);
-        hive_image_free(img);
-        *img = log;
-        *which = HIVE_COPY_LOG;
-        return 0;
-    }
-    hive_image_free(&log);
-    if (rc == HIVE_WHOLE) {
-        *which = HIVE_COPY_MAIN;
-        return 0;
-    }
-    hive_str_append(path, sizeof(path), filepath, ".bak");
-    rc = hive_read_image(path, img);
-    if (rc == HIVE_UNREAD)
-        *unread = 1;
-    if (rc != HIVE_WHOLE)
-        return -1;
-    klog(LOG_WARN, "hive", "Main hive missing or damaged, using backup: %s", path);
-    *which = HIVE_COPY_BAK;
-    return 0;
+    if (from == HIVE_COPY_MAIN)
+        return;
+    hive_copy_path(set->path, from, path);
+    if (from == HIVE_COPY_BAK)
+        klog(LOG_WARN, "hive", "Main hive missing or damaged, using backup: %s", path);
+    else
+        klog(LOG_WARN, "hive", "Loading with the journal of a save that was cut short, or of a damaged hive: %s", path);
 }
 
 #ifdef KERNEL_TESTS
+/* The state a load takes first: its image, and the file it rests on. */
+static int hive_first_for_test(hive_set_t *set, const char *path, hive_image_t *img, enum hive_copy *from)
+{
+    int rc;
+
+    if (!hive_path_fits(path))
+        return -1;
+    hive_set_read(set, path, hive_name_at(path), (uint32_t *)0);
+    rc = hive_set_next(set, img, from);
+    if (rc != 0)
+        hive_set_free(set);
+    return rc;
+}
+
 const char *hive_source_for_test(const char *path, char *out)
 {
-    static const char *const suffix[] = { ".log", "", ".bak" };
-    enum hive_copy which;
+    enum hive_copy from;
     hive_image_t img;
-    uint8_t unread;
+    hive_set_t set;
 
-    if (hive_pick(path, &img, &which, &unread) != 0)
+    if (hive_first_for_test(&set, path, &img, &from) != 0)
         return (const char *)0;
     hive_image_free(&img);
-    hive_str_append(out, 160, path, suffix[which]);
+    hive_set_free(&set);
+    hive_copy_path(path, from, out);
     return out;
+}
+
+uint32_t registry_test_hive_bytes(const char *path, uint8_t *buf, uint32_t cap)
+{
+    enum hive_copy from;
+    hive_image_t img;
+    hive_set_t set;
+    uint32_t len;
+
+    if (hive_first_for_test(&set, path, &img, &from) != 0)
+        return 0;
+    len = img.len;
+    __builtin_memcpy(buf, img.buf, len < cap ? len : cap);
+    hive_image_free(&img);
+    hive_set_free(&set);
+    return len;
+}
+
+int registry_test_hive_older(const char *path)
+{
+    enum hive_copy from;
+    hive_image_t img;
+    hive_set_t set;
+    int older;
+
+    if (hive_first_for_test(&set, path, &img, &from) != 0)
+        return -1;
+    older = hive_set_older(&set, &img, from);
+    hive_image_free(&img);
+    hive_set_free(&set);
+    return older;
+}
+
+void registry_test_count_work(enum reg_work what)
+{
+    REG_WORK(what);
 }
 #endif
 
+int registry_same_name(const char *a, const char *b)
+{
+    return reg_stricmp(a, b) == 0;
+}
+
 /* ---- hive_load ---- */
 
-/* The room left for the keys and values of an image that a tree lacks; the
- * comparison stops at the first one past it. Its own address stands for a key
- * that is not there, below which nothing is. */
+/* What loading an image takes, counted on what is there now; it stops at the first key
+ * or value with no room, or the first key deeper than a hive is read. A place in
+ * `missing` stands for a key that is not there: its state, and how deep it is in its
+ * hive, 0 where none saves it. Nothing is below one. */
 typedef struct {
-    uint32_t keys;
-    uint32_t values;
+    reg_rooms_t left;
+    int         facts;                      /* as in hive_applied_t */
+    int         deep;                       /* stopped for the depth */
+    uint8_t     missing[REG_STATES][HIVE_MAX_PARSE_DEPTH + 1u];
+    uint8_t     left_out;                   /* stands for a missing key hive_leaves_out() is true of */
 } hive_room_t;
+
+static int hive_is_missing(const hive_room_t *room, const void *key)
+{
+    return (uintptr_t)key - (uintptr_t)room->missing < sizeof(room->missing);
+}
+
+/* The state of a key that is in the tree or stands for one that is not. */
+static uint32_t hive_state_of(const hive_room_t *room, const void *key)
+{
+    if (!hive_is_missing(room, key))
+        return reg_key_state_locked((const reg_key_t *)key);
+    return (uint32_t)(((uintptr_t)key - (uintptr_t)room->missing) / sizeof(room->missing[0]));
+}
+
+static void *hive_missing_key(hive_room_t *room, uint32_t state, int depth)
+{
+    if (state == REG_ROOM_UNSAVED)
+        depth = 0;
+    room->deep = depth > (int)HIVE_MAX_PARSE_DEPTH;
+    return room->deep ? (void *)0 : &room->missing[state][depth];
+}
 
 #ifdef KERNEL_TESTS
 static uint32_t hive_test_compared;
@@ -3987,17 +4289,29 @@ uint32_t registry_test_hive_compared(void)
 static void *hive_count_key(void *ctx, void *parent, const char *name)
 {
     hive_room_t *room = (hive_room_t *)ctx;
-    reg_key_t *have = parent == ctx ? (reg_key_t *)0 : reg_find_child((reg_key_t *)parent, name);
+    int missing = hive_is_missing(room, parent), depth;
+    reg_key_t *have;
+    uint32_t state;
+
+    if (parent == &room->left_out || (!missing && hive_leaves_out(room->facts, (reg_key_t *)parent)))
+        return parent;
+    have = missing ? (reg_key_t *)0 : reg_find_child((reg_key_t *)parent, name);
 
 #ifdef KERNEL_TESTS
     (void)__atomic_fetch_add(&hive_test_compared, 1u, __ATOMIC_RELAXED);
 #endif
     if (have)
         return have;
-    if (room->keys == 0)
+    state = missing ? reg_state_below(hive_state_of(room, parent), name)
+                    : reg_new_state_locked((reg_key_t *)parent, name);
+    depth = missing ? (int)(((uintptr_t)parent - (uintptr_t)room->missing) % sizeof(room->missing[0]))
+                    : hive_depth_of((reg_key_t *)parent);
+    if (!reg_take_room(room->left.keys, state, 1u))
         return (void *)0;
-    room->keys--;
-    return ctx;
+    if (!room->facts && (missing ? state != hive_state_of(room, parent) && state == REG_ROOM_UNSAVED
+                                 : reg_is_fact_locked((reg_key_t *)parent, name)))
+        return &room->left_out;             /* made volatile, and nothing put in it */
+    return hive_missing_key(room, state, depth + 1);
 }
 
 static int hive_count_value(void *ctx, void *key, const char *vname,
@@ -4011,41 +4325,42 @@ static int hive_count_value(void *ctx, void *key, const char *vname,
 #ifdef KERNEL_TESTS
     (void)__atomic_fetch_add(&hive_test_compared, 1u, __ATOMIC_RELAXED);
 #endif
-    if (key != ctx && reg_find_value((const reg_key_t *)key, vname))
+    if (key == &room->left_out)
         return 0;
-    if (room->values == 0)
-        return -1;
-    room->values--;
-    return 0;
+    if (!hive_is_missing(room, key) &&
+        (hive_leaves_out(room->facts, (const reg_key_t *)key) || reg_find_value((const reg_key_t *)key, vname)))
+        return 0;
+    return reg_take_room(room->left.values, hive_state_of(room, key), 1u) ? 0 : -1;
 }
 
-/* Whether the pools hold what loading an image into KEY makes, and MORE keys.
- * KEY is NULL for one that is not there yet. Only an image larger than what is
- * left is compared with the tree, and one larger than the pools never is: this
- * runs with interrupts off. */
-static int hive_image_has_room_locked(const hive_image_t *img, reg_key_t *key, uint32_t more)
+/* Whether an image can be loaded, with the room in LEFT, into the key of STATE that is
+ * MISSING levels below KEY: into KEY itself when that is 0. The walk is the one that applies the
+ * image, so what it lets through is loaded whole. An image larger than the pools is
+ * not walked: this runs with interrupts off. */
+static long hive_image_fits_locked(const hive_image_t *img, reg_key_t *key, uint32_t state, uint32_t missing,
+                                   const reg_rooms_t *left, int facts)
 {
     const hive_header_t *hdr = hive_image_header(img);
-    uint32_t keys_left = REG_KEY_POOL_SIZE - reg_key_pool_next;
-    uint32_t values_left = REG_VALUE_POOL_SIZE - reg_value_pool_next;
-    hive_room_t room = { keys_left - more, values_left };
+    hive_room_t room = { .left = *left, .facts = facts };
     hive_visitor_t vis = { hive_count_key, hive_count_value, &room };
+    void *root = key;
 
-    if (more > keys_left)
-        return 0;
-    if (hdr->total_keys - 1u <= keys_left - more && hdr->total_values <= values_left)
-        return 1;
-    return key && hdr->total_keys <= REG_KEY_POOL_SIZE && hdr->total_values <= REG_VALUE_POOL_SIZE &&
-           hive_parse_payload(img->buf + HIVE_HEADER_SIZE, hdr->data_size, key, &vis,
-                              (uint32_t *)0, (uint32_t *)0) == 0;
+    if (hdr->total_keys > REG_KEY_POOL_SIZE || hdr->total_values > REG_VALUE_POOL_SIZE)
+        return ERROR_OUTOFMEMORY;
+    if (missing)
+        root = hive_missing_key(&room, state, hive_depth_of(key) + (int)missing);
+    if (root && hive_parse_payload(img->buf + HIVE_HEADER_SIZE, hdr->data_size, root, &vis,
+                                   (uint32_t *)0, (uint32_t *)0) == 0)
+        return ERROR_SUCCESS;
+    return room.deep ? ERROR_INVALID_PARAMETER : ERROR_OUTOFMEMORY;
 }
 
 /* Put an image's keys and values in the tree at ROOT: the values, or -1. The
  * caller has checked, in the same hold, that there is room. */
-static int hive_apply_image_locked(reg_changes_t *ch, const hive_image_t *img, reg_key_t *root)
+static int hive_apply_image_locked(reg_changes_t *ch, const hive_image_t *img, reg_key_t *root, int facts)
 {
     const hive_header_t *hdr = hive_image_header(img);
-    hive_applied_t applied = { ch, 0 };
+    hive_applied_t applied = { ch, 0, facts };
     uint32_t keys, values;
     hive_visitor_t vis = { hive_apply_key, hive_apply_value, &applied };
 
@@ -4083,13 +4398,16 @@ static int hive_target_gone(const reg_key_t *key)
 static int hive_load_image(hive_image_t *img, const char *filepath, reg_key_t *root)
 {
     reg_changes_t ch;
+    reg_rooms_t left;
     uint64_t flags;
-    int room, loaded;
+    int room, loaded, facts;
 
     reg_changes_init(&ch);
     flags = reg_enter();
-    room = hive_image_has_room_locked(img, root, 0);
-    loaded = room ? hive_apply_image_locked(&ch, img, root) : -1;
+    facts = reg_is_volatile_locked(root);
+    reg_rooms_left(&left);
+    room = hive_image_fits_locked(img, root, reg_key_state_locked(root), 0, &left, facts) == ERROR_SUCCESS;
+    loaded = room ? hive_apply_image_locked(&ch, img, root, facts) : -1;
     reg_changes_close_locked(&ch);
     reg_leave(flags);
     hive_log_load(img, filepath, room, loaded);
@@ -4109,13 +4427,15 @@ int hive_load(const char *filepath, reg_key_t *root)
     return hive_load_image(&img, filepath, root);
 }
 
-/* Where a load goes: the key PATH names below ROOT, or NULL and how many keys of the
- * path are missing. Refuses what the target alone refuses. */
+/* Where a load goes: the last key there is of those PATH names below ROOT, and how
+ * many are missing. *state is that of the key itself, and LEFT the room there is once
+ * the path is made. Refuses what the target alone refuses. */
 static long hive_load_target_locked(HKEY root, const char *path, reg_key_t **base, reg_key_t **key,
-                                    uint32_t *missing)
+                                    uint32_t *missing, uint32_t *state, reg_rooms_t *left)
 {
     const char *rest = "";
-    long rc = reg_handle_key_locked(root, 0, base);
+    long fits;
+    long rc = s_reg_closed ? ERROR_SHUTDOWN_IN_PROGRESS : reg_handle_key_locked(root, 0, base);
 
     *missing = 0;
     if (rc != ERROR_SUCCESS)
@@ -4123,15 +4443,17 @@ static long hive_load_target_locked(HKEY root, const char *path, reg_key_t **bas
     *key = reg_walk(*base, path, &rest);
     if (!*key)
         return ERROR_FILE_NOT_FOUND;
-    if (!*rest)
-        return ERROR_SUCCESS;
-    *key = (reg_key_t *)0;
+    reg_rooms_left(left);
+    *state = reg_key_state_locked(*key);
+    fits = reg_path_fits_locked(*key, rest, 0, left, state);
+    if (fits == ERROR_INVALID_PARAMETER)
+        return fits;
     for (; *rest; ++*missing)
         rest = reg_skip_slashes(rest + reg_take_component(rest));
+    if (*missing == 0)
+        return ERROR_SUCCESS;
     rc = reg_handle_key_locked(root, KEY_CREATE_SUB_KEY, base);
-    if (rc == ERROR_SUCCESS && *missing > REG_KEY_POOL_SIZE - reg_key_pool_next)
-        rc = ERROR_OUTOFMEMORY;
-    return rc;
+    return rc == ERROR_SUCCESS ? fits : rc;
 }
 
 /* Load a hive into the key `path` names: *target, with its changes closed in `ch` for
@@ -4141,7 +4463,8 @@ static long hive_load_key_at(const char *filepath, HKEY root, const char *path, 
 {
     reg_key_t *base, *key = (reg_key_t *)0, *made = (reg_key_t *)0;
     int room = 1, loaded = -1;
-    uint32_t missing;
+    uint32_t missing, state;
+    reg_rooms_t left;
     hive_image_t img;
     const char *p;
     uint64_t flags;
@@ -4156,25 +4479,29 @@ static long hive_load_key_at(const char *filepath, HKEY root, const char *path, 
         return ERROR_INVALID_PARAMETER;
     /* What the target alone refuses is refused before the file is read. */
     flags = reg_enter();
-    rc = hive_load_target_locked(root, path, &base, &key, &missing);
+    rc = hive_load_target_locked(root, path, &base, &key, &missing, &state, &left);
     reg_leave(flags);
     if (rc != ERROR_SUCCESS)
         return rc;
-    if (!vfs_is_mounted(filepath[0]) || hive_read_file(filepath, &img) != HIVE_WHOLE)
+    if (!vfs_is_mounted(filepath[0]))
         return ERROR_BADDB;
+    if (hive_read_file(filepath, &img) != HIVE_WHOLE)
+        return img.too_large ? ERROR_OUTOFMEMORY : ERROR_BADDB;
 
     /* The tree may have changed while the file was read, so all of it is looked up
      * again, and from here to the last value it is one hold: a reader sees the key as
      * it was or with all of the hive in it. Made and filled without a handle, so a
      * full handle table stops no load. */
     flags = reg_enter();
-    rc = hive_load_target_locked(root, path, &base, &key, &missing);
+    rc = hive_load_target_locked(root, path, &base, &key, &missing, &state, &left);
     if (rc == ERROR_SUCCESS) {
-        room = hive_image_has_room_locked(&img, key, missing);
-        rc = room ? reg_make_path_locked(ch, base, path, 0, &key, &made) : ERROR_OUTOFMEMORY;
+        rc = hive_image_fits_locked(&img, key, state, missing, &left, 1);
+        room = rc != ERROR_OUTOFMEMORY;
     }
+    if (rc == ERROR_SUCCESS)
+        rc = reg_make_path_locked(ch, base, path, 0, &key, &made);
     if (rc == ERROR_SUCCESS) {
-        loaded = hive_apply_image_locked(ch, &img, key);
+        loaded = hive_apply_image_locked(ch, &img, key, 1);
         rc = loaded < 0 ? ERROR_OUTOFMEMORY : ERROR_SUCCESS;
         reg_mark_dirty_locked(key);       /* loaded into a hive, its keys are that hive's to save */
     }
@@ -4212,19 +4539,49 @@ long hive_load_key(const char *filepath, HKEY root, const char *subkey)
     return rc == ERROR_SUCCESS && hive_target_gone(key) ? ERROR_KEY_DELETED : rc;
 }
 
-int hive_load_best(const char *path, reg_key_t *root, uint8_t *held, uint8_t *stale)
+int hive_load_best(const char *path, reg_key_t *root, uint8_t *held, uint8_t *stale, uint32_t *kept,
+                   uint8_t *older)
 {
-    enum hive_copy which = HIVE_COPY_MAIN;
+    enum hive_copy from = HIVE_COPY_MAIN;
     hive_image_t img;
+    hive_set_t set;
     int rc = -1;
 
-    *stale = 0;
-    if (hive_pick(path, &img, &which, held) == 0) {
-        rc = hive_load_image(&img, path, root);
+    *held = *stale = *older = 0;
+    *kept = 0;
+    if (!hive_path_fits(path))
+        return -1;
+    hive_set_read(&set, path, hive_name_at(path), kept);
+    /* Only the load knows whether a whole state has room; if not, the next may. */
+    while (rc < 0 && hive_set_next(&set, &img, &from) == 0) {
+        char copy[HIVE_PATH_MAX];
+
+        hive_log_source(&set, from);
+        hive_copy_path(path, from, copy);
+        *older = (uint8_t)hive_set_older(&set, &img, from);
+        rc = hive_load_image(&img, copy, root);
         if (rc < 0)
             *held = 1;
-        *stale = which != HIVE_COPY_MAIN;
+        *stale = from != HIVE_COPY_MAIN;
+        /* The power may have gone before the save did. What fails here the next save does. */
+        if (rc >= 0 && from == HIVE_COPY_MAIN) {
+            const int mark = hive_set_installed(&set);
+
+            if (mark != 0) {
+                klog(LOG_WARN, "hive", "The last save of '%s' could not be finished", path);
+                *stale = 1;
+            }
+            if (mark == -2)
+                *held = 1;      /* a journal beside it is another system's, or does not read */
+        }
     }
+    if (rc < 0)
+        *older = 0;
+    if (set.unsure)
+        *held = 1;
+    if (*kept)
+        *stale = 1;
+    hive_set_free(&set);
     if (*held)
         klog(LOG_ERROR, "hive", "'%s' was not loaded whole: its changes are not saved until a restart loads it",
              path);
@@ -4249,28 +4606,86 @@ typedef struct {
     reg_key_t **parent_ptr;  /* Parent root key pointer */
     uint8_t     dirty;       /* HIVE_MARK_* */
     uint8_t     held;        /* the tree may be older than a copy on the disk: never saved */
+    uint8_t     ended;       /* saved for the last time: the storage is being shut down */
+    uint32_t    wait_ms;     /* after a save that failed, the saving thread tries again */
+    uint64_t    due_ns;      /* only then; 0 if the last one did not fail */
 } hive_desc_t;
 
 static hive_desc_t hive_table[REG_HIVE_COUNT] = {
-    { REG_HIVE_DIR "\\SYSTEM.hive",   (reg_key_t **)0, "SYSTEM",   &reg_root_hklm, 0, 0 },
-    { REG_HIVE_DIR "\\SOFTWARE.hive", (reg_key_t **)0, "SOFTWARE", &reg_root_hklm, 0, 0 },
-    { REG_HIVE_DIR "\\HARDWARE.hive", (reg_key_t **)0, "HARDWARE", &reg_root_hklm, 0, 0 },
-    { REG_HIVE_DIR "\\DEFAULT.hive",  (reg_key_t **)0, "Default",  &reg_root_hku, 0, 0 },
+    { .path = REG_HIVE_DIR "\\SYSTEM.hive",   .sub_name = "SYSTEM",   .parent_ptr = &reg_root_hklm },
+    { .path = REG_HIVE_DIR "\\SOFTWARE.hive", .sub_name = "SOFTWARE", .parent_ptr = &reg_root_hklm },
+    { .path = REG_HIVE_DIR "\\DEFAULT.hive",  .sub_name = "Default",  .parent_ptr = &reg_root_hku },
 };
+
+/* The key whose hive PATH holds; NULL when it is none of the table's. */
+static const char *hive_name_at(const char *path)
+{
+    uint32_t i;
+
+    for (i = 0; i < REG_HIVE_COUNT; i++)
+        if (reg_stricmp(hive_table[i].path, path) == 0)
+            return hive_table[i].sub_name;
+    return (const char *)0;
+}
 
 /* Set once persistence is on: nothing is marked or saved before. */
 static uint8_t hive_table_inited = 0;
 
+static uint32_t reg_new_state_locked(const reg_key_t *parent, const char *name)
+{
+    const reg_key_t *top = parent;
+    const char *top_name = name;
+    uint32_t i;
+
+    if (!hive_table_inited || !parent || reg_is_volatile_locked(parent) || reg_is_fact_locked(parent, name))
+        return REG_ROOM_UNSAVED;
+    for (; top->parent; top = top->parent)
+        top_name = top->name;
+    for (i = 0; i < REG_HIVE_COUNT; i++)
+        if (top == *hive_table[i].parent_ptr && reg_stricmp(top_name, hive_table[i].sub_name) == 0)
+            return i + REG_ROOMS * reg_above_fact_locked(parent, name);
+    return REG_ROOM_UNSAVED;
+}
+
+/* Set when there was no C: to load from: settings last until the restart. */
+static uint8_t s_hives_unavailable = 0;
+
+/* Set when the last save begins: the saving thread stops. */
+static event_t s_saving_ended = EVENT_INIT("registry_end", EVENT_MANUAL_RESET, 0);
+
+/* Count each key and value there is in the room of the hive that saves it: those of
+ * before persistence was on are saved like any other. A key taken out has no name. */
+static void reg_count_rooms_locked(void)
+{
+    uint32_t i, room;
+
+    reg_memset(&s_reg_used, 0, sizeof(s_reg_used));
+    for (i = 0; i < reg_key_pool_next; i++) {
+        const reg_key_t *key = &reg_key_pool[i];
+
+        if (reg_key_is_detached_locked(key))
+            continue;
+        room = reg_room_of(reg_key_state_locked(key));
+        s_reg_used.keys[room]++;
+        s_reg_used.values[room] += key->value_count;
+    }
+}
+
 static void hive_table_init(void)
 {
-    if (hive_table_inited) return;
+    uint64_t flags = reg_enter();
 
-    hive_table_inited = 1;
+    if (!hive_table_inited) {
+        hive_table_inited = 1;
+        reg_count_rooms_locked();
+    }
+    reg_leave(flags);
 }
 
 /* Find the sub-key pointer for a hive descriptor. Needs reg_lock. */
 static reg_key_t *hive_desc_root(const hive_desc_t *h)
 {
+    REG_WORK(REG_WORK_HIVE_ROOT);
     if (!h->parent_ptr || !*h->parent_ptr)
         return (reg_key_t *)0;
     return reg_find_child(*h->parent_ptr, h->sub_name);
@@ -4288,7 +4703,7 @@ static int hive_is_root(const reg_key_t *key)
     for (i = 0; i < REG_HIVE_COUNT; i++)
         if (hive_get_subkey(i) == key)
             return 1;
-    return 0;
+    return key == reg_find_child(reg_root_hklm, "HARDWARE");     /* kept in memory only */
 }
 
 static int hive_is_parent(const reg_key_t *key)
@@ -4312,9 +4727,26 @@ static reg_key_t *hive_root_of(uint32_t idx)
     return root;
 }
 
-/* Which hives a flush saves: marked ones; marked ones whose save lock is free,
- * never waiting; or every one. */
-enum hive_flush_mode { HIVE_FLUSH_MARKED, HIVE_FLUSH_NOWAIT, HIVE_FLUSH_ALWAYS };
+/* Which hives a flush saves: every one; marked ones; of those, the ones due for
+ * another try (the saving thread's); or marked ones, and never again. */
+enum hive_flush_mode { HIVE_FLUSH_ALWAYS, HIVE_FLUSH_MARKED, HIVE_FLUSH_DUE, HIVE_FLUSH_LAST };
+
+static int hive_ensure_dir(const char *path);
+static int registry_flush_hives(enum hive_flush_mode mode);
+
+uint32_t registry_save_wait_ms(uint32_t last_ms)
+{
+    if (last_ms == 0)
+        return 2u * HIVE_SAVE_PERIOD_MS;
+    return last_ms >= HIVE_SAVE_PERIOD_MAX_MS / 2u ? HIVE_SAVE_PERIOD_MAX_MS : last_ms * 2u;
+}
+
+/* When the saving thread may try a hive again. Needs its save lock. */
+static void hive_note_result(hive_desc_t *h, int rc)
+{
+    h->wait_ms = rc == 0 ? 0 : registry_save_wait_ms(h->wait_ms);
+    h->due_ns = rc == 0 ? 0 : uptime_ns() + (uint64_t)h->wait_ms * 1000000u;
+}
 
 /* Save a hive and settle its dirty mark, all under its save lock: a clear mark
  * read with the lock held means the last change is saved, never that a save of
@@ -4325,8 +4757,9 @@ enum hive_flush_mode { HIVE_FLUSH_MARKED, HIVE_FLUSH_NOWAIT, HIVE_FLUSH_ALWAYS }
  * descriptor H's root key of that moment: one found before the
  * wait, or before the mark was taken, may have been deleted and made anew, and
  * its successor would lose the mark. A held hive is refused and keeps its
- * mark: the copy it would replace may be the better one. */
-static int hive_flush_locked(const hive_desc_t *h, reg_key_t *root, const char *filepath, uint8_t *dirty,
+ * mark: the copy it would replace may be the better one. After the last save of a
+ * hive, the volume may be closed at any time, and no other starts. */
+static int hive_flush_locked(hive_desc_t *h, reg_key_t *root, const char *filepath, uint8_t *dirty,
                              enum hive_flush_mode mode)
 {
     mutex_t *lock = &s_hive_save_locks[hive_save_lock_of(filepath)];
@@ -4334,10 +4767,22 @@ static int hive_flush_locked(const hive_desc_t *h, reg_key_t *root, const char *
     int rc = 0;
     uint8_t was, saving = HIVE_MARK_SAVING;
 
-    if (mode != HIVE_FLUSH_NOWAIT)
+    /* The thread that saves them all has nothing to do with a hive that has not
+     * changed, and waits for none another save is at. */
+    if (mode == HIVE_FLUSH_DUE && __atomic_load_n(dirty, __ATOMIC_SEQ_CST) == HIVE_MARK_CLEAN)
+        return 0;
+    if (mode != HIVE_FLUSH_DUE)
         mutex_lock(lock);
     else if (!mutex_trylock(lock))
+        return 0;
+    if (h && mode == HIVE_FLUSH_DUE && (h->ended || uptime_ns() < h->due_ns)) {
+        mutex_unlock(lock);
+        return 0;       /* power off has saved it, or it waits for its next try */
+    }
+    if (h && h->ended) {
+        mutex_unlock(lock);
         return -1;
+    }
     was = __atomic_load_n(dirty, __ATOMIC_SEQ_CST);
     if (was || always)
         __atomic_store_n(dirty, HIVE_MARK_SAVING, __ATOMIC_SEQ_CST);
@@ -4349,19 +4794,28 @@ static int hive_flush_locked(const hive_desc_t *h, reg_key_t *root, const char *
     }
     if (!root)
         rc = was || !h ? -1 : 0;
-    else if (was || always)
-        rc = h && __atomic_load_n(&h->held, __ATOMIC_SEQ_CST) ? -1 : hive_save_locked(root, filepath);
+    else if (was || always) {
+        const int held = h && __atomic_load_n(&h->held, __ATOMIC_SEQ_CST);
+
+        if (h && h->wait_ms && !held)
+            (void)hive_ensure_dir(filepath);    /* that may be why the last one failed */
+        rc = held ? -1 : hive_save_locked(root, filepath);
+    }
+    if (h && (was || always))
+        hive_note_result(h, rc);
     if (rc != 0)
         __atomic_store_n(dirty, HIVE_MARK_DIRTY, __ATOMIC_SEQ_CST);
     else    /* a change made meanwhile keeps its own mark */
         (void)__atomic_compare_exchange_n(dirty, &saving, HIVE_MARK_CLEAN, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (h && mode == HIVE_FLUSH_LAST)
+        h->ended = 1;
     mutex_unlock(lock);
     return rc;
 }
 
 int hive_flush(reg_key_t *root, const char *filepath, uint8_t *dirty)
 {
-    return hive_flush_locked((const hive_desc_t *)0, root, filepath, dirty, HIVE_FLUSH_ALWAYS);
+    return hive_flush_locked((hive_desc_t *)0, root, filepath, dirty, HIVE_FLUSH_ALWAYS);
 }
 
 static int hive_flush_index(uint32_t idx, enum hive_flush_mode mode)
@@ -4519,14 +4973,54 @@ void registry_test_hive_swap(uint32_t idx, reg_key_t ***parent, const char **pat
     *path = f;
 }
 
+void registry_test_room_swap(uint32_t idx, uint32_t *keys, uint32_t *values)
+{
+    uint64_t flags = reg_enter();
+    uint32_t k = s_reg_used.keys[idx], v = s_reg_used.values[idx];
+
+    s_reg_used.keys[idx] = *keys;
+    s_reg_used.values[idx] = *values;
+    reg_leave(flags);
+    *keys = k;
+    *values = v;
+}
+
+void registry_test_heap_policy_forget(void)
+{
+    s_heap_policy_bound = 0;
+}
+
+int registry_test_flush_due(void)
+{
+    return registry_flush_hives(HIVE_FLUSH_DUE);
+}
+
+int registry_test_hives_unavailable_swap(int on)
+{
+    int was = s_hives_unavailable;
+
+    s_hives_unavailable = on ? 1u : 0u;
+    return was;
+}
+
 int registry_test_hive_wire(int on)
 {
     int was = hive_table_inited ? 1 : 0;
+    uint32_t i;
 
     if (on)
         hive_table_init();
     else
         hive_table_inited = 0;
+    reg_count_rooms_locked();
+    for (i = 0; i < REG_HIVE_COUNT; i++) {
+        hive_table[i].ended = 0;
+        hive_table[i].wait_ms = 0;
+        hive_table[i].due_ns = 0;
+    }
+    s_reg_closed = 0;
+    s_defaults_in = 0;
+    event_reset(&s_saving_ended);
     return was;
 }
 #endif
@@ -4534,28 +5028,32 @@ int registry_test_hive_wire(int on)
 /* ---- Directory creation helper ---- */
 
 /* Make the folders the hives are in, where they are missing. */
-static void hive_ensure_dirs(void)
+static int hive_ensure_dir(const char *path)
 {
     char dir[HIVE_PATH_MAX];
-    uint32_t i, j;
+    uint32_t j;
+    int rc = 0;
 
-    for (i = 0; i < REG_HIVE_COUNT; i++)
-        for (j = 0; hive_table[i].path[j] && j < sizeof(dir); j++) {
-            if (j > 2u && hive_table[i].path[j] == '\\') {
-                dir[j] = '\0';
-                /* A name a crash left with no folder behind it goes first, as a file's does. */
-                if (vfs_name_state(dir) == VFS_NAME_ABSENT && vfs_create(dir, VFS_DIRECTORY) != 0 &&
-                    (vfs_name_state(dir) != VFS_NAME_ABSENT || vfs_unlink(dir) != 0 ||
-                     vfs_create(dir, VFS_DIRECTORY) != 0))
-                    klog(LOG_WARN, "registry", "Folder '%s' could not be made", dir);
+    REG_WORK(REG_WORK_HIVE_DIR);
+    for (j = 0; path[j] && j < sizeof(dir); j++) {
+        if (j > 2u && path[j] == '\\') {
+            dir[j] = '\0';
+            /* A name a crash left with no folder behind it goes first, as a file's does. */
+            if (vfs_name_state(dir) == VFS_NAME_ABSENT && vfs_create(dir, VFS_DIRECTORY) != 0 &&
+                (vfs_name_state(dir) != VFS_NAME_ABSENT || vfs_unlink(dir) != 0 ||
+                 vfs_create(dir, VFS_DIRECTORY) != 0)) {
+                klog(LOG_WARN, "registry", "Folder '%s' could not be made", dir);
+                rc = -1;
             }
-            dir[j] = hive_table[i].path[j];
         }
+        dir[j] = path[j];
+    }
+    return rc;
 }
 
-/* ---- registry_flush / registry_flush_checked ---- */
+/* ---- Saving: the checked flush, its thread, and the last one ---- */
 
-int registry_flush_checked(void)
+static int registry_flush_hives(enum hive_flush_mode mode)
 {
     uint32_t i;
     int failures = 0;
@@ -4568,13 +5066,51 @@ int registry_flush_checked(void)
     /* Every hive, marked or not: a save another thread has running may yet
      * fail and mark its hive again, and this returns only once it is done. */
     for (i = 0; i < REG_HIVE_COUNT; i++) {
-        if (hive_flush_index(i, HIVE_FLUSH_MARKED) != 0) {
+        if (hive_flush_index(i, mode) != 0) {
             failures++;
             klog(LOG_ERROR, "registry", "Flush FAILED for hive: %s",
                  hive_table[i].path);
         }
     }
     return failures;  /* 0 = all clean, >0 = count of failed hives */
+}
+
+int registry_flush_checked(void)
+{
+    return registry_flush_hives(HIVE_FLUSH_MARKED);
+}
+
+/* First nothing more may be changed, then what was is saved: so every change
+ * that was accepted is in that save, though programs still run. */
+int registry_end_saving(void)
+{
+    uint64_t flags = reg_enter();
+    uint32_t tries;
+
+    s_reg_closed = 1;
+    reg_leave(flags);
+    event_set(&s_saving_ended);
+    for (tries = 1; tries < HIVE_LAST_TRIES && registry_flush_hives(HIVE_FLUSH_MARKED) != 0; tries++)
+        ;       /* a disk that fails once may work again */
+    return registry_flush_hives(HIVE_FLUSH_LAST);
+}
+
+/* Saves what changed, so that no thread a user waits for has to. It takes turns
+ * with the desktop and the programs, and while it waits it uses no processor. */
+static void registry_saver(void *arg)
+{
+    (void)arg;
+    (void)sched_set_thread_priority(task_current()->pid, thread_current()->id, SCHED_PRIO_USER);
+    while (!event_wait_timeout(&s_saving_ended, HIVE_SAVE_PERIOD_MS))
+        (void)registry_flush_hives(HIVE_FLUSH_DUE);
+}
+
+void registry_start_saver(void)
+{
+    if (!registry_ready || !hive_table_inited)
+        return;
+    if (kthread_create(registry_saver, (void *)0, REGISTRY_SAVER_STACK) < 0)
+        klog(LOG_ERROR, "registry", "No thread to save settings: they are saved at shutdown only");
 }
 
 /* ---- RegFlushKey: force an immediate flush of one hive ---- */
@@ -4599,6 +5135,8 @@ long RegFlushKey(HKEY hKey)
     if (rc != ERROR_SUCCESS)
         return rc;
 
+    if (s_hives_unavailable)
+        return ERROR_NOT_READY;
     /* Nothing persisted yet this boot -- nothing to flush. */
     if (!registry_ready || !hive_table_inited)
         return ERROR_SUCCESS;
@@ -4637,30 +5175,6 @@ int registry_persistence_active(void)
     return (registry_ready && hive_table_inited) ? 1 : 0;
 }
 
-void registry_flush(void)
-{
-    static uint64_t next_ns;     /* the compositor thread's alone */
-    uint32_t i, due = 0;
-
-    if (!registry_ready || !hive_table_inited) return;
-    if (!vfs_is_mounted('C')) return;
-
-    for (i = 0; i < REG_HIVE_COUNT; i++) {
-        if (__atomic_load_n(&hive_table[i].dirty, __ATOMIC_SEQ_CST) == HIVE_MARK_CLEAN)
-            continue;
-        if (!due && !hive_flush_due(mono_ns(), &next_ns))
-            return;
-        due = 1;
-
-        if (!hive_root_of(i)) continue;
-
-        /* Never wait for a save another thread has running: no frame is drawn
-         * meanwhile. A mark it leaves is seen later. */
-        if (hive_flush_index(i, HIVE_FLUSH_NOWAIT) == 0)
-            klog(LOG_DEBUG, "registry", "Flushed hive: %s", hive_table[i].path);
-    }
-}
-
 /* ---- registry_save_all ---- */
 
 void registry_save_all(void)
@@ -4671,8 +5185,9 @@ void registry_save_all(void)
     if (!vfs_is_mounted('C')) return;
 
     hive_table_init();
-    hive_ensure_dirs();
 
+    for (i = 0; i < REG_HIVE_COUNT; i++)
+        (void)hive_ensure_dir(hive_table[i].path);
     for (i = 0; i < REG_HIVE_COUNT; i++)
         failed += hive_flush_index(i, HIVE_FLUSH_ALWAYS) != 0 ? 1u : 0u;
 
@@ -4682,25 +5197,55 @@ void registry_save_all(void)
 
 /* ---- registry_load_hives ---- */
 
+/* Whether a boot keeps the registry in memory: the kernel tests change settings at
+ * will, so one that runs them neither loads nor saves. An image without them runs
+ * none, whatever it is asked. */
+int registry_boot_in_memory(int tests_in_image, int test, int debug)
+{
+    return tests_in_image && (test || debug);
+}
+
+/* Say of the hive NAME that its files could not all be read, for the desktop to show. */
+static void registry_note_recovery(const char *name, uint32_t what)
+{
+    HKEY key = (HKEY)0;
+    uint32_t disp;
+
+    if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, REG_RECOVERY_PATH, 0, (const char *)0, REG_OPTION_VOLATILE, KEY_ALL_ACCESS,
+                       (void *)0, &key, &disp) != ERROR_SUCCESS) {
+        klog(LOG_WARN, "registry", "Could not note that hive '%s' was recovered (%u)", name, (uint64_t)what);
+        return;
+    }
+    if (RegSetDword(key, name, what) != ERROR_SUCCESS)
+        klog(LOG_WARN, "registry", "Could not note that hive '%s' was recovered (%u)", name, (uint64_t)what);
+    RegCloseKey(key);
+}
+
 void registry_load_hives(void)
 {
     uint32_t i;
     uint32_t loaded = 0;
 
     if (!registry_ready) return;
-    if (!vfs_is_mounted('C')) return;
+    if (!vfs_is_mounted('C')) {
+        s_hives_unavailable = 1;
+        klog(LOG_ERROR, "registry", "C: is not mounted: settings changed now are lost at the restart");
+        return;
+    }
 
     hive_table_init();
-    hive_ensure_dirs();
 
     for (i = 0; i < REG_HIVE_COUNT; i++) {
         reg_key_t *sub = hive_root_of(i);
-        uint8_t held = 0, stale = 0;
+        uint8_t held = 0, stale = 0, older = 0;
+        uint32_t kept = 0;
         int rc;
 
         if (!sub) continue;
 
-        rc = hive_load_best(hive_table[i].path, sub, &held, &stale);   /* none whole: the defaults stay */
+        if (hive_ensure_dir(hive_table[i].path) != 0)
+            hive_note_result(&hive_table[i], -1);       /* the next save tries again */
+        rc = hive_load_best(hive_table[i].path, sub, &held, &stale, &kept, &older);   /* none whole: defaults */
         __atomic_store_n(&hive_table[i].held, held, __ATOMIC_SEQ_CST);
         if (stale) {
             uint64_t flags = reg_enter();
@@ -4708,6 +5253,8 @@ void registry_load_hives(void)
             reg_mark_dirty_locked(sub);   /* the next flush puts the hive itself right */
             reg_leave(flags);
         }
+        if (held || kept || older)
+            registry_note_recovery(hive_table[i].sub_name, held ? REG_RECOVERY_HELD : REG_RECOVERY_OLDER);
         if (rc > 0) {
             loaded++;
             klog(LOG_DEBUG, "registry", "Loaded hive: %s (%d values)",
@@ -4715,6 +5262,27 @@ void registry_load_hives(void)
         }
     }
 
-    klog(LOG_INFO, "registry", "Hive load complete: %u/%u hives loaded",
-         (uint64_t)loaded, (uint64_t)REG_HIVE_COUNT);
+    klog(LOG_INFO, "registry", "Hive load complete: %u/%u hives loaded (%u keys, %u values in use)",
+         (uint64_t)loaded, (uint64_t)REG_HIVE_COUNT, (uint64_t)reg_keys_used(), (uint64_t)reg_values_used());
+}
+
+/* ---- Boot number ---- */
+
+#define BOOT_ID_PATH "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters"
+
+uint32_t registry_count_boot(void)
+{
+    HKEY key = (HKEY)0;
+    uint32_t disp, id = 0;
+
+    if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, BOOT_ID_PATH, 0, (const char *)0, 0, KEY_ALL_ACCESS,
+                       (void *)0, &key, &disp) != ERROR_SUCCESS)
+        return 0;
+    (void)RegGetDword(key, "BootId", &id);      /* none yet: this is the first */
+    id++;
+    if (RegSetDword(key, "BootId", id) != ERROR_SUCCESS)
+        id = 0;
+    RegCloseKey(key);
+    s_defaults_in = hive_table_inited;
+    return id;
 }

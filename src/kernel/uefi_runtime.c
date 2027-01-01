@@ -11,6 +11,7 @@
  * uses mutex_trylock to avoid blocking.
  * ============================================================================ */
 
+#include "kernel/boot_timing.h"
 #include "kernel/uefi_runtime.h"
 #include "kernel/uefi_vars.h"
 #include "boot/crash_log.h"
@@ -952,7 +953,7 @@ static inline uint64_t rt_rdtsc(void)
 }
 
 /* Latency warning threshold: 50ms at ~3 GHz = 150M cycles.
- * Use boot_info.timing.tsc_freq for accurate conversion. */
+ * Use boot_timing_tsc_freq() for accurate conversion. */
 #define RT_LATENCY_WARN_MS 50
 
 struct rt_call_state {
@@ -1013,7 +1014,8 @@ static void rt_call_enter(struct rt_call_state *state)
 
 static void rt_call_exit(struct rt_call_state *state, const char *svc_name)
 {
-    uint64_t elapsed = rt_rdtsc() - state->tsc_start;
+    uint64_t end = rt_rdtsc();
+    uint32_t ms;
 
     rt_root_exit(state);
     if (kernel_subsystem_ready(SUBSYS_TIMER))
@@ -1021,14 +1023,9 @@ static void rt_call_exit(struct rt_call_state *state, const char *svc_name)
     mutex_unlock(&s_rt_mutex);
 
     /* Log latency warning if RT call took > 50ms */
-    uint64_t freq = g_boot_info.timing.tsc_freq;
-    if (freq > 0) {
-        uint64_t ms = (elapsed * 1000) / freq;
-        if (ms >= RT_LATENCY_WARN_MS) {
-            klog(LOG_WARN, "UEFI", "RT %s took %u ms (threshold %u ms)",
-                 svc_name, (uint32_t)ms, (uint32_t)RT_LATENCY_WARN_MS);
-        }
-    }
+    if (boot_ms_between(state->tsc_start, end, &ms) && ms >= RT_LATENCY_WARN_MS)
+        klog(LOG_WARN, "UEFI", "RT %s took %u ms (threshold %u ms)",
+             svc_name, (uint64_t)ms, (uint64_t)RT_LATENCY_WARN_MS);
 }
 
 /* Emergency RT call for panic/reset -- trylock, no sleep, no latency log.
@@ -2458,7 +2455,8 @@ void uefi_secureboot_register_monitor(void)
         klog(LOG_WARN, "UEFI",
              "SecureBoot drift monitor not registered (no kworker slot)");
     else
-        klog(LOG_INFO, "UEFI", "SecureBoot drift monitor armed (5 min cadence)");
+        klog(LOG_INFO, "UEFI", "SecureBoot drift monitor %s (5 min cadence)",
+             kworker_is_started() ? "armed" : "waits for the system worker");
 }
 
 /* Surface QueryVariableInfo() results to HKLM\SYSTEM\SecureBoot\Vars

@@ -28,17 +28,17 @@ title: "TODO-02 -- IXFS Mount (Linux)"
 
 ## Outcome
 
-- `ixfs-mount build/system-disk.img:2 /mnt/ixfs` -- mount from disk image
-- `ixfs-mount /dev/sdb:2 /mnt/ixfs` -- mount from device
+- `ixfs-mount build/system-disk.img:3 /mnt/ixfs` -- mount from disk image
+- `ixfs-mount /dev/sdb:3 /mnt/ixfs` -- mount from device
 - `./mount-ixfs-usb.sh` -- auto-detect USB drive, mount IXFS partition
 - `fusermount -u /mnt/ixfs` -- unmount
-- Read-write support: create, write, delete, rename files from host
+- Read-only: a host writer goes through the volume's journal (§6)
 
 ## Source Layout
 
 ```
 tools/ixfs-mount/
-  ├── ixfs-core.c           # Shared: superblock, inode, extent, readdir, write ops
+  ├── ixfs-core.c           # Shared: superblock, inode, extent, readdir, read
   ├── ixfs-core.h           # Shared: IXFS API
   ├── ixfs-structs.h        # On-disk structures (from include/kernel/fs/ixfs.h, host types)
   ├── ixfs-disk.c           # Raw disk/image I/O with GPT parsing
@@ -53,7 +53,7 @@ build/host-tools/           # Compiled output (gitignored)
 ```
 
 > [!NOTE]
-> `ixfs-structs.h` is a COPY of on-disk structures from kernel headers, using `<stdint.h>` instead of kernel types. Keep in sync manually -- any IXFS format change must be reflected here.
+> `ixfs-structs.h` includes the kernel's own on-disk structures (`include/kernel/fs/ixfs_disk.h`), so a format change reaches the tool with its next build.
 
 ## Implementation Order
 
@@ -69,6 +69,9 @@ build/host-tools/           # Compiled output (gitignored)
 ---
 
 ## 1. Shared IXFS Core Parser
+
+**Release:** later
+
 Port the IXFS on-disk structure parsing from kernel code to a standalone library. No kernel dependencies -- uses `<stdint.h>`, `<string.h>`, `<stdio.h>`.
 
 **Files:** `tools/ixfs-mount/ixfs-core.c`, `ixfs-core.h`, `ixfs-structs.h`
@@ -86,6 +89,9 @@ Port the IXFS on-disk structure parsing from kernel code to a standalone library
 - `test_ixfs_core build/system-disk.img 2` parses superblock, lists root directory
 
 ## 2. Disk I/O Layer with GPT
+
+**Release:** later
+
 Abstracted raw sector read/write with GPT partition parsing.
 
 **Files:** `tools/ixfs-mount/ixfs-disk.c`, `ixfs-disk.h`
@@ -102,6 +108,9 @@ Abstracted raw sector read/write with GPT partition parsing.
 - `disk_open("build/system-disk.img", 2)` succeeds -- GPT parsed, partition 2 found
 
 ## 3. Linux FUSE Mount (Read-Only)
+
+**Release:** later
+
 Implement libfuse3 callbacks for read-only mounting.
 
 **Files:** `tools/ixfs-mount/ixfs-fuse-linux.c`, `Makefile`
@@ -110,18 +119,24 @@ Implement libfuse3 callbacks for read-only mounting.
 - [x] `fuse_readdir` -- enumerate directory
 - [x] `fuse_open` -- validate file access
 - [x] `fuse_read` -- read file data via extent lookup
-- [x] Command: `ixfs-mount build/system-disk.img:2 /mnt/ixfs`
+- [x] Command: `ixfs-mount build/system-disk.img:3 /mnt/ixfs`
 - [x] `fusermount -u /mnt/ixfs` for unmount
 - [x] Makefile: conditional build -- skips ixfs-mount if libfuse3-dev missing
 - [x] Commit: `"sdk: ixfs-mount Linux FUSE read-only mount"`
 
 **Test checkpoint (Linux):**
-- `./ixfs-mount build/system-disk.img:2 /mnt/ixfs` -- mounts without error
+- `./ixfs-mount build/system-disk.img:3 /mnt/ixfs` -- mounts without error
 - `ls /mnt/ixfs/` lists root directory (Impossible/, Users/, etc.)
 - `fusermount -u /mnt/ixfs` -- clean unmount
 
 ## 4. Write Support
+
+**Release:** later
+
 Add create, write, delete, rename operations.
+
+> [!NOTE]
+> Removed on 2026-12-23 (`todo/answers.md` Q186): it wrote only version 2 volumes, which nothing makes any more and the kernel mounts read-only, and an interrupted change could lose files. Section 6 owns a writer for version 3.
 
 **Files:** `tools/ixfs-mount/ixfs-core.c`, `ixfs-fuse-linux.c`
 
@@ -140,6 +155,9 @@ Add create, write, delete, rename operations.
 - Delete file from host, unmount, re-mount, verify file gone
 
 ## 5. USB Auto-Mount Script
+
+**Release:** later
+
 Script to detect USB drives with IXFS partitions and mount them automatically.
 
 **Files:** `tools/ixfs-mount/mount-ixfs-usb.sh`
@@ -160,25 +178,25 @@ Script to detect USB drives with IXFS partitions and mount them automatically.
 
 ## 6. Resync the Host Parser with the IXFS v2 On-Disk Format
 
+**Release:** later
+
 > **Spawned-by:** root
 
 Found while writing the host-tools docs pages (`00-infrastructure/TODO-10` §26). Sections 1-5 are marked shipped, but the parser no longer reads images the current kernel makes, and its write path ignores metadata the kernel now verifies. Until this lands, `docs/host-tools/ixfs-mount.md` tells users not to mount real images read-write.
 
 **Files:** `tools/ixfs-mount/ixfs-structs.h`, `ixfs-core.c`, `ixfs-fuse-linux.c`, `test_ixfs_core.c`
 
-- [ ] Pad the host `struct ixfs_inode` to 128 bytes to match `include/kernel/fs/ixfs.h`, and pin both it and `struct ixfs_dir_entry` (256) with `_Static_assert`
-  - The host copy has no `i_reserved[36]` and is 92 bytes; the kernel was padded in `161d194bd`. Measured 2026-09-30: `test_ixfs_core build/system-disk.img 3` finds the superblock and lists an empty root.
+- [x] The host tool compiles the kernel's on-disk structures (`include/kernel/fs/ixfs_disk.h`), sizes pinned there, and its rules for a sound volume
   - Waiting on it: the bad-strings crash smoke leg reads `C:\Impossible\System\crashdump.log` back through this parser -> XREF: `01-boot-platform/TODO-10-bare-metal-hardening.md` §19 (item: "read `crashdump.log` back off the fixture disk")
-- [ ] Refuse a read-write mount unless every metadata structure the kernel checks is maintained, or maintain them
-  - The kernel keeps a CRC32C data-block checksum table, a journal, block refcounts and snapshots; `ixfs-core.c` updates none of them, so a host write leaves blocks the kernel reports as corrupt.
-- [ ] Implement cross-directory rename (or return `EXDEV`): `ixfs_fuse_rename` resolves only the source's parent, so `mv a/x b/y` renames `x` to `y` inside `a/`
-- [ ] Implement truncate to a non-zero size and free blocks on truncate to zero (today size 0 returns success without freeing; any other size returns `ENOSYS`)
-- [ ] Update the usage examples in the tool, its header comment and this file: `:2` is now the BlackBox FAT32 partition; IXFS is `:3` (and `:4` under A/B)
+- [x] The mount is read-only and the image is opened for reading; the version 2 writer is gone (`todo/answers.md` Q186)
+- [ ] A host writer for version 3 that goes through the volume's journal: create, write, delete, truncate, and rename across folders
+  - The kernel's order (`todo/answers.md` Q183): new data, blocks and descriptor, flush, commit record, flush, places. It keeps the checksum table and the block counts too. Test: a host write cut at each device write, then mounted by the kernel. <- XREF: 05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md §1 (item: "Host tools on version 3")
+- [x] The usage examples in the tool, its header comment and this file say `:3` for IXFS (`:4` under A/B); `:2` is the BlackBox FAT32 partition
   - `tools/ixfs-mount/extract-logs.sh` is not re-pointed here: `14-host-tools/TODO-08` §3 retires it, since logs now live on the BlackBox volume.
 - [ ] Add a regression net: build `test_ixfs_core`, run it on a freshly built image and assert the root lists `Impossible` -> XREF: `14-host-tools/TODO-01-host-tools-build.md` §4 (item: "Build the host tools and run `test_ixfs_core`")
 - [ ] Commit: `"sdk: resync ixfs-mount with the IXFS v2 on-disk format"`
 
-**Test checkpoint:** `test_ixfs_core build/system-disk.img 3` lists the root directory including `Impossible/`; a read-write mount either refuses with a clear message or produces an image the kernel's `ixfs_fsck()` reports clean.
+**Test checkpoint:** `test_ixfs_core build/system-disk.img 3` lists the root directory including `Impossible/`; a write through the mount is refused, or, once the writer lands, leaves an image the kernel's `ixfs_fsck()` reports clean.
 
 ---
 
@@ -189,10 +207,9 @@ Found while writing the host-tools docs pages (`00-infrastructure/TODO-10` §26)
 | 💎  | Cross-OS FS mount     | ✅ ext2fsd          | ✅ ntfs-3g        | ✅ §3 IXFS FUSE mount    |
 | ⭐  | USB auto-mount        | ❌ No custom FS     | ❌ No custom FS   | ✅ §5 detect + mount USB |
 | ⭐  | Image:partition mount | ❌ Manual losetup   | ❌ Manual losetup | ✅ §2 `img:N` one-cmd    |
-| ⭐  | R/W from day one      | ⚠️ ext2fsd corrupts | ⚠️ ntfs-3g slow   | ✅ §4 write support      |
+| ⭐  | R/W from day one      | ⚠️ ext2fsd corrupts | ⚠️ ntfs-3g slow   | ⚠️ §6 read-only for now  |
 
 ## Verification
 
-- [x] Linux: `ixfs-mount build/system-disk.img:2 /mnt/ixfs && ls /mnt/ixfs/`
-- [x] Write: create file from host, unmount, re-mount, file persists
+- [x] Linux: `ixfs-mount build/system-disk.img:3 /mnt/ixfs && ls /mnt/ixfs/`
 - [x] USB: plug USB drive, run mount script, IXFS mounted and browsable

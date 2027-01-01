@@ -82,7 +82,7 @@
 | Hook | File | Kind | Wrap.sh | Markers | Opt-out | Purpose |
 |---|---|---|---|---|---|---|
 | post_commit_smoketest | `.claude/hooks/post_commit_smoketest.py` | REMINDER | N | -- (alias-aware) | -- | After a `git commit` (alias-aware) touching `.c/.h/.asm/.ld`, runs `scripts/test.sh QUIET=1` and reports via systemMessage. `if: Bash(git commit:*)`. |
-| post_commit_smoketest_boot | `.claude/hooks/post_commit_smoketest_boot.py` | REMINDER | N | -- (alias-aware) | -- | After a `git commit` (alias-aware) touching a path `scripts/overnight/verify_tier.py` classifies as product or boot (sources, headers, user code, the build and its scripts, shipped resources, an unclassified path), runs `scripts/test-smoke.sh` and reports via systemMessage. Broadened from a boot-path allowlist 2026-07-27: the list had live counterexamples (quota DPC runs during boot; exec handoff lives in task.c) and a smoke run is ~2.7s on KVM; the paths moved to verify_tier.py, the one list, 2026-12-04. `if: Bash(git commit:*)`. |
+| post_commit_smoketest_boot | `.claude/hooks/post_commit_smoketest_boot.py` | REMINDER | N | -- (alias-aware) | -- | After a `git commit` (alias-aware) touching a path `scripts/overnight/verify_tier.py` classifies as product or boot (sources, headers, user code, the build and its scripts, shipped resources, an unclassified path), says via systemMessage whether a passed smoke test covers the commit, and names the command when none does; it starts no build or boot itself (2026-12-25: its 60 s cut a clean build short and left `build/` empty). Broadened from a boot-path allowlist 2026-07-27: the list had live counterexamples (quota DPC runs during boot; exec handoff lives in task.c) and a smoke run is ~2.7s on KVM; the paths moved to verify_tier.py, the one list, 2026-12-04. `if: Bash(git commit:*)`. |
 | codex_review_reception_reminder | `.claude/hooks/codex_review_reception_reminder.py` | REMINDER | Y | `adversarial-review` | -- | After a `codex-companion.mjs adversarial-review` Bash, emits the `receiving-code-review` discipline reminder. |
 
 ### Matcher: `Task`
@@ -244,6 +244,22 @@ No `hooks/hooks.json` shipped. Plugin contributes the agent-creator / plugin-val
 ### `cloudflare@cloudflare` 1.0.1
 
 No `hooks/hooks.json` shipped. Plugin contributes Cloudflare skills, rules and MCP server wiring only (installed 2026-09-27).
+
+### `conclave@conclave-marketplace` 0.1.1
+
+`hooks/hooks.json` names one interface module (`register.tsx`) and no command hook. It draws the Conclave pane from the JSON `scripts/conclave-pane.py` prints, refreshed every 60 seconds.
+
+### `bosun@bosun` 0.1.0
+
+`hooks/hooks.json` names one interface module (`register.tsx`) and no command hook. It shows the build queue (`bosun status --json`) as a status line and a pane, and notices, never blocks, a full build or suite started without `bosun run`. It does nothing in an unattended session.
+
+### `footer@bosun` 0.1.1
+
+`hooks/hooks.json` names one interface module (`register.tsx`) and no command hook. In a terminal it draws every plugin's notice above the status line, with a space after the sign; it runs no command and blocks nothing (installed 2026-12-23).
+
+### `heliograph@heliograph` 0.1.0
+
+`hooks/hooks.json` names one interface module (`register.tsx`) and no command hook. It prompts an open window when new Heliograph work arrives for it (`helio wait`, then `helio given`) and shows the lane's jobs and messages in a pane. The messages themselves still come through `heliograph_inbox.py`.
 
 > Plugin selection lives at `~/.claude/plugins/installed_plugins.json`. The retired `firecrawl@claude-plugins-official` plugin was uninstalled 2026-04-27. When installing or removing a plugin, add or remove the matching `### <name>@<marketplace>` subsection here in the same commit; `audit-hooks.sh` cross-checks the plugin index against the subsection headings.
 

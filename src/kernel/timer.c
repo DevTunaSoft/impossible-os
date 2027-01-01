@@ -44,7 +44,7 @@ static uint64_t sleep_rdtsc(void)
 /* A sleep with interrupts off. The backends wait for timer ticks with hlt,
  * and with interrupts off no tick arrives to end it, so this one is timed by
  * a counter that advances on its own, read in a tight loop that nothing
- * preempts: the monotonic clock when it reads the TSC or the HPET, else the
+ * preempts: the TSC or the HPET when the monotonic clock reads it, else the
  * ACPI PM timer read directly (the monotonic clock's PM and LAPIC sources are
  * extended by the timer interrupt, which cannot run here), else the TSC at
  * the rate the loader calibrated, else an uncalibrated spin. This is the case
@@ -76,72 +76,38 @@ static int pm_timer_usable(void)
     return acpi_get_pmtimer_port() != 0 && !mono_clock_source_stopped(MONO_SRC_PMTMR);
 }
 
+/* The counter that a wait below reads. The clock refuses one before it has another: until then the
+ * next one is picked here. */
+static uint32_t wait_source(void)
+{
+    uint32_t src = mono_clock_source_id();
+
+    if (!mono_clock_source_stopped(src))
+        return src;
+    return hpet_available() && !mono_clock_source_stopped(MONO_SRC_HPET) ? MONO_SRC_HPET : MONO_SRC_NONE;
+}
+
 int sleep_poll_counter_now(void)
 {
-    uint64_t tsc_hz = mono_clock_source_stopped(MONO_SRC_TSC) ? 0 : boot_timing_tsc_freq();
-
-    return sleep_poll_counter(mono_clock_source_id(), pm_timer_usable(), tsc_hz);
-}
-
-int sleep_poll_span(uint64_t (*now)(void), uint64_t span, uint64_t reads)
-{
-    uint64_t start = now();
-
-    while (now() - start < span) {
-        if (reads-- == 0)
-            return -1;
-        __asm__ volatile("pause");
-    }
-    return 0;
-}
-
-static void sleep_ms_polled(uint32_t ms)
-{
-    uint64_t span = (uint64_t)ms * 1000000ULL;
-
-    switch (sleep_poll_counter_now()) {
-    case SLEEP_POLL_MONO_TSC:
-        (void)sleep_poll_span(mono_ns, span, (uint64_t)ms * SLEEP_POLL_TSC_READS_PER_MS);
-        return;
-    case SLEEP_POLL_MONO_HPET:
-        (void)sleep_poll_span(mono_ns, span, (uint64_t)ms * SLEEP_POLL_HPET_READS_PER_MS);
-        return;
-    case SLEEP_POLL_PM: {
-        /* Each delta spans less than one wrap (4.69 s for a 24-bit counter):
-         * the loop reads it every microsecond or so. */
-        uint32_t mask = acpi_pmtimer_is_32bit() ? 0xFFFFFFFFu : 0x00FFFFFFu;
-        uint32_t last = acpi_pmtimer_read_value() & mask;
-        uint64_t elapsed = 0;
-        uint64_t cap = (uint64_t)ms * SLEEP_POLL_PM_READS_PER_MS;
-
-        while (elapsed < span && cap--) {
-            uint32_t now = acpi_pmtimer_read_value() & mask;
-
-            elapsed += mono_pmtmr_delta_ns(last, now, mask);
-            last = now;
-            __asm__ volatile("pause");
-        }
-        return;
-    }
-    case SLEEP_POLL_TSC:
-        (void)sleep_poll_span(sleep_rdtsc, (uint64_t)ms * (boot_timing_tsc_freq() / 1000u),
-                              (uint64_t)ms * SLEEP_POLL_TSC_READS_PER_MS);
-        return;
-    default:
-        for (uint64_t i = (uint64_t)ms * SLEEP_POLL_UNCALIBRATED_SPINS_PER_MS; i; i--)
-            __asm__ volatile("pause");
-    }
+    return sleep_poll_counter(wait_source(), pm_timer_usable(), boot_timing_tsc_freq());
 }
 
 /* Two reads of the TSC say how much time passed only when the same CPU took
  * both: the counters of two CPUs need not agree, and nothing here corrects
  * them. A step across a migration counts for nothing, which lengthens the
- * wait and never shortens it. */
+ * wait and never shortens it.
+ *
+ * This and the two steps below keep the furthest value: time a counter takes
+ * back is not counted again, and one that swings between two values proves
+ * nothing and ends the wait as a dead one does. */
 uint64_t timer_tsc_step(timer_step_t *s, uint32_t cpu, uint64_t tsc, uint64_t hz)
 {
-    uint64_t d = (s->primed && cpu == s->cpu && tsc > s->last) ? tsc - s->last : 0;
+    int same = s->primed && cpu == s->cpu;
+    uint64_t d = same && tsc > s->last ? tsc - s->last : 0;
 
-    s->last = tsc;
+    s->back = !same || tsc < s->last;
+    if (!same || d)
+        s->last = tsc;
     s->cpu = cpu;
     s->primed = 1;
     if (hz == 0) {
@@ -151,6 +117,8 @@ uint64_t timer_tsc_step(timer_step_t *s, uint32_t cpu, uint64_t tsc, uint64_t hz
     return d / hz * NSEC_PER_SEC + d % hz * NSEC_PER_SEC / hz;
 }
 
+/* The steps of the counters. One that the clock has refused is not read, whoever waits by it: the
+ * TSC of the clock and that of the loader have no rate from then on. */
 static uint64_t stall_step_tsc(timer_step_t *s)
 {
     unsigned long flags = local_irq_save();
@@ -161,53 +129,118 @@ static uint64_t stall_step_tsc(timer_step_t *s)
     return timer_tsc_step(s, cpu, tsc, mono_tsc_hz());
 }
 
-static uint64_t stall_step_hpet(timer_step_t *s)
+uint64_t timer_ns_step(timer_step_t *s, uint64_t now)
 {
-    uint64_t now = hpet_ns();
     uint64_t d = (s->primed && now > s->last) ? now - s->last : 0;
 
-    s->last = now;
+    s->back = now < s->last;
+    if (!s->primed || d)
+        s->last = now;
     s->primed = 1;
     return d;
+}
+
+static uint64_t stall_step_hpet(timer_step_t *s)
+{
+    s->revoked = mono_clock_source_stopped(MONO_SRC_HPET);
+    return s->revoked ? 0 : timer_ns_step(s, hpet_ns());
+}
+
+/* A wait reads the counter every microsecond or so, and half its range is 2.3 s
+ * or more: a larger step is one back, which proves nothing, and not a wrap. Or
+ * the host held the CPU for that long: the counter then stays there, and the
+ * time goes on from where it is, or a sleep of 1 ms would read on until the
+ * counter came round. One that swings is not behind at every read. */
+uint64_t timer_pm_step(timer_step_t *s, uint32_t raw, uint32_t mask)
+{
+    uint32_t last = (uint32_t)s->last;
+    int forward = s->primed && ((raw - last) & mask) <= mask / 2u;
+
+    s->back = !forward;
+    s->behind = !s->primed || forward ? 0 : s->behind + 1u;
+    if (s->behind == 0 || s->behind >= TIMER_PM_BEHIND_READS) {
+        s->last = raw & mask;
+        s->behind = 0;
+    }
+    s->primed = 1;
+    return forward ? mono_pmtmr_delta_ns(last, raw & mask, mask) : 0;
 }
 
 static uint64_t stall_step_pm(timer_step_t *s)
 {
-    uint32_t mask = acpi_pmtimer_is_32bit() ? 0xFFFFFFFFu : 0x00FFFFFFu;
-    uint32_t now = acpi_pmtimer_read_value() & mask;
-    uint64_t d = s->primed ? mono_pmtmr_delta_ns((uint32_t)s->last, now, mask) : 0;
-
-    s->last = now;
-    s->primed = 1;
-    return d;
+    s->revoked = mono_clock_source_stopped(MONO_SRC_PMTMR);
+    return s->revoked ? 0 :
+           timer_pm_step(s, acpi_pmtimer_read_value(), acpi_pmtimer_is_32bit() ? 0xFFFFFFFFu : 0x00FFFFFFu);
 }
 
-/* The counter itself and never mono_ns(), whose value another CPU's reading
- * can push ahead in the middle of the wait. */
+/* Every wait below reads the counter itself and never mono_ns(): that one hides a step back, another
+ * CPU's reading can push it ahead, and it goes on from its last value when the clock is moved to
+ * another counter. 1 when the time has passed, 0 after `looks`, -1 when the counter is dead. */
+static int wait_on(timer_step_fn step_ns, uint64_t ns, uint64_t still_max, uint64_t looks)
+{
+    timer_span_t w = { .left = ns, .still_max = still_max };
+    timer_step_t s = { .last = 0 };
+    int over;
+
+    (void)step_ns(&s);
+    over = ns == 0 ? 1 : s.revoked ? -1 : 0;
+    while (over == 0 && looks-- != 0) {
+        uint64_t step = step_ns(&s);
+
+        over = s.revoked ? -1 : timer_span_look(&w, step, s.back);
+        __asm__ volatile("pause");
+    }
+    return over;
+}
+
 int timer_stall_on(timer_step_fn step_ns, uint32_t us, uint32_t dead_reads)
 {
     /* The first and last reads can each be up to one count late; a count of
      * the slowest counter (the PM timer) is 280 ns. */
-    uint64_t need = (uint64_t)us * 1000u + 1000u;
-    uint64_t gone = 0;
-    uint32_t still = 0;
-    timer_step_t s = { 0, 0, 0, 0 };
-
-    (void)step_ns(&s);
-    while (gone < need) {
-        uint64_t d = step_ns(&s);
-
-        gone += d;
-        if (d != 0)
-            still = 0;
-        else if (s.revoked || ++still > dead_reads)
-            return -1;
-        __asm__ volatile("pause");
-    }
-    return 0;
+    return wait_on(step_ns, (uint64_t)us * 1000u + 1000u, (uint64_t)dead_reads + 1u, ~0ull) > 0 ? 0 : -1;
 }
 
-static int timer_stall_by(uint32_t src, uint32_t us)
+int sleep_poll_on(timer_step_fn step_ns, uint32_t ms, uint32_t reads_per_ms)
+{
+    return wait_on(step_ns, (uint64_t)ms * 1000000u, ~0ull, (uint64_t)ms * reads_per_ms);
+}
+
+static uint64_t sleep_step_tsc(timer_step_t *s)
+{
+    return timer_tsc_step(s, smp_cpu_id(), sleep_rdtsc(), boot_timing_tsc_freq());
+}
+
+int sleep_poll_by(int counter, uint32_t ms)
+{
+    switch (counter) {
+    case SLEEP_POLL_MONO_TSC:
+        return sleep_poll_on(stall_step_tsc, ms, SLEEP_POLL_TSC_READS_PER_MS);
+    case SLEEP_POLL_MONO_HPET:
+        return sleep_poll_on(stall_step_hpet, ms, SLEEP_POLL_HPET_READS_PER_MS);
+    case SLEEP_POLL_PM:
+        return sleep_poll_on(stall_step_pm, ms, SLEEP_POLL_PM_READS_PER_MS);
+    case SLEEP_POLL_TSC:
+        return sleep_poll_on(sleep_step_tsc, ms, SLEEP_POLL_TSC_READS_PER_MS);
+    default:
+        for (uint64_t i = (uint64_t)ms * SLEEP_POLL_UNCALIBRATED_SPINS_PER_MS; i; i--)
+            __asm__ volatile("pause");
+        return 0;
+    }
+}
+
+void sleep_poll_across(int (*pick)(void), int (*by)(int counter, uint32_t ms), uint32_t ms)
+{
+    uint32_t i;
+
+    /* All of it again by the next counter when one is refused during it. That is for good, so there
+     * are never more turns than counters. */
+    for (i = 0; i < SLEEP_POLL_TSC; i++)
+        if (by(pick(), ms) >= 0)
+            return;
+    (void)by(SLEEP_POLL_SPIN, ms);
+}
+
+int timer_stall_by(uint32_t src, uint32_t us)
 {
     if (src == MONO_SRC_TSC)
         return timer_stall_on(stall_step_tsc, us, TIMER_STALL_DEAD_READS);
@@ -223,8 +256,8 @@ int timer_stall_across(uint32_t (*source)(void), int (*by)(uint32_t src, uint32_
     uint32_t src = source();
     int rc = us == 0 ? 0 : by(src, us);
 
-    /* The clock was moved to another counter during the wait: the whole wait
-     * again, on that one. It moves only to a lesser source, so this ends. */
+    /* The counter was refused or the clock moved to another during the wait: the whole wait again, on
+     * the next one. That is always a lesser source, so this ends. */
     while (rc != 0 && source() != src) {
         src = source();
         rc = by(src, us);
@@ -234,7 +267,7 @@ int timer_stall_across(uint32_t (*source)(void), int (*by)(uint32_t src, uint32_
 
 int timer_stall_us(uint32_t us)
 {
-    return timer_stall_across(mono_clock_source_id, timer_stall_by, us);
+    return timer_stall_across(wait_source, timer_stall_by, us);
 }
 
 void sleep_ms(uint32_t ms)
@@ -242,7 +275,7 @@ void sleep_ms(uint32_t ms)
     if (!g_system_timer || !g_system_timer->sleep_ms)
         return;
     if (!irqs_enabled()) {
-        sleep_ms_polled(ms);
+        sleep_poll_across(sleep_poll_counter_now, sleep_poll_by, ms);
         return;
     }
     g_system_timer->sleep_ms(ms);
@@ -598,6 +631,40 @@ void timer_hal_resume(void)
     spin_unlock_irqrestore(&s_timer_mode_lock, irqf);
 }
 
+int counter_advances(uint32_t (*read)(void))
+{
+    uint32_t first = read(), i;
+
+    for (i = 1; i < COUNTER_STILL_READS; i++)
+        if (read() != first)
+            return 1;
+    return 0;
+}
+
+int timer_pit_start(void (*program)(void), uint32_t (*read)(void), void (*tick)(void))
+{
+    program();
+    if (!counter_advances(read))
+        return 0;
+    tick();
+    return 1;
+}
+
+/* Make the PIT the tick, if there is one, its interrupt has a way to the CPU
+ * and it counts: ACPI promises one that chipsets can gate off. */
+static int pit_take(const char *why)
+{
+    if (!pit_present() || !(ioapic_available() || pic_available()))
+        return 0;
+    if (!timer_pit_start(pit_program, pit_read_count, pit_init)) {
+        klog(LOG_WARN, "timer", "UTS: the PIT stands still, not used");
+        return 0;
+    }
+    g_system_timer = &pit_driver;
+    klog(LOG_INFO, "timer", "UTS: %s selected (%s)", g_system_timer->name, why);
+    return 1;
+}
+
 void timer_hal_init(void)
 {
     platform_detect();
@@ -606,33 +673,26 @@ void timer_hal_init(void)
      * CPUs without SMAP CPUID support) in isr_common_stub, fixed 2026-03-29.
      * Hardware interrupts now work on bare metal. */
 
-    if (platform_is_tcg()) {
-        pit_init();
-        g_system_timer = &pit_driver;
-        klog(LOG_INFO, "timer",
-             "UTS: %s selected (QEMU TCG -- PIT is wall-clock accurate)",
-             g_system_timer->name);
-    } else if (lapic_available()) {
+    /* QEMU TCG: the LAPIC timer there runs on counted instructions. */
+    if (platform_is_tcg() && pit_take("QEMU TCG, where the PIT is wall-clock accurate"))
+        return;
+
+    if (lapic_available()) {
         /* Real HW, Hyper-V, VMware, VBox, KVM: LAPIC is the best timer.
          * The calibration waterfall finds the freq without assuming PIT. */
-        lapic_timer_calibrate();   /* waterfall: MSR → CPUID → HPET → PM → PIT */
+        lapic_timer_calibrate();   /* waterfall: MSR, CPUID, HPET, PM timer, PIT */
 
         if (!lapic_timer_calibrated()) {
             /* All calibration tiers failed: the hardcoded estimate must
-             * never drive the system tick. Degrade to a routable PIT or
+             * never drive the system tick. Degrade to a PIT that works or
              * fail loud -- a guessed LAPIC frequency is a silent-skew boot. */
-            if (pit_present() && (ioapic_available() || pic_available())) {
-                klog(LOG_WARN, "timer",
-                     "UTS: LAPIC calibration failed -- falling back to PIT");
-                pit_init();
-                g_system_timer = &pit_driver;
-                klog(LOG_INFO, "timer",
-                     "UTS: %s selected (calibration-fallback)",
-                     g_system_timer->name);
+            klog(LOG_WARN, "timer", "UTS: LAPIC calibration failed");
+            if (pit_take("calibration-fallback"))
                 return;
-            }
-            boot_halt("timer: LAPIC calibration failed and no usable PIT "
-                      "fallback -- no trustworthy tick source");
+            /* A tick that may run slow boots; the halt is for no rate at all. */
+            if (!lapic_timer_calibrate_tsc())
+                boot_halt("timer: LAPIC calibration failed and no usable PIT "
+                          "fallback -- no trustworthy tick source");
         }
 
         lapic_timer_init(100);     /* 100 Hz periodic mode */
@@ -651,19 +711,9 @@ void timer_hal_init(void)
              platform_name(),
              (uint64_t)lapic_timer_ticks_per_ms(),
              (uint64_t)(lapic_timer_ticks_per_ms() / 1000));
-    } else if (pit_present() && (ioapic_available() || pic_available())) {
-        /* LAPIC bring-up failed but the platform has a PIT and an external
-         * controller can route it: degrade to the PIT tick instead of
-         * booting timer-less. */
-        klog(LOG_WARN, "timer",
-             "UTS: LAPIC unavailable -- falling back to PIT");
-        pit_init();
-        g_system_timer = &pit_driver;
-        klog(LOG_INFO, "timer", "UTS: %s selected (LAPIC-fallback)",
-             g_system_timer->name);
-    } else {
-        /* No LAPIC timer and no usable PIT (absent or unroutable): a
-         * silent timer-less boot hangs later with no diagnostic. */
-        boot_halt("timer: no usable tick source (LAPIC failed, PIT absent or unroutable)");
+    } else if (!pit_take("LAPIC-fallback")) {
+        /* No LAPIC timer and no usable PIT: a silent timer-less boot hangs
+         * later with no diagnostic. */
+        boot_halt("timer: no usable tick source (LAPIC failed, PIT absent, unroutable or still)");
     }
 }

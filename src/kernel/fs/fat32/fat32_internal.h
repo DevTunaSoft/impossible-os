@@ -125,14 +125,15 @@ typedef struct {
     uint32_t last_access;  /* monotonic counter for LRU eviction */
     uint8_t  valid;        /* 1 = slot contains valid data */
     uint8_t  dirty;        /* 1 = modified, needs write-back; or SCACHE_MEMORY_ONLY */
+    uint8_t  dir;          /* 1 = written as directory entries (fat32_write_dir_sector) */
+    uint8_t  told;         /* 1 = its writer already knows these bytes did not land */
+    uint8_t  reclaim;      /* 1 = a FAT sector whose only unwritten changes free clusters */
+    uint8_t  stuck;        /* 1 = writing it to free the slot failed; its writer is yet to hear */
 } scache_entry_t;
 
 /* Modified and never to be written: what a sealed rename left in the cache. The slot stays,
  * so lookups go on seeing it, and no flush writes it or fails on it. */
 #define SCACHE_MEMORY_ONLY 2u
-/* Modified, and maybe as the device has it: the read that would have told failed. A flush
- * that cannot write it asks again (scache_settle_dir). */
-#define SCACHE_UNSETTLED   3u
 
 /* Forward declaration */
 struct fat32_volume;
@@ -337,6 +338,12 @@ struct fat32_volume {
     /* Sector cache */
     scache_entry_t      cache[SCACHE_SLOTS];
     uint32_t            cache_access;
+    uint32_t            cache_retry;        /* the slot an ordinary flush starts at */
+    /* The cluster before `cluster` in the directory `dir`, as a walk of its FAT chain last found
+     * it; the oldest goes first. Used only while its link still says so. A long name needs up to two. */
+#define FAT32_DIR_BEFORE 8u
+    uint32_t            dir_before_next;
+    struct { uint32_t dir, cluster, before; } dir_before[FAT32_DIR_BEFORE];
     /* FSInfo state */
     uint32_t            fsinfo_free_count;
     /* 1 while fsinfo_free_count was counted from the FAT (a scan or fsck) and
@@ -364,6 +371,8 @@ struct fat32_volume {
     uint8_t             volume_dirty;   /* 1 if FAT[1] dirty bit was clear on mount */
     uint8_t             needs_repair;   /* this session left lost space or an unverified entry: no clean marker.
                                          * Set by fat32_ask_repair */
+    uint8_t             clears_unstored; /* folder space was cleared and the device has not confirmed it
+                                         * (under lock): fat32_dir_clears_stored */
     uint32_t            reclaims_pending; /* replaced chains not yet freed (under lock): no clean marker */
     uint8_t             mounted_read_only; /* no write path at mount: FSInfo hints stay in memory */
     uint8_t             sealed;         /* shutdown begun (under lock): no replace is admitted */
@@ -397,18 +406,64 @@ int      fat32_label_from_field(const uint8_t *raw, char *label);
 void     fat32_short_name_to_str_cp(const uint8_t *raw, uint32_t cp, int lower, char *out);
 void     fat32_label_to_str_cp(const char *label, uint32_t cp, char *out);
 
-/* Sector cache. scache_flush returns 0 when every dirty sector reached
- * blkdev_write, -1 when any write failed (failed slots stay dirty for
- * retry) -- mid-sequence callers may ignore it, durability boundaries
- * (fat32_flush_disk -> vfs_flush) must not. */
+/* Sector cache. scache_flush writes every dirty sector and returns 0 when the device has all
+ * of them but the directory sectors whose failure was already reported, or that
+ * scache_told names: those stay dirty, and each flush tries them until one fails again, the
+ * next going on after it. -1 when any other write failed or could not be tried, and for as
+ * long as a FAT sector is owed that holds more than freed clusters (`reclaim`). So 0 orders
+ * what the caller wrote since its last flush, and says nothing of older directory changes or
+ * of clusters not yet free on disk: a caller that needs the whole volume on the device (a
+ * flush the user asked for, the clean marker of a shutdown, a repair, a rename to a free
+ * name) uses scache_flush_all. vfs_unmount calls neither. Sectors kept in memory only
+ * (scache_keep_in_memory) count in neither. */
 int      scache_flush(struct fat32_volume *vol);
 void     scache_keep_in_memory(struct fat32_volume *vol);
-void     scache_settle_dir(struct fat32_volume *vol, uint32_t sector);
+/* As scache_flush, but -1 for as long as anything is owed, whoever was told of it. */
+int      scache_flush_all(struct fat32_volume *vol);
+/* As scache_flush, but says what became of `sector` alone: on the device as cached; not
+ * written, with what the device has in `device` (512 bytes); or not written and not read. The
+ * device is asked once. */
+enum { SCACHE_IS_WRITTEN, SCACHE_IS_READ, SCACHE_IS_UNKNOWN };
+int      scache_flush_watch(struct fat32_volume *vol, uint32_t sector, uint8_t *device);
+/* 1 when at least `slots` slots are free or can be taken without a write. */
+int      scache_has_room(const struct fat32_volume *vol, int slots);
+/* The writer of the directory sector knows its bytes may not land: no later flush of
+ * another operation fails over them. */
+void     scache_told(struct fat32_volume *vol, uint32_t sector);
+/* 1 when the cache holds a change of `sector` that the device is not known to have. Bytes put
+ * back to what the device holds are none. */
+int      scache_sector_owed(struct fat32_volume *vol, uint32_t sector);
+/* 1 when a directory sector not known to be on the device has a live long-name slot with the
+ * checksum `sum`. The slot may be another file's, or may be on the device: a filter, which costs
+ * no device I/O. */
+int      scache_long_name_owed(const struct fat32_volume *vol, uint8_t sum);
+/* scache_keep_in_memory for one sector: lookups go on seeing its bytes, and no flush counts it. */
+void     scache_keep_sector_in_memory(struct fat32_volume *vol, uint32_t sector);
+/* 1 when one of the `count` 32-byte entries from `offset` of the directory sector is in the cache
+ * and, after another try, not known to be on the device: a change of it failed, and the device has
+ * something else there or cannot be read. It asks the device only when that sector is owed. While
+ * it is 1 no new change of the entry may start: one that did not land would leave the device with
+ * neither the old entry nor the new, which reads as torn. */
+int      scache_entries_still_owed(struct fat32_volume *vol, uint32_t sector, uint32_t offset, uint32_t count);
+/* 1 when the device is not known to have the whole name of a file, after another try: its short
+ * entry `sfn` at `sector` and `offset` of the directory `dir_cluster`, or a slot of its long
+ * name. What reports a file's change as done asks this first: without its name, a power cut
+ * loses the file. */
+int      fat32_name_still_owed(struct fat32_volume *vol, uint32_t dir_cluster, uint32_t sector,
+                               uint32_t offset, const uint8_t sfn[11]);
+/* What the device was handed before this call is durable before anything handed to it after.
+ * Under the volume lock; 0 when so. */
+int      fat32_device_order(struct fat32_volume *vol);
+int      fat32_write_dir_sector(struct fat32_volume *vol, uint32_t sector, const void *buf);
 void     scache_invalidate(struct fat32_volume *vol);
 
 /* Sector I/O */
 int      fat32_read_sector(struct fat32_volume *vol, uint32_t sector,
                             void *buf);
+/* The one reader of a folder's sectors, as fat32_read_sector is of a single sector of the FAT or
+ * a folder: both answer only with what two reads in a row gave alike. The other is for a file's
+ * data and for a count of the FAT, and reads once. */
+int      fat32_read_dir_sectors(struct fat32_volume *vol, uint32_t sector, uint32_t count, void *buf);
 int      fat32_read_sectors_multi(struct fat32_volume *vol, uint32_t sector,
                                    uint32_t count, void *buf);
 int      fat32_write_sector(struct fat32_volume *vol, uint32_t sector,
@@ -537,10 +592,24 @@ int      fat32_fsinfo_flush(struct fat32_volume *vol);
  * none, which a sector that reads and is no FSInfo settles for good; -1 when it cannot
  * be read. */
 int      fat32_fsinfo_read(struct fat32_volume *vol, uint8_t *buf, uint32_t *count, uint32_t *next);
-/* The FAT1 entry of `cluster` from a one-sector snapshot (`snap`, 512 bytes)
- * read once per FAT sector; 0, or -1 when that sector cannot be read. */
-int      fat32_fat_entry_snap(struct fat32_volume *vol, uint32_t cluster, uint8_t *snap,
-                              uint32_t *snap_sector, int *have, uint32_t *out);
+/* A pass over the FAT in order: it reads ahead as far as it has already come. */
+struct fat32_fat_scan {
+    uint8_t *run;           /* `pages` pages, or none: then a sector at a time through `one` */
+    uint32_t pages;
+    uint32_t first;         /* the FAT sectors held, from this one */
+    uint32_t count;
+    uint32_t last;          /* the last cluster of this pass */
+    uint32_t gone;          /* sectors gone through without a gap: how far to read ahead */
+    uint32_t alone_to;      /* a run that failed ended here: up to it a sector at a time */
+    uint8_t  no_run;        /* there was no memory for a run */
+    const uint8_t *held;    /* where they are: `run`, or `one` */
+    uint8_t  one[512];
+};
+void     fat32_fat_scan_begin(struct fat32_fat_scan *scan, uint32_t last);
+/* The FAT1 entry of `cluster`, no further than the last of the pass: 0, or -1 when its sector cannot be read. */
+int      fat32_fat_scan_entry(struct fat32_volume *vol, struct fat32_fat_scan *scan, uint32_t cluster,
+                              uint32_t *out);
+void     fat32_fat_scan_end(struct fat32_fat_scan *scan);
 uint32_t fat32_count_free_clusters(struct fat32_volume *vol);
 void     fat32_load_fsinfo(struct fat32_volume *vol, int trust_count, uint32_t counted);
 int      fat32_release_cluster(struct fat32_volume *vol, uint32_t cluster);
@@ -627,10 +696,36 @@ int      fat32_dir_lookup(struct fat32_volume *vol, uint32_t dir_cluster,
 /* Write loc->de back over the short entry it was read from. */
 int      fat32_dir_rewrite_entry(struct fat32_volume *vol,
                                  const struct fat32_dirent_loc *loc);
-/* Delete the short entry on the device, then its LFN run. -1 = the entry is still
- * there. loc->de must hold the entry, so a failed removal can restore it. */
+/* What a flush of one short entry came to, read back from the device when the flush failed:
+ * it holds the new 32 bytes, still the old ones, or something else or an error. */
+#define FAT32_ENTRY_LANDED      0
+#define FAT32_ENTRY_NOT_LANDED  (-1)
+#define FAT32_ENTRY_UNKNOWN     (-2)
+int      fat32_dir_run_still_owed(struct fat32_volume *vol, const struct fat32_dirent_loc *loc);
+/* Write `buf`, a sector of the directory `dir_cluster` with one entry changed from `was`, and say
+ * whether the device has the change. Unless it has, the entry is put back as it was, owed to the
+ * device. Every change of a live file's entry comes through here, and is refused, with nothing
+ * written, while some of the file's name is owed. */
+int      fat32_dir_change_entry(struct fat32_volume *vol, uint32_t dir_cluster, uint32_t sector, uint32_t offset,
+                                const struct fat32_dir_entry *was, uint8_t *buf);
+int      fat32_read_proved(const struct fat32_volume *vol, uint32_t sector, uint32_t count, void *buf);
+/* 1 when one sector holds the short entries of both: one write changes both. */
+int      fat32_dir_same_sector(const struct fat32_dirent_loc *a, const struct fat32_dirent_loc *b);
+int      fat32_dir_flush_entry(struct fat32_volume *vol, uint32_t sector, uint32_t offset,
+                               const struct fat32_dir_entry *before, const struct fat32_dir_entry *after);
+int      fat32_dir_flush_loc(struct fat32_volume *vol, const struct fat32_dirent_loc *loc,
+                             const struct fat32_dir_entry *before, const struct fat32_dir_entry *after);
+/* loc->de back over the short entry after a change that is not known to have landed: the
+ * device gets it at the next flush, which fails no other operation over it. */
+void     fat32_dir_put_back(struct fat32_volume *vol, const struct fat32_dirent_loc *loc);
+/* Delete the short entry on the device, then its LFN run: FAT32_ENTRY_LANDED, or the entry
+ * is put back and nothing else changed. loc->de must hold the entry. */
 int      fat32_dir_remove_entries(struct fat32_volume *vol,
                                   const struct fat32_dirent_loc *loc);
+/* The two halves of it, for a caller that has a step between them. A run in more than one sector goes
+ * once the device has made what came before durable, the short entry's removal with it. */
+int      fat32_dir_remove_short(struct fat32_volume *vol, const struct fat32_dirent_loc *loc);
+void     fat32_dir_remove_run(struct fat32_volume *vol, const struct fat32_dirent_loc *loc);
 /* Delete only the LFN run, on the device, leaving the file under its 8.3 name.
  * -1 = it failed and the long name is put back, on the device unless the log says not. */
 int      fat32_dir_drop_long_name(struct fat32_volume *vol,
@@ -639,12 +734,6 @@ int      fat32_dir_drop_long_name(struct fat32_volume *vol,
  * whatever the device still holds keeps its long name. */
 int      fat32_dir_hide_entry(struct fat32_volume *vol,
                               const struct fat32_dirent_loc *loc);
-/* Whether the device has exactly the short entry `loc` gives. */
-int      fat32_dir_entry_intact(struct fat32_volume *vol, const struct fat32_dirent_loc *loc);
-/* 0 = the device was read and holds no live entry at `loc`; 1 = it holds one,
- * or could not be read. */
-int      fat32_dir_entry_on_device(struct fat32_volume *vol,
-                                   const struct fat32_dirent_loc *loc);
 /* Take back a just-published entry that never reached the device, from the
  * cache, without touching the device. */
 int      fat32_dir_discard_entries(struct fat32_volume *vol,
@@ -668,9 +757,12 @@ int      fat32_find_free_dir_slots(struct fat32_volume *vol,
 int      fat32_dir_stage(struct fat32_volume *vol, uint32_t dir_cluster,
                          const char *name, const struct fat32_dir_entry *de,
                          struct fat32_dirent_loc *loc);
-/* Make a staged entry live, its run first. The caller flushes. */
-int      fat32_dir_commit(struct fat32_volume *vol,
-                          const struct fat32_dirent_loc *loc);
+/* Make a staged entry live on the device, its run first: FAT32_ENTRY_LANDED, _NOT_LANDED (no
+ * reader of the device sees it; discard it), or _UNKNOWN. With `ordered` all written before is durable
+ * before the short entry is: the run, or a power cut could leave a bare 8.3 alias, which beside
+ * another name of the file would be the one a repair keeps; and the entry a rename copied, or the
+ * two could disagree, and no repair picks one. */
+int      fat32_dir_commit(struct fat32_volume *vol, const struct fat32_dirent_loc *loc, int ordered);
 /* The rename record. write: `from` is renamed to `to`. Both writers do what they can
  * and report no failure: a volume may have no FSInfo sector, or one that takes no writes.
  * write: 1 when the device was asked to write it, so it may be there to clear.
@@ -757,6 +849,8 @@ int      fat32_set_attr(struct fat32_volume *vol, const struct fat32_file *f, ui
 int      fat32_set_times(struct fat32_volume *vol, const struct fat32_file *f,
                           const filetime_t *ctime_p, const filetime_t *mtime_p,
                           const filetime_t *atime_p);
+int      fat32_set_basic(struct fat32_volume *vol, const struct fat32_file *f, const filetime_t *ctime_p,
+                         const filetime_t *mtime_p, const filetime_t *atime_p, uint32_t attributes);
 int      fat32_rename_open(struct fat32_volume *vol, const struct fat32_file *f,
                             const char *new_name, uint32_t flags);
 int      fat32_truncate_file(struct fat32_volume *vol, struct fat32_file *f, uint32_t new_size);

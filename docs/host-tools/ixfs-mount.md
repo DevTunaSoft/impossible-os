@@ -1,18 +1,18 @@
-<!-- docs: covers=todo/14-host-tools/TODO-02-ixfs-mount.md sources=tools/ixfs-mount,tools/ixfs-mount/mount-ixfs-usb.sh,include/kernel/fs/ixfs.h,tools/make-system-disk.c reviewed=2026-11-23 order=2 -->
+<!-- docs: covers=todo/14-host-tools/TODO-02-ixfs-mount.md sources=tools/ixfs-mount,tools/ixfs-mount/mount-ixfs-usb.sh,include/kernel/fs/ixfs_disk.h,tools/make-system-disk.c reviewed=2026-12-25 order=2 -->
 # IXFS Mount (Linux)
 
 ## What is it?
 
-`ixfs-mount` mounts an IXFS partition from a disk image or a USB drive as an ordinary Linux directory through libfuse3, so a developer can browse and copy Impossible OS files without booting the OS. It is a host tool built by [`tools/build-host.sh`](host-tools-build.md), with its own copy of the IXFS parser that uses host types instead of kernel headers. The first five roadmap sections are marked shipped, but **the tool no longer reads images made by the current kernel correctly**, and its write path does not maintain the metadata the kernel now checks. Read [What is not implemented yet?](#what-is-not-implemented-yet) before mounting anything you care about.
+`ixfs-mount` mounts an IXFS partition from a disk image or a USB drive as an ordinary Linux directory through libfuse3, so a developer can browse and copy Impossible OS files without booting the OS. It is a host tool built by [`tools/build-host.sh`](host-tools-build.md), with a parser of its own over the kernel's on-disk structures. It reads the images the current kernel makes (format version 3) and mounts those read-only; **it only reads, whatever the version**. Read [What is not implemented yet?](#what-is-not-implemented-yet) before mounting anything you care about.
 
 ## How does it work?
 
 The tool is four layers in [`tools/ixfs-mount/`](../../tools/ixfs-mount/):
 
 - **Disk layer** ([`ixfs-disk.c`](../../tools/ixfs-mount/ixfs-disk.c)): opens the image or device, reads the GPT and finds the partition by its 1-based index. Index 0 treats the whole file as a bare IXFS volume.
-- **Core parser** ([`ixfs-core.c`](../../tools/ixfs-mount/ixfs-core.c)): superblock, inode table, inline extents, directory entries, the block bitmap and the write operations (create, write, delete, rename, flush).
-- **On-disk structures** ([`ixfs-structs.h`](../../tools/ixfs-mount/ixfs-structs.h)): a hand-maintained copy of [`include/kernel/fs/ixfs.h`](../../include/kernel/fs/ixfs.h) using `<stdint.h>`.
-- **FUSE front end** ([`ixfs-fuse-linux.c`](../../tools/ixfs-mount/ixfs-fuse-linux.c)): maps `getattr`, `readdir`, `open`, `read`, `write`, `create`, `mkdir`, `unlink`, `rmdir`, `rename` and `truncate` onto the core. It mounts read-write when the block bitmap loads and read-only otherwise, and always passes `-o default_permissions`.
+- **Core parser** ([`ixfs-core.c`](../../tools/ixfs-mount/ixfs-core.c)): superblock, inode table, inline extents, directory entries and file data.
+- **On-disk structures** ([`ixfs-structs.h`](../../tools/ixfs-mount/ixfs-structs.h)): the kernel's own [`ixfs_disk.h`](../../include/kernel/fs/ixfs_disk.h), compiled into both. It also holds the rules that say whether a layout, a journal and its last transaction are sound, so the tool opens no volume the kernel refuses for one of them.
+- **FUSE front end** ([`ixfs-fuse-linux.c`](../../tools/ixfs-mount/ixfs-fuse-linux.c)): maps `getattr`, `readdir`, `open` and `read` onto the core. It always mounts read-only (`-o default_permissions,ro`), and the image is opened for reading, so nothing the tool does can change it.
 
 ```mermaid
 flowchart LR
@@ -29,55 +29,53 @@ The USB helper [`tools/ixfs-mount/mount-ixfs-usb.sh`](../../tools/ixfs-mount/mou
 | Interface | Notes |
 | --- | --- |
 | `ixfs-mount <image-or-device>:<partition> <mountpoint> [FUSE options]` | Extra arguments are passed to FUSE |
-| `fusermount -u <mountpoint>` | Unmount; the tool then writes back the block bitmap and superblock if anything changed |
+| `fusermount -u <mountpoint>` | Unmount |
 | `tools/ixfs-mount/mount-ixfs-usb.sh [/dev/sdX]` | Auto-detect or name the USB device |
-| `ixfs_open`, `ixfs_read_inode`, `ixfs_readdir`, `ixfs_lookup`, `ixfs_read_data`, `ixfs_write_data`, `ixfs_create`, `ixfs_delete`, `ixfs_rename`, `ixfs_flush` | The core API in [`ixfs-core.h`](../../tools/ixfs-mount/ixfs-core.h), meant to be shared with the planned disk-inspect and fsck tools |
+| `ixfs_open`, `ixfs_read_inode`, `ixfs_readdir`, `ixfs_lookup`, `ixfs_read_data` | The core API in [`ixfs-core.h`](../../tools/ixfs-mount/ixfs-core.h), meant to be shared with the planned disk-inspect and fsck tools |
 | `test_ixfs_core <image> <partition>` | Development check built with `make test` in the tool directory |
 
 ## How do I use it?
 
-Build it with libfuse3 installed, then pick the right partition. The default image made by [`tools/make-system-disk.c`](../../tools/make-system-disk.c) has the EFI system partition first, the BlackBox FAT32 partition second and IXFS third; the A/B layout adds a second IXFS slot. The roadmap's examples still say `:2`, which is now the BlackBox partition.
+Build it with libfuse3 installed, then pick the right partition. The default image made by [`tools/make-system-disk.c`](../../tools/make-system-disk.c) has the EFI system partition first, the BlackBox FAT32 partition second and IXFS third; the A/B layout adds a second IXFS slot.
 
-The tool mounts read-write whenever it can load the block bitmap, so always pass `-o ro` and work on a copy until the format fix below lands:
+The mount is read-only, so it can look at an image directly:
 
 ```bash
 sudo apt install libfuse3-dev
 bash tools/build-host.sh
-cp build/system-disk.img /tmp/inspect.img
 mkdir -p /tmp/ixfs
-build/host-tools/ixfs-mount /tmp/inspect.img:3 /tmp/ixfs -o ro
+build/host-tools/ixfs-mount build/system-disk.img:3 /tmp/ixfs
 ls /tmp/ixfs
 fusermount -u /tmp/ixfs
 ```
 
-Today `ls` shows an empty root, for the reason below.
-
-The development check shows what the parser sees. Against the image built on 2026-09-30 it finds the volume but not its contents:
+The development check shows what the parser sees. Against the image built on 2026-12-23 (listing cut):
 
 ```text
 Disk: partition 3 at offset 203423744 (282066944 bytes)
 Sector 0 magic: 0x49584653 (IXFS OK)
-IXFS: "Impossible OS" v2, 68864 blocks (63987 free)
+IXFS: "Impossible OS" v3, 68864 blocks (63735 free)
 
 ROOT directory (inode 1):
+  FILE   57032  sysinfo.exe
+  DIR     2304  Impossible
+  DIR      768  Users
 
-Lookup test: Impossible/ not found in root
+Lookup test: Impossible/ found (inode 31)
 ```
 
 ## What is not implemented yet?
 
 All of the following are filed in section 6 of the roadmap, [Resync the Host Parser with the IXFS v2 On-Disk Format](../../todo/14-host-tools/TODO-02-ixfs-mount.md#6-resync-the-host-parser-with-the-ixfs-v2-on-disk-format).
 
-- **The inode size is wrong.** The kernel's `struct ixfs_inode` is 128 bytes, 32 per block, pinned by a `_Static_assert` in `ixfs.h`; the host copy has no `i_reserved` padding and is 92 bytes. Every inode past number 0 is read from the wrong offset, which is why the root directory above lists nothing. The kernel was padded in commit `161d194bd` and the copy was never updated.
-- **Writes skip metadata the kernel checks.** The kernel keeps a CRC32C table for data blocks, a write-ahead journal, block refcounts and snapshots (see [IXFS Advanced Features](../storage/ixfs-advanced.md)); the host write path updates none of them. Do not mount a real image read-write.
-- **Rename stays in one directory.** `ixfs_fuse_rename` resolves only the source's parent, so moving a file into another directory renames it inside its old one.
-- **Truncate is partial.** Truncating to zero reports success without freeing blocks; any other size returns `ENOSYS`.
+- **A bad block is an error, not zeros.** A read that meets one fails whole with an I/O error, and a volume whose root folder is not whole is not mounted. A bad block inside a folder fails the listing, which still gives the names in its other blocks; opening a file by its name stops at the bad block, so a file behind it does not open yet ([planned](../../todo/05-storage-filesystems/TODO-06-ixfs-core-win32-compat.md#17-review-follow-up-crash-safety-the-redo-journal-and-metadata-checksums)).
+- **No writes.** A change to a version 3 volume has to go through its journal, with the checksum table and the block counts kept in step, as the kernel does. The tool had a writer for version 2 until 2026-12-23; it kept none of that, nothing makes such volumes any more, and it was removed (`todo/answers.md` Q186).
 - **No Windows version.** The domain index once described a WinFsp driver; none exists.
-- **Nothing tests it.** No suite or workflow builds the tool or runs `test_ixfs_core` against a fresh image; see [Host Tools Build](host-tools-build.md#what-is-not-implemented-yet).
+- **The FUSE front end is not built by any test.** The parser is: `scripts/tests/test_ixfs_host_tools.py` runs it on images from `mkfs-ixfs`, and every healthy boot of `scripts/test-smoke.sh` has it read C: as the kernel left it. The superblock and the journal records are read past the host's cache, twice, where the image's file system has direct reads; elsewhere the cache may answer both reads. See [Host Tools Build](host-tools-build.md#what-is-not-implemented-yet).
 
 ## How does it compare with Windows 11 and Linux?
 
-Linux reaches foreign filesystems through FUSE drivers such as `ntfs-3g` and `ext2fsd` fills the same role on Windows; both need a separate loop device or partition step for an image. `ixfs-mount` takes `image:partition` in one argument and the USB script finds the partition by its magic. Once the format drift is fixed, that is a smaller workflow than either, but today the host-side reader is behind the kernel's format.
+Linux reaches foreign filesystems through FUSE drivers such as `ntfs-3g` and `ext2fsd` fills the same role on Windows; both need a separate loop device or partition step for an image. `ixfs-mount` takes `image:partition` in one argument and the USB script finds the partition by its magic. That is a smaller workflow than either for reading; writing waits for the work above.
 
 ## See also
 

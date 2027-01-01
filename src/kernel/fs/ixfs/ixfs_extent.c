@@ -5,41 +5,16 @@
 #include "ixfs_internal.h"
 
 /* Given a file block index, return the disk block number via extent search.
- * Extents with e_start == 0 represent holes (sparse regions). */
+ * Extents with e_start == 0 represent holes (sparse regions). One that names a block past
+ * any 32-bit number gives IXFS_NO_BLOCK, which is on no volume. */
 uint32_t ixfs_get_block(struct ixfs_volume *vol, const struct ixfs_inode *inode, uint32_t index)
 {
-    uint32_t i;
-    uint32_t file_offset = 0;
-    uint32_t ec;
-
 #ifdef KERNEL_TESTS
     if (vol)
         vol->test_block_lookups++;
 #endif
-    (void)vol;  /* not needed for inline extents */
-
-    /* Inline files have no disk blocks -- data lives in i_extents[] */
-    if (inode->i_extent_flags & IXFS_INLINE)
-        return 0;
-
-    ec = ixfs_extent_count_clamped(inode);  /* corrupt count must not over-read */
-
-    for (i = 0; i < ec; i++) {
-        uint32_t count = inode->i_extents[i].e_count;
-        if (count == 0) continue;
-
-        if (index < file_offset + count) {
-            /* Block is within this extent */
-            if (inode->i_extents[i].e_start == 0)
-                return 0;  /* Hole extent: sparse region */
-            return (uint32_t)(inode->i_extents[i].e_start +
-                              (index - file_offset));
-        }
-        file_offset += count;
-    }
-
-    /* TODO: check overflow extent block if IXFS_EXTENT_OVERFLOW set */
-    return 0;  /* block not mapped */
+    (void)vol;
+    return ixfs_extent_block(inode, index);
 }
 
 /* Allocate a new disk block and add it to the inode's extent list.
@@ -51,7 +26,7 @@ uint32_t ixfs_add_block_to_extent(struct ixfs_volume *vol,
     uint32_t ec = ixfs_extent_count_clamped(inode);  /* corrupt count safe */
     uint32_t last_end;
 
-    /* Try to allocate near the end of the last extent for contiguity */
+    /* The block that goes on from the last extent, when it is free */
     if (ec > 0 && inode->i_extents[ec - 1].e_count > 0) {
         last_end = (uint32_t)(inode->i_extents[ec - 1].e_start +
                               inode->i_extents[ec - 1].e_count);
@@ -59,7 +34,7 @@ uint32_t ixfs_add_block_to_extent(struct ixfs_volume *vol,
         last_end = 0;
     }
 
-    new_blk = ixfs_alloc_block(vol);
+    new_blk = ixfs_alloc_block_after(vol, last_end ? last_end - 1u : 0, 1u);
     if (new_blk == 0) return 0;
 
     /* Try to merge with the last extent (never with a hole: its start of 0
@@ -110,8 +85,9 @@ void ixfs_free_all_extents(struct ixfs_volume *vol,
             uint64_t start = inode->i_extents[i].e_start;
             uint32_t count = inode->i_extents[i].e_count;
             /* A hole (start 0) owns no blocks; freeing from 0 would release
-             * other files' blocks. */
-            for (j = 0; start != 0 && j < count; j++) {
+             * other files' blocks, as would a number past the volume, cut to 32 bits. */
+            for (j = 0; start != 0 && start < vol->sb.s_total_blocks && j < count &&
+                        start + j < vol->sb.s_total_blocks; j++) {
                 ixfs_free_block(vol, (uint32_t)(start + j));
             }
             inode->i_extents[i].e_start = 0;

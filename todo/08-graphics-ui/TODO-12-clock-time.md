@@ -59,7 +59,7 @@ The API reads UTC seconds from the existing FILETIME wall clock. Local seconds u
 
 **Files:** `include/kernel/time.h`, `include/kernel/klog.h`, `src/kernel/klog.c`, `abi/generated/abi_contract.h`, `src/kernel/time.c`, `include/kernel/time/timezone.h`, `src/kernel/time/timezone.c`, `include/kernel/nt/kusd.h`, `user/include/kusd.h`, `src/kernel/main/boot_storage.c`, `src/kernel/registry.c`, `include/kernel/sched/syscall.h`, `src/kernel/sched/syscall.c`, `src/kernel/nt/pledge.c`, `user/include/syscall.h`, `src/kernel/test/test_time.c`, `user/test/test_syscall.c`
 
-Changes to `HKLM\SYSTEM\DateTime\TimezoneOffsetMin` last for this session. Cross-boot persistence depends on [D02 T35 §1](../02-kernel-core/TODO-35-unblocked-deferral-backfill.md). Before claiming persistence, save a negative offset, reboot on the same writable volume and verify both the signed DWORD and the active zone.
+Changes to `HKLM\SYSTEM\DateTime\TimezoneOffsetMin` are kept across restarts ([D02 T35 §1](../02-kernel-core/TODO-35-unblocked-deferral-backfill.md)): the hives load before `timezone_init()` reads the value.
 
 - [x] `typedef int64_t time_t;` in `include/kernel/time.h`
 - [x] `struct datetime { uint16_t year; uint8_t month, day, hour, minute, second, weekday; int16_t tz_offset_min; };`
@@ -119,6 +119,8 @@ The registry serializes handle reservation and release across unrelated opens. E
 
 ## 2. Time Formatting
 
+**Release:** 1
+
 `time_format(dt, buf, size, fmt)` with strftime-style specifiers: `%H` (00–23), `%I` (01–12), `%M`, `%S`, `%p` (AM/PM), `%Y`, `%m`, `%d`, `%A` (full weekday), `%a` (abbr), `%B` (full month), `%b` (abbr). Registry `HKLM\SYSTEM\DateTime\Use24Hour` + `DateFormat` ("MM/DD/YYYY" etc.).
 
 **Files:** `src/kernel/time.c` (extend), `include/kernel/time.h` (extend)
@@ -134,6 +136,8 @@ The registry serializes handle reservation and release across unrelated opens. E
 - [ ] Commit: `"time: time_format() -- 13 strftime specifiers, Registry 24h/date-format, no libc dependency"`
 
 ## 3. Taskbar Clock
+
+**Release:** 1
 
 **Design:** [`shell.md#taskbar`](../../docs/design/shell.md#taskbar), [`shell.md#notifications-and-calendar`](../../docs/design/shell.md#notifications-and-calendar)
 
@@ -159,6 +163,8 @@ Render the time over the date in the caption style (12/16), right-aligned in a `
 
 ## 4. Date/Time Control Panel
 
+**Release:** 1
+
 **Design:** [`shell.md#settings-and-control-panel-frame`](../../docs/design/shell.md#settings-and-control-panel-frame), [`controls.md#cards-and-settings-rows`](../../docs/design/controls.md#cards-and-settings-rows)
 
 The Date & time page of the Settings / Control Panel host (`09-desktop-shell/TODO-11`), reached as `timedate.cpl` (and its `datetime.cpl` alias): settings rows per `docs/design/controls.md#cards-and-settings-rows`, no standalone window and no analog clock face, as in Windows 11.
@@ -175,6 +181,8 @@ The Date & time page of the Settings / Control Panel host (`09-desktop-shell/TOD
 - [ ] Commit: `"datetime: Date & time settings page -- automatic time, time zone, DST, 24-hour, manual change dialog, sync now"`
 
 ## 5. Timezone Database
+
+**Release:** 1
 
 Embedded minimal timezone table: UTC, UTC±1 through ±14, plus named entries (US/Eastern, US/Central, US/Pacific, Europe/London, Europe/Paris, Asia/Tokyo, Australia/Sydney, etc.). `struct tz_entry { name, offset_min, dst_offset_min, dst_start_rule, dst_end_rule }`. DST adjustment computed from rules on `time_now_local()`.
 
@@ -194,6 +202,8 @@ Embedded minimal timezone table: UTC, UTC±1 through ±14, plus named entries (U
 
 ## 6. Monotonic Uptime Extension
 
+**Release:** later
+
 `uptime_ms()` returns uint64 milliseconds since boot (wraps at ~584M years, not 49 days). `SYS_UPTIME=12` already dispatches to seconds; extend `sys_uptime()` to return ms. `uptime` shell command: "Xd Xh Xm Xs". Used by: ping RTT, disk latency histogram.
 
 **Files:** `src/kernel/timer.c` (extend), `include/kernel/timer.h` (extend)
@@ -201,7 +211,9 @@ Embedded minimal timezone table: UTC, UTC±1 through ±14, plus named entries (U
 > [!NOTE]
 > `uptime_ms()`: `return (system_get_ticks() - g_boot_ticks) * 1000 / PIT_TARGET_FREQ`. With `PIT_TARGET_FREQ=100` and a uint64 counter this is safe for ~5.8 × 10¹⁵ ms. Existing `uptime()` returns seconds -- keep it; add `uptime_ms()` beside it. `sys_uptime()` (SYS_UPTIME=12) currently returns seconds; add an optional arg: if called with arg `1` → return ms (ABI-compatible: existing callers pass no arg / 0 and get seconds). Shell `uptime` command: `elapsed_s = uptime()`; `d = elapsed_s/86400; h = (elapsed_s%86400)/3600; m = (elapsed_s%3600)/60; s = elapsed_s%60`; `kprintf("Up %ud %uh %um %us\n", d, h, m, s)`.
 
-- [ ] `uint64_t uptime_ms(void)` in `timer.c` / `timer.h`: `(system_get_ticks() * 1000) / PIT_TARGET_FREQ`
+- [ ] `uint64_t uptime_ms(void)` in `timer.c` / `timer.h`, from the monotonic clock (`uptime_ns()`), never from a tick count
+  - The tick rate changes at run time (`lapic_timer_hz`, `src/kernel/drivers/lapic.c:1495-1528`, set by the timer resolution), so `ticks * 1000 / PIT_TARGET_FREQ` miscounts. A test raises the rate and checks that the time does not jump.
+  - The lane copy of this work is dropped (`todo/answers.md` Q160) and built fresh here
 - [ ] Verify `system_get_ticks()` returns `uint64_t` (not uint32 -- avoids 49-day wrap); fix return type in `pit.h` / `timer.h` if it's currently uint32_t
 - [ ] `sys_uptime()` extended: argument 0 or absent → seconds; argument 1 → ms; update dispatch handler
 - [ ] `uptime` shell command in `src/shell/cmds.c`: parse `uptime()`; format "Xd Xh Xm Xs"; `kprintf()`

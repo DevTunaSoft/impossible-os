@@ -17,20 +17,16 @@ const char *lat_type_names[LAT_TYPE_COUNT] = {
  * type: LAT_TYPE_READ, LAT_TYPE_WRITE, etc. */
 void latency_record(uint64_t submit_tsc, int type)
 {
-    uint64_t delta_tsc, latency_ns;
+    uint64_t delta_tsc, latency_ns, per_us = blk_tsc_per_us();
     struct latency_hist *h;
     int bucket;
 
-    if (!latency_tracking_enabled || type >= LAT_TYPE_COUNT)
+    if (!latency_tracking_enabled || type >= LAT_TYPE_COUNT || per_us == 0)
         return;
 
     delta_tsc = rdtsc_read() - submit_tsc;
 
-    /* Convert TSC ticks to nanoseconds: ns = ticks * 1000 / tsc_per_us */
-    if (tsc_per_us > 0)
-        latency_ns = delta_tsc * 1000 / tsc_per_us;
-    else
-        latency_ns = delta_tsc;  /* Fallback: raw ticks */
+    latency_ns = delta_tsc * 1000 / per_us;
 
     h = &lat_hists[type];
 
@@ -234,17 +230,20 @@ void adaptive_check_window(void)
     }
 }
 
-/* Brief rdtsc-based spin checking used->idx.
- * Returns 1 if completion arrived within spin window, 0 otherwise. The looks
- * are limited too, so a TSC that has stopped cannot keep it here; a look takes
- * 10 ns or more, so the limit never cuts a window short. */
+/* Brief spin checking used->idx.
+ * Returns 1 if completion arrived within spin window, 0 otherwise. */
 int hybrid_spin_poll(struct virtqueue *vq, uint32_t spin_us)
 {
-    uint64_t deadline = rdtsc_read() + (uint64_t)spin_us * tsc_per_us;
+    smp_wait_t w;
 
-    uint64_t looks = (uint64_t)spin_us * SMP_WAIT_STILL_PER_US;
-
-    while (rdtsc_read() < deadline && looks-- != 0) {
+    smp_wait_begin(&w, spin_us);
+    /* Without a rate the wait ends by its looks, which take several times the
+     * window: the interrupt is cheaper then. */
+    if (!smp_wait_timed(&w)) {
+        mb();
+        return vq->used->idx != vq->last_used;
+    }
+    while (!smp_wait_over(&w)) {
         mb();
         if (vq->used->idx != vq->last_used)
             return 1;  /* Completed during spin */

@@ -50,8 +50,7 @@ typedef struct {
  * forwards to boot_splash_status() if splash is active. */
 void boot_stage_report(boot_stage_t stage, const char *msg);
 
-/* Returns milliseconds since BOOT_STAGE_KERNEL_ENTRY was reported.
- * Returns 0 if TSC frequency is unknown or kernel entry not yet reported. */
+/* Milliseconds since the first boot step; 0 before it and without a trusted TSC. */
 uint32_t boot_get_elapsed_ms(void);
 
 /* Get the stage history array. *out_count = number of valid entries (<=32). */
@@ -82,7 +81,7 @@ void boot_progress_poll(void);
  * so consumers cannot mistake fallback for absolute time).
  * Contract pinned by 01-boot-platform/TODO-04 firmware-table-platform-inventory
  * (item: "Export JSON to X:\Perf\boot-timeline.json"). */
-void boot_timeline_dump_json(void);
+uint32_t boot_timeline_dump_json(void);
 
 /* Render 4-digit hex POST code at native 8 px scale in top-right corner.
  * Writes I/O port 0x80 (high byte) for hardware POST cards.

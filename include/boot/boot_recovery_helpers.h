@@ -835,11 +835,47 @@ boot_tsc_hz_from_pm_sample(unsigned long long t0a, unsigned long long t0b,
     return boot_tsc_hz_from_pm((t1a + (t1b - t1a) / 2ULL) - (t0a + (t0b - t0a) / 2ULL), pm_ticks);
 }
 
-/* PM-timer ticks a sample spans (2 ms), samples tried, and the TSC ticks a
- * sample may take before the timer is taken as stopped (10 ms at 10 GHz,
- * 1 s at the slowest plausible 100 MHz). */
+/* When a rate measured against another counter is known. What it is built to
+ * survive is one interruption in a measurement, of any length: either counter
+ * stands still, or the thread loses the CPU, and no single window shows it.
+ * A rate counts once BOOT_RATE_AGREE windows in a row give it to
+ * 1/BOOT_RATE_SPREAD_DIV, and then it is their median. An interruption spoils
+ * in part only the windows it begins and ends in: two of the five, so the
+ * median is a true one or lies between true ones. A window that measured
+ * nothing (rate 0) is passed over. Two interruptions are outside that: the
+ * rate is then unknown, or within 1/BOOT_RATE_SPREAD_DIV of the true one,
+ * which one window of the five still gives. */
+#define BOOT_RATE_AGREE       5u
+#define BOOT_RATE_SPREAD_DIV  32ULL
+#define BOOT_RATE_WINDOWS     16u          /* tried before the rate is unknown */
+
+struct boot_rate_run {
+    unsigned long long hz[BOOT_RATE_AGREE];    /* the last ones, 0 = none yet */
+};
+
+/* Add a window's rate; the agreed rate, or 0 while there is none. */
+static inline unsigned long long
+boot_rate_add(struct boot_rate_run *run, unsigned long long hz)
+{
+    unsigned long long sorted[BOOT_RATE_AGREE], low;
+    unsigned int i, j;
+
+    if (hz == 0ULL)
+        return 0ULL;
+    for (i = 0u; i < BOOT_RATE_AGREE; i++) {
+        run->hz[i] = i + 1u < BOOT_RATE_AGREE ? run->hz[i + 1u] : hz;
+        for (j = i; j > 0u && sorted[j - 1u] > run->hz[i]; j--)
+            sorted[j] = sorted[j - 1u];
+        sorted[j] = run->hz[i];
+    }
+    low = sorted[0];
+    return sorted[BOOT_RATE_AGREE - 1u] - low <= low / BOOT_RATE_SPREAD_DIV ? sorted[BOOT_RATE_AGREE / 2u] : 0ULL;
+}
+
+/* PM-timer ticks a window spans at least (2 ms), and the TSC ticks one may take before
+ * the timer is taken as stopped (10 ms at 10 GHz, 1 s at the slowest plausible
+ * 100 MHz). */
 #define BOOT_TSC_PM_WINDOW_TICKS 7159u
-#define BOOT_TSC_PM_SAMPLES      3u
 #define BOOT_TSC_PM_BUDGET_TICKS 100000000ULL
 /* Polls a sample may take whatever the TSC says, so a TSC that stops with the
  * timer still ends the loop: about 1 s at a microsecond a poll, against the
@@ -850,19 +886,20 @@ typedef unsigned int (*boot_pm_read_fn)(void *ctx);
 typedef unsigned long long (*boot_tsc_read_fn)(void *ctx);
 
 /* The TSC rate against the PM timer, read through `pm_read` (a `bits`-wide
- * counter) and `tsc_read`: the first of BOOT_TSC_PM_SAMPLES samples whose
- * endpoints are certain (boot_tsc_hz_from_pm_sample), or 0 when none is, the
- * TSC runs backwards, or the timer does not cover the window within the TSC
+ * counter) and `tsc_read`: what windows with certain endpoints
+ * (boot_tsc_hz_from_pm_sample) agree on (boot_rate_add), or 0 when they do not,
+ * the TSC runs backwards, or the timer does not cover a window within the TSC
  * budget (a stopped or absent timer). */
 static inline unsigned long long
 boot_tsc_calibrate_pm_run(boot_pm_read_fn pm_read, boot_tsc_read_fn tsc_read,
                           void *ctx, unsigned int bits)
 {
+    struct boot_rate_run run = { { 0ULL } };
     unsigned int sample;
 
     if (!pm_read || !tsc_read)
         return 0ULL;
-    for (sample = 0u; sample < BOOT_TSC_PM_SAMPLES; sample++) {
+    for (sample = 0u; sample < BOOT_RATE_WINDOWS; sample++) {
         unsigned long long t0a = tsc_read(ctx);
         unsigned int p0 = pm_read(ctx);
         unsigned long long t0b = tsc_read(ctx);
@@ -888,9 +925,15 @@ boot_tsc_calibrate_pm_run(boot_pm_read_fn pm_read, boot_tsc_read_fn tsc_read,
             }
             if (ticks >= BOOT_TSC_PM_WINDOW_TICKS) {
                 unsigned long long hz = boot_tsc_hz_from_pm_sample(t0a, t0b, ta, tb, ticks);
+                /* A read that takes 4 us or more (a hypervisor's timer, most of all on a busy
+                 * host) leaves 2 ms too short for its ends: this window goes on until it is
+                 * long enough for them, up to the budget. */
+                if (hz == 0ULL)
+                    continue;
+                hz = boot_rate_add(&run, hz);
                 if (hz != 0ULL)
                     return hz;
-                break;                      /* uncertain endpoints: take another sample */
+                break;                      /* not agreed yet: take another window */
             }
         }
     }
@@ -898,41 +941,43 @@ boot_tsc_calibrate_pm_run(boot_pm_read_fn pm_read, boot_tsc_read_fn tsc_read,
 }
 
 /* The UEFI Stall fallback for the loader TSC estimate, used when there is no
- * PM timer port. Stall guarantees only a MINIMUM delay (UEFI 2.10 section
- * 7.5.2), so an overrun can only inflate a sample and the smallest of
- * BOOT_TSC_CAL_SAMPLES 1 ms samples is taken. Returns the rate in Hz, or 0
- * (unknown) when there is no Stall service, a Stall call fails, the TSC does
- * not advance across a sample, or the rate falls outside 100 MHz..10 GHz.
- * `stall` returns 0 on success. */
-#define BOOT_TSC_CAL_SAMPLES    5u
+ * PM timer port, or its windows agree on nothing. Stall guarantees only a MINIMUM delay (UEFI 2.10 section
+ * 7.5.2), so an overrun makes a 1 ms window read high; windows that overran
+ * unevenly do not agree (boot_rate_add), and a Stall that overruns by the same
+ * amount every time is not told from a faster TSC. Returns the rate in Hz, or 0
+ * (unknown) when no windows agree, there is no Stall service, a Stall call
+ * fails, the TSC does not advance, or the rate falls outside
+ * 100 MHz..10 GHz. `stall` returns 0 on success. */
 #define BOOT_TSC_CAL_STALL_US   1000u
-#define BOOT_TSC_CAL_MIN_DELTA  100000ULL     /* 100 MHz over 1 ms */
-#define BOOT_TSC_CAL_MAX_DELTA  10000000ULL   /* 10 GHz over 1 ms */
+#define BOOT_TSC_CAL_MIN_HZ     100000000ULL
+#define BOOT_TSC_CAL_MAX_HZ     10000000000ULL
 
 typedef int (*boot_stall_fn)(void *ctx, unsigned int usec);
 
 static inline unsigned long long
 boot_tsc_calibrate_stall_run(boot_stall_fn stall, boot_tsc_read_fn tsc_read, void *ctx)
 {
-    unsigned long long delta = 0ULL;
-    unsigned int sample;
+    struct boot_rate_run run = { { 0ULL } };
+    unsigned int window;
 
     if (!stall || !tsc_read)
         return 0ULL;
-    for (sample = 0u; sample < BOOT_TSC_CAL_SAMPLES; sample++) {
-        unsigned long long a = tsc_read(ctx), b;
+    for (window = 0u; window < BOOT_RATE_WINDOWS; window++) {
+        unsigned long long a = tsc_read(ctx), b, hz;
 
         if (stall(ctx, BOOT_TSC_CAL_STALL_US) != 0)
             return 0ULL;
         b = tsc_read(ctx);
-        if (b <= a)
+        if (b < a)
             return 0ULL;
-        if (sample == 0u || b - a < delta)
-            delta = b - a;
+        /* Past the range the product could wrap, and the rate is refused anyway. */
+        if (b - a > BOOT_TSC_CAL_MAX_HZ)
+            continue;
+        hz = boot_rate_add(&run, (b - a) * (1000000ULL / BOOT_TSC_CAL_STALL_US));
+        if (hz != 0ULL)
+            return hz >= BOOT_TSC_CAL_MIN_HZ && hz <= BOOT_TSC_CAL_MAX_HZ ? hz : 0ULL;
     }
-    if (delta < BOOT_TSC_CAL_MIN_DELTA || delta > BOOT_TSC_CAL_MAX_DELTA)
-        return 0ULL;
-    return delta * (1000000ULL / BOOT_TSC_CAL_STALL_US);
+    return 0ULL;
 }
 
 /* May the loader's fatal path call firmware variable services? Only while

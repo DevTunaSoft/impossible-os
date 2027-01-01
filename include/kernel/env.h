@@ -95,8 +95,8 @@ struct task;
 #define ENV_ERR_NOSPACE   (-4)     /* environ array is full (ENV_MAX_ENTRIES) */
 #define ENV_ERR_NOTFOUND  (-5)     /* variable does not exist (env_unset) */
 #define ENV_ERR_UNSUPPORTED (-6)   /* operation needs infrastructure not present yet
-                                    * (per-user token / loaded-profile / SMP-safe
-                                    * runtime Registry snapshot) -- see env_create_block */
+                                    * (per-user token / loaded-profile) -- see
+                                    * env_create_block */
 #define ENV_ERR_ACCESS    (-7)     /* fault-recoverable memory access violation */
 
 /* --- Shared environment buffer allocator (TODO-22 s21) -------------------
@@ -346,6 +346,10 @@ size_t env_block_safe_foreign_prefix(const void *addr, size_t max_bytes,
 int env_block_reg_gen_changed(uint64_t gen);
 #ifdef KERNEL_TESTS
 void env_block_test_bump_gen(void);
+/* Have the next `tries` reads of the registry find more than there is room for. */
+void env_test_snapshot_short(uint32_t tries);
+/* Expand one variable of T as if the registry had given it as REG_EXPAND_SZ. */
+int env_test_expand(struct task *t, const char *name);
 #endif
 
 #ifdef KERNEL_TESTS
@@ -611,26 +615,23 @@ int env_parse_block(struct task *t, const void *block, uint32_t len,
  * (sorted "NAME=VALUE\0"... double-NUL terminated), which callers read exactly
  * like any NT env block; free it with env_destroy_block().
  *
- * Supported today (no runtime Registry walk): htoken == NULL && inherit != 0
- * snapshots `caller`'s current environment (already the assembled system+user set
- * from process creation). The environ snapshot serializes under
- * caller->environ_lock; the block allocation itself uses env_str_alloc (the PMM
- * serializes its own bitmap for blocks over ENV_STR_KMALLOC_MAX). The other Win32
- * branches need
- * infrastructure that is not present yet and return ENV_ERR_UNSUPPORTED without
- * fabricating data:
- *   - htoken != NULL  -> a per-user block needs a token-SID -> HKU-hive map and
- *     LoadUserProfile, neither of which exists (TODO-22 s13 defers this). Returning
- *     the process-global user's data for an arbitrary token would leak another
- *     identity's PATH/TEMP/profile, so it is refused.
- *   - inherit == 0    -> a fresh Registry-only block needs an SMP-safe runtime
- *     Registry snapshot (env_init_defaults is documented boot-context-only because
- *     the Registry has no SMP lock); deferred, so refused rather than raced.
- * Returns ENV_OK; ENV_ERR_INVAL (NULL out/caller); ENV_ERR_UNSUPPORTED (deferred
- * branch above); ENV_ERR_NOSPACE (environ exceeds ENV_CREATE_BLOCK_MAX_WCHARS);
+ * With no token:
+ *   - inherit != 0 snapshots `caller`'s current environment (already the assembled
+ *     system+user set from process creation), under caller->environ_lock.
+ *   - inherit == 0 gives the machine's own variables: the base defaults and the
+ *     machine's Environment key, read from the Registry in one step. Nothing of the
+ *     caller's or of the user's is in it. A value the environment refuses is left out.
+ * A token (htoken != NULL) is refused with ENV_ERR_UNSUPPORTED: a per-user block needs
+ * a token-SID -> HKU-hive map and LoadUserProfile, neither of which exists (TODO-22 s13
+ * defers this). Returning the process-global user's data for an arbitrary token would
+ * leak another identity's PATH/TEMP/profile.
+ * Either form leaves out the names kept from an elevated process: the inherited one
+ * when the caller is elevated, the machine's always.
+ * Returns ENV_OK; ENV_ERR_INVAL (NULL out/caller); ENV_ERR_UNSUPPORTED (a
+ * token); ENV_ERR_NOSPACE (environ exceeds ENV_CREATE_BLOCK_MAX_WCHARS);
  * ENV_ERR_NOMEM. `htoken` is an ACCESS_TOKEN* (typed void* to keep env.h free of
  * the security headers); only its NULL-ness is consulted today. Thread context
- * only (takes caller->environ_lock). */
+ * only (takes a mutex and allocates). */
 int env_create_block(struct task *caller, const void *htoken, int inherit,
                      void **out_block);
 
@@ -642,9 +643,8 @@ int env_create_block(struct task *caller, const void *htoken, int inherit,
  * WHY THIS IS NOT env_create_block(inherit == 0): the two zeroes mean different
  * things. `inherit == 0` is the Win32 userenv CreateEnvironmentBlock(bInherit =
  * FALSE) form, which must produce a fresh REGISTRY-DERIVED block for the token's
- * identity -- it is refused above precisely because that needs an SMP-safe runtime
- * Registry snapshot, and quietly returning an EMPTY block instead would be a wrong
- * answer, not a deferral. The ntdll RtlCreateEnvironment(CloneCurrent = FALSE) form
+ * identity -- with no token it gives the machine's variables, and with one it is
+ * refused; an EMPTY block would be a wrong answer to either. The ntdll RtlCreateEnvironment(CloneCurrent = FALSE) form
  * genuinely means EMPTY (ntdll walks no Registry). Separate entries keep each
  * contract honest while sharing one block format and one free path.
  *

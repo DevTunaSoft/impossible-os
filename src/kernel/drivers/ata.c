@@ -85,12 +85,23 @@ static inline uint8_t inb(uint16_t port)
 static inline uint16_t inw(uint16_t port)
 {
     uint16_t ret;
+#ifdef KERNEL_TESTS
+    if (s_ata_test_io)
+        return s_ata_test_io->in16 ? s_ata_test_io->in16(port) : 0u;
+#endif
     __asm__ volatile ("inw %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
 }
 
 static inline void outw(uint16_t port, uint16_t val)
 {
+#ifdef KERNEL_TESTS
+    if (s_ata_test_io) {
+        if (s_ata_test_io->out16)
+            s_ata_test_io->out16(port, val);
+        return;
+    }
+#endif
     __asm__ volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
 }
 
@@ -108,6 +119,8 @@ static struct ata_drive drives[2];  /* [0] = master, [1] = slave */
  * never keeps a preempted owner from finishing its transaction (a polling
  * waiter stays runnable and, on one CPU, starved the owner until the budget
  * ran out). A spinlock would hold IRQs off across a PIO transfer. */
+#define ATA_COMMAND_SECTORS 256u         /* the most one command takes; its 8-bit count is then 0 */
+#define ATA_LBA28_SECTORS   0x10000000u
 #define ATA_TRANSACTION_MS 5000u   /* from the wait for the channel to the completion */
 static mutex_t s_ata_channel = MUTEX_INIT("ata_channel");
 static uint32_t s_ata_budget_ms = ATA_TRANSACTION_MS;
@@ -288,7 +301,8 @@ static int ata_soft_reset(void)
 
 /* What one owner of the channel leaves for the next. Guarded by s_ata_channel.
  * READY      the last command ended, or the disk may still end it by itself.
- * STUCK      found busy with no time left for a reset: looked at once, then reset.
+ * STUCK      found busy with no time left for a reset, or asking for data after an
+ *            error: looked at once, then reset.
  * RESET_DUE  a reset was not measured, not passed or overdue: no status is
  *            read and nothing is trusted before another, measured reset.
  * RESETTING  a measured reset is under way: waited for, never started over
@@ -459,7 +473,31 @@ static void ata_report_reset(int reset)
     klog(LOG_WARN, "ata", "channel was not idle (status 0x%x); reset it", (uint64_t)(uint32_t)reset);
 }
 
-/* --- Wait for DRQ to set --- */
+/* Every command that fails, the probe's too, leaves the channel through one of these two, so that
+ * the next command waits for nothing that cannot come. */
+
+/* The disk is not busy and reports an error: the command has ended, unless the disk still asks for
+ * data. That goes by itself or not at all, so the next command looks once and then resets. */
+static int ata_command_failed(uint8_t status)
+{
+    if (status & ATA_SR_DRQ)
+        s_ata_channel_state = ATA_CH_STUCK;
+    return -1;
+}
+
+/* Only a reset ends the command. */
+static int ata_command_abandoned(uint8_t status)
+{
+    s_ata_stuck_status = status;
+    s_ata_channel_state = ATA_CH_RESET_DUE;
+    return -1;
+}
+
+/* --- Wait for DRQ to set ---
+ * A device that ran out of time, busy or ready, may still offer the data asked for: that would be
+ * read as the answer to the next command, so the channel is reset first. A status of 0, read twice,
+ * is no disk at all, and nothing is waited for. A bus left floating reads 0xFF, which a busy disk
+ * may show too (the other bits mean nothing then), so that one has until the deadline. */
 static int ata_wait_drq(uint64_t deadline)
 {
     uint32_t polls = 0;
@@ -467,15 +505,41 @@ static int ata_wait_drq(uint64_t deadline)
 
     do {
         status = inb(ATA_STATUS);
+        if (status == 0) {
+            ata_delay();
+            status = inb(ATA_STATUS);   /* the second read is the answer, whatever it says */
+            if (status == 0)
+                break;
+        }
         if (status & ATA_SR_BSY)
             continue;   /* no other bit means anything while BSY is set */
         if (status & (ATA_SR_ERR | ATA_SR_DF))
-            return -1;
+            return ata_command_failed(status);
         if (status & ATA_SR_DRQ)
             return 0;
     } while (ata_poll_again(deadline, &polls));
 
-    return -1;  /* timeout */
+    return ata_command_abandoned(status);
+}
+
+/* Wait for the command to end. One that ran out of time leaves the channel due for a reset when
+ * only a reset can end it: a read, or data still asked for once all of it was moved. A disk busy
+ * with a write or a flush may still be storing, and a flush may take longer than any caller waits,
+ * so that one is left to end by itself. */
+static int ata_end_command(const struct ata_txn *txn, int reading)
+{
+    uint8_t status;
+
+    if (ata_command_result(ata_read_status, txn->deadline) == 0)
+        return 0;
+    status = inb(ATA_STATUS);
+    if (status & ATA_SR_BSY) {
+        if (!reading)
+            return -1;
+    } else if (!(status & ATA_SR_DRQ) || (status & (ATA_SR_ERR | ATA_SR_DF))) {
+        return ata_command_failed(status);
+    }
+    return ata_command_abandoned(status);
 }
 
 
@@ -492,6 +556,7 @@ static uint32_t s_ata_usable;
  * with ERR/DF, so a disk is present but unusable. */
 static int ata_identify_drive(uint8_t drive_num)
 {
+    static const struct ata_txn no_deadline = { 0, ATA_NO_RESET };
     uint8_t select = (drive_num == 0) ? ATA_MASTER : ATA_SLAVE;
     uint16_t identify_data[256];
     uint8_t status;
@@ -522,6 +587,7 @@ static int ata_identify_drive(uint8_t drive_num)
     if (ata_wait_bsy() < 0) {
         klog(LOG_ERROR, "ata", "drive %u: stuck busy after IDENTIFY",
              (uint64_t)drive_num);
+        (void)ata_command_abandoned(inb(ATA_STATUS));
         return BOOT_PROBE_FAILED;
     }
 
@@ -539,6 +605,14 @@ static int ata_identify_drive(uint8_t drive_num)
     /* Read 256 words of identify data */
     for (i = 0; i < 256; i++)
         identify_data[i] = inw(ATA_DATA);
+
+    /* The data counts once the command has ended without error (ata_read_sectors_locked). */
+    ata_delay();
+    if (ata_end_command(&no_deadline, 1) != 0) {
+        klog(LOG_ERROR, "ata", "drive %u: IDENTIFY did not end (status 0x%x)",
+             (uint64_t)drive_num, (uint64_t)inb(ATA_STATUS));
+        return BOOT_PROBE_FAILED;
+    }
 
     /* Extract LBA28 sector count (words 60-61). A drive past 128 GiB reports
      * 0x0FFFFFFF here, so 0 means no LBA addressing at all: this LBA-only
@@ -577,6 +651,38 @@ void ata_probe_counts(uint32_t *attempted, uint32_t *usable)
     if (usable)    *usable    = s_ata_usable;
 }
 
+/* Identify both drives. A master that failed may still answer: its data phase would run into
+ * the slave's IDENTIFY, so the slave is then not asked. Nothing is lost by it, since this driver
+ * does no I/O to a slave, and with no master present no command follows on this channel. */
+static void ata_probe_drives(void)
+{
+    s_ata_attempted = 0u;
+    s_ata_usable    = 0u;
+    drives[1].present = 0;
+
+    for (uint8_t d = 0; d < 2u; d++) {
+        int rc = ata_identify_drive(d);   /* 0 = master, 1 = slave */
+        if (rc != BOOT_PROBE_ABSENT)
+            s_ata_attempted++;
+        /* Usable means the system can reach the disk. ata_read_sectors and
+         * blkdev registration serve the master only, so an identified slave
+         * is a disk that is present and unreachable: attempted, never usable
+         * (slave-only is FAILED, master plus slave is DEGRADED). */
+        if (rc == BOOT_PROBE_OK && d == 0u)
+            s_ata_usable++;
+        else if (rc == BOOT_PROBE_OK)
+            klog(LOG_WARN, "ata", "ATA slave identified but not supported for I/O");
+        if (rc == BOOT_PROBE_FAILED)
+            break;
+    }
+    /* The next command reads the status before it selects a drive, and a slave that is not there
+     * may read as busy for good. */
+    if (s_ata_channel_state == ATA_CH_READY) {
+        outb(ATA_DRIVE_HEAD, ATA_MASTER);
+        ata_delay();
+    }
+}
+
 int ata_init(void)
 {
     s_ata_attempted = 0u;
@@ -604,20 +710,7 @@ int ata_init(void)
         return BOOT_PROBE_FAILED;
     }
 
-    /* Identify both drives */
-    for (uint8_t d = 0; d < 2u; d++) {
-        int rc = ata_identify_drive(d);   /* 0 = master, 1 = slave */
-        if (rc != BOOT_PROBE_ABSENT)
-            s_ata_attempted++;
-        /* Usable means the system can reach the disk. ata_read_sectors and
-         * blkdev registration serve the master only, so an identified slave
-         * is a disk that is present and unreachable: attempted, never usable
-         * (slave-only is FAILED, master plus slave is DEGRADED). */
-        if (rc == BOOT_PROBE_OK && d == 0u)
-            s_ata_usable++;
-        else if (rc == BOOT_PROBE_OK)
-            klog(LOG_WARN, "ata", "ATA slave identified but not supported for I/O");
-    }
+    ata_probe_drives();
 
     if (drives[0].present) {
         uint64_t size_mb = (uint64_t)drives[0].sectors * ATA_SECTOR_SIZE / (1024 * 1024);
@@ -641,16 +734,15 @@ int ata_init(void)
     return s_ata_attempted ? BOOT_PROBE_FAILED : BOOT_PROBE_ABSENT;
 }
 
-static int ata_read_sectors_locked(uint32_t lba, uint8_t count, void *buffer, struct ata_txn *txn)
+static int ata_read_sectors_locked(uint32_t lba, uint32_t count, void *buffer, struct ata_txn *txn)
 {
     uint16_t *buf = (uint16_t *)buffer;
-    uint8_t sc = count;
     uint32_t i, j;
 
     if (!drives[0].present)
         return -1;
 
-    if (count == 0)
+    if (count == 0 || count > ATA_COMMAND_SECTORS)
         return -1;
 
     /* Wait for drive to be ready */
@@ -661,7 +753,7 @@ static int ata_read_sectors_locked(uint32_t lba, uint8_t count, void *buffer, st
     outb(ATA_DRIVE_HEAD, (uint8_t)(0xE0 | ((lba >> 24) & 0x0F)));
 
     /* Set sector count and LBA */
-    outb(ATA_SECT_CNT, sc);
+    outb(ATA_SECT_CNT, (uint8_t)count);    /* 256 is sent as 0 */
     outb(ATA_LBA_LO,  (uint8_t)(lba & 0xFF));
     outb(ATA_LBA_MID, (uint8_t)((lba >> 8) & 0xFF));
     outb(ATA_LBA_HI,  (uint8_t)((lba >> 16) & 0xFF));
@@ -670,7 +762,7 @@ static int ata_read_sectors_locked(uint32_t lba, uint8_t count, void *buffer, st
     outb(ATA_COMMAND, ATA_CMD_READ_SECTORS);
 
     /* Read each sector */
-    for (i = 0; i < sc; i++) {
+    for (i = 0; i < count; i++) {
         ata_delay();
 
         if (ata_wait_drq(txn->deadline) != 0)
@@ -681,19 +773,21 @@ static int ata_read_sectors_locked(uint32_t lba, uint8_t count, void *buffer, st
             buf[i * 256 + j] = inw(ATA_DATA);
     }
 
-    return 0;
+    /* A device that went away or failed inside a sector leaves words of its own making: what was
+     * read counts once the command has ended without error. */
+    ata_delay();
+    return ata_end_command(txn, 1);
 }
 
-static int ata_write_sectors_locked(uint32_t lba, uint8_t count, const void *buffer, struct ata_txn *txn)
+static int ata_write_sectors_locked(uint32_t lba, uint32_t count, const void *buffer, struct ata_txn *txn)
 {
     const uint16_t *buf = (const uint16_t *)buffer;
-    uint8_t sc = count;
     uint32_t i, j;
 
     if (!drives[0].present)
         return -1;
 
-    if (count == 0)
+    if (count == 0 || count > ATA_COMMAND_SECTORS)
         return -1;
 
     if (ata_ready_for_command(txn) < 0)
@@ -702,7 +796,7 @@ static int ata_write_sectors_locked(uint32_t lba, uint8_t count, const void *buf
     /* Select drive + LBA mode + top 4 bits */
     outb(ATA_DRIVE_HEAD, (uint8_t)(0xE0 | ((lba >> 24) & 0x0F)));
 
-    outb(ATA_SECT_CNT, sc);
+    outb(ATA_SECT_CNT, (uint8_t)count);    /* 256 is sent as 0 */
     outb(ATA_LBA_LO,  (uint8_t)(lba & 0xFF));
     outb(ATA_LBA_MID, (uint8_t)((lba >> 8) & 0xFF));
     outb(ATA_LBA_HI,  (uint8_t)((lba >> 16) & 0xFF));
@@ -710,7 +804,7 @@ static int ata_write_sectors_locked(uint32_t lba, uint8_t count, const void *buf
     /* Send WRITE SECTORS command */
     outb(ATA_COMMAND, ATA_CMD_WRITE_SECTORS);
 
-    for (i = 0; i < sc; i++) {
+    for (i = 0; i < count; i++) {
         ata_delay();
 
         if (ata_wait_drq(txn->deadline) != 0)
@@ -726,11 +820,11 @@ static int ata_write_sectors_locked(uint32_t lba, uint8_t count, const void *buf
      * 400 ns settle after the last data word and after each command issue
      * lets the device raise BSY before its status is read as final. */
     ata_delay();
-    if (ata_command_result(ata_read_status, txn->deadline) != 0)
+    if (ata_end_command(txn, 0) != 0)
         return -1;
     outb(ATA_COMMAND, ATA_CMD_CACHE_FLUSH);
     ata_delay();
-    return ata_command_result(ata_read_status, txn->deadline);
+    return ata_end_command(txn, 0);
 }
 
 static int ata_flush_locked(struct ata_txn *txn)
@@ -743,15 +837,15 @@ static int ata_flush_locked(struct ata_txn *txn)
     ata_delay();
     outb(ATA_COMMAND, ATA_CMD_CACHE_FLUSH);
     ata_delay();
-    return ata_command_result(ata_read_status, txn->deadline);
+    return ata_end_command(txn, 0);
 }
 
-int ata_read_sectors(uint32_t lba, uint8_t count, void *buffer)
+int ata_read_sectors(uint32_t lba, uint32_t count, void *buffer)
 {
     struct ata_txn txn;
     int rc;
 
-    if (!drives[0].present || count == 0)
+    if (!drives[0].present || count == 0 || count > ATA_COMMAND_SECTORS)
         return -1;
     if (ata_channel_take(&txn) != 0)
         return -1;
@@ -761,12 +855,12 @@ int ata_read_sectors(uint32_t lba, uint8_t count, void *buffer)
     return rc;
 }
 
-int ata_write_sectors(uint32_t lba, uint8_t count, const void *buffer)
+int ata_write_sectors(uint32_t lba, uint32_t count, const void *buffer)
 {
     struct ata_txn txn;
     int rc;
 
-    if (!drives[0].present || count == 0)
+    if (!drives[0].present || count == 0 || count > ATA_COMMAND_SECTORS)
         return -1;
     if (ata_channel_take(&txn) != 0)
         return -1;
@@ -774,6 +868,36 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const void *buffer)
     ata_channel_give();
     ata_report_reset(txn.reset);
     return rc;
+}
+
+/* One of `rd` and `wr` is NULL. */
+static int ata_transfer(uint64_t lba, uint32_t count, uint8_t *rd, const uint8_t *wr)
+{
+    uint32_t done, n;
+
+    if (count == 0 || lba >= ATA_LBA28_SECTORS || count > ATA_LBA28_SECTORS - lba)
+        return -1;
+    for (done = 0; done < count; done += n) {
+        uint32_t at = (uint32_t)lba + done;
+        uint64_t off = (uint64_t)done * ATA_SECTOR_SIZE;
+        int rc;
+
+        n = count - done < ATA_COMMAND_SECTORS ? count - done : ATA_COMMAND_SECTORS;
+        rc = rd ? ata_read_sectors(at, n, rd + off) : ata_write_sectors(at, n, wr + off);
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
+}
+
+int ata_read(uint64_t lba, uint32_t count, void *buffer)
+{
+    return ata_transfer(lba, count, (uint8_t *)buffer, (const uint8_t *)0);
+}
+
+int ata_write(uint64_t lba, uint32_t count, const void *buffer)
+{
+    return ata_transfer(lba, count, (uint8_t *)0, (const uint8_t *)buffer);
 }
 
 int ata_flush(void)
@@ -802,6 +926,20 @@ uint32_t ata_test_channel(int fake_present, int skew_at, uint32_t wait_ms)
     s_ata_test_skew_at = (uint8_t)skew_at;
     s_ata_test_skew_ns = 0;
     return s_ata_test_transactions;
+}
+
+uint32_t ata_test_probe(void)
+{
+    struct ata_drive was[2] = { drives[0], drives[1] };
+    uint32_t attempted = s_ata_attempted, usable = s_ata_usable, found;
+
+    ata_probe_drives();
+    found = s_ata_attempted;
+    drives[0] = was[0];
+    drives[1] = was[1];
+    s_ata_attempted = attempted;
+    s_ata_usable = usable;
+    return found;
 }
 
 /* Take the channel and give it back, with no register touched. */
@@ -848,11 +986,37 @@ void ata_test_reset_due_in(uint32_t ms)
     s_ata_reset_by = ata_now_ns() + ms * 1000000ull;
 }
 
+/* The channel's state; one of 0 or more replaces it. */
+int ata_test_state(int set)
+{
+    int was = s_ata_channel_state;
+
+    if (set >= 0)
+        s_ata_channel_state = (uint8_t)set;
+    return was;
+}
+
+/* The state of the channel is the disk's: a stand-in starts ready, and the disk gets back what
+ * it had, a reset still owed included. */
 void ata_test_set_io(const struct ata_test_io *io)
 {
+    static uint8_t real_state, real_status;
+    static uint64_t real_reset_by;
+
+    if (io && !s_ata_test_io) {
+        real_state = s_ata_channel_state;
+        real_status = s_ata_stuck_status;
+        real_reset_by = s_ata_reset_by;
+    }
+    if (io) {
+        s_ata_channel_state = ATA_CH_READY;
+    } else if (s_ata_test_io) {
+        s_ata_channel_state = real_state;
+        s_ata_stuck_status = real_status;
+        s_ata_reset_by = real_reset_by;
+    }
     s_ata_test_io = io;
     s_ata_test_reset_held = -1;
-    s_ata_channel_state = ATA_CH_READY;   /* another device: what the last one left is not its state */
 }
 
 int ata_test_reset_logged_held(void)

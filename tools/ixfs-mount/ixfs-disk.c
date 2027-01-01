@@ -1,16 +1,21 @@
 /* ============================================================================
- * ixfs-disk.c -- Platform-abstracted raw disk/image I/O with GPT parsing
+ * ixfs-disk.c -- Reads a raw disk or image, with GPT parsing
  *
- * Linux: open() + pread() / pwrite()
+ * The image is opened for reading: nothing here can change it.
  * ============================================================================ */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE             /* O_DIRECT */
 #include "ixfs-disk.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define SECTOR_SIZE 512
+#define DIRECT_ALIGN 4096        /* what every device takes as the place, length and memory of a direct read */
+#define DIRECT_MAX (DISK_READ_DEVICE_MAX + DIRECT_ALIGN)        /* one that starts inside a page */
 
 /* --- GPT structures --- */
 
@@ -107,14 +112,28 @@ static int gpt_find_partition(FILE *fp, int partition_index,
 
 /* --- Public API --- */
 
+/* The image already open, once more for direct reads: opened by its path, it could be another image by now.
+ * -1 in direct_fd when its file system has none (EINVAL). Any other failure leaves the image closed. */
+static ixfs_disk_ctx_t *with_direct(ixfs_disk_ctx_t *disk)
+{
+    char path[32];
+
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fileno(disk->fp));
+    disk->direct_fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (disk->direct_fd >= 0 || errno == EINVAL)
+        return disk;
+    perror("disk: cannot open the image for direct reads");
+    disk_close(disk);
+    return NULL;
+}
+
 ixfs_disk_ctx_t *disk_open(const char *path, int partition_index)
 {
     FILE *fp;
     uint64_t start_lba, sector_count;
     ixfs_disk_ctx_t *disk;
 
-    fp = fopen(path, "r+b");
-    if (!fp) fp = fopen(path, "rb");
+    fp = fopen(path, "rb");
     if (!fp)
         return NULL;
 
@@ -130,7 +149,7 @@ ixfs_disk_ctx_t *disk_open(const char *path, int partition_index)
         disk->fp = fp;
         disk->part_offset = 0;
         disk->part_size = file_size;
-        return disk;
+        return with_direct(disk);
     }
 
     if (gpt_find_partition(fp, partition_index, &start_lba, &sector_count) != 0) {
@@ -147,53 +166,59 @@ ixfs_disk_ctx_t *disk_open(const char *path, int partition_index)
     disk->fp = fp;
     disk->part_offset = start_lba * SECTOR_SIZE;
     disk->part_size = sector_count * SECTOR_SIZE;
-
-    return disk;
+    return with_direct(disk);
 }
 
-int disk_read_sectors(ixfs_disk_ctx_t *disk, uint64_t lba, uint32_t count,
-                      void *buf)
+/* pread, not stdio: a buffer of ours would answer a second read of the same bytes. */
+int disk_read(ixfs_disk_ctx_t *disk, uint64_t offset, uint64_t len, void *buf)
 {
-    uint64_t byte_offset = disk->part_offset + lba * SECTOR_SIZE;
-    uint64_t byte_count = (uint64_t)count * SECTOR_SIZE;
+    uint8_t *to = buf;
 
-    if (lba * SECTOR_SIZE + byte_count > disk->part_size)
-        return -1;
+    offset += disk->part_offset;
+    while (len > 0) {
+        const ssize_t got = pread(fileno(disk->fp), to, (size_t)len, (off_t)offset);
 
-    if (fseeko(disk->fp, (off_t)byte_offset, SEEK_SET) != 0)
-        return -1;
-
-    if (fread(buf, byte_count, 1, disk->fp) != 1)
-        return -1;
-
+        if (got <= 0)
+            return -1;
+        to += got;
+        offset += (uint64_t)got;
+        len -= (uint64_t)got;
+    }
     return 0;
 }
 
-int disk_write_sectors(ixfs_disk_ctx_t *disk, uint64_t lba, uint32_t count,
-                       const void *buf)
+int disk_read_device(ixfs_disk_ctx_t *disk, uint64_t offset, uint64_t len, void *buf)
 {
-    uint64_t byte_offset = disk->part_offset + lba * SECTOR_SIZE;
-    uint64_t byte_count = (uint64_t)count * SECTOR_SIZE;
+    /* The bytes asked for and no more, so a bad sector beside them is not read; more around them only as far as the
+     * device's own unit asks. */
+    _Alignas(DIRECT_ALIGN) uint8_t pages[DIRECT_MAX];
+    const uint64_t at = disk->part_offset + offset;
 
-    if (lba * SECTOR_SIZE + byte_count > disk->part_size)
-        return -1;
+    for (uint64_t unit = SECTOR_SIZE; disk->direct_fd >= 0 && unit <= DIRECT_ALIGN; unit *= 2) {
+        const uint64_t from = at / unit * unit;
+        const uint64_t span = (at + len - from + unit - 1) / unit * unit;
+        ssize_t got;
 
-    if (fseeko(disk->fp, (off_t)byte_offset, SEEK_SET) != 0)
-        return -1;
-
-    if (fwrite(buf, byte_count, 1, disk->fp) != 1)
-        return -1;
-
-    return 0;
+        if (span > sizeof(pages))
+            break;
+        got = pread(disk->direct_fd, pages, (size_t)span, (off_t)from);
+        if (got > 0 && (uint64_t)got >= at + len - from) {
+            memcpy(buf, pages + (at - from), (size_t)len);
+            return 0;
+        }
+        if (got >= 0 || errno != EINVAL)        /* EINVAL: not in this unit; anything else is the device's */
+            return -1;
+    }
+    return disk_read(disk, offset, len, buf);
 }
 
 void disk_close(ixfs_disk_ctx_t *disk)
 {
     if (!disk)
         return;
-    if (disk->fp) {
-        fflush(disk->fp);
+    if (disk->direct_fd >= 0)
+        close(disk->direct_fd);
+    if (disk->fp)
         fclose(disk->fp);
-    }
     free(disk);
 }

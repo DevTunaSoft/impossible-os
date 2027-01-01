@@ -244,6 +244,26 @@ static void test_heap_realloc(void)
     kfree(p2);
 }
 
+/* What callers asked for is counted to the byte, whatever the size of the block given. */
+static void test_heap_counts_requested(void)
+{
+    const uint64_t before = heap_get_requested(), used = heap_get_used();
+    void *a = kmalloc(1001), *b = kmalloc(77);
+
+    TEST_ASSERT(a && b, "two buffers");
+    TEST_ASSERT_EQ(heap_get_requested(), before + 1078u, "both sizes");
+    TEST_ASSERT(heap_get_used() - used >= 1078u, "in blocks at least as large");
+    a = krealloc(a, 301);
+    TEST_ASSERT_EQ(heap_get_requested(), before + 378u, "one made smaller");
+    a = krealloc(a, 305);
+    TEST_ASSERT_EQ(heap_get_requested(), before + 382u, "a little larger in its block");
+    a = krealloc(a, 2003);
+    TEST_ASSERT_EQ(heap_get_requested(), before + 2080u, "and much larger");
+    kfree(a);
+    kfree(b);
+    TEST_ASSERT_EQ(heap_get_requested(), before, "and neither once freed");
+}
+
 /* Test: kmalloc returns 16-byte-aligned user pointers (hardened header is
  * sized to a multiple of 16 so DMA / cast-to-struct callers can rely on it). */
 static void test_heap_alignment(void)
@@ -785,6 +805,24 @@ static void test_heap_cap_follows_registry_binding(void)
     /* Deleting the value is the default, not the last value seen. */
     TEST_ASSERT_EQ(RegDeleteValue(mem, "HeapMaxMiB"), ERROR_SUCCESS, "HeapMaxMiB deleted");
     TEST_ASSERT_EQ(heap_get_max(), s_default_cap(), "a deleted HeapMaxMiB: the default cap");
+
+    /* A limit on the boot command line, and none saved: it stays until one is set. */
+    registry_test_heap_policy_forget();
+    heap_apply_max_mib_gen(128U, HEAP_MAX_GEN_BOOT);
+    TEST_ASSERT(RegRenameKey(HKEY_LOCAL_MACHINE, "SYSTEM\\Recovery", "RecoveryAway") == ERROR_SUCCESS &&
+                    RegRenameKey(HKEY_LOCAL_MACHINE, "SYSTEM\\RecoveryAway", "Recovery") == ERROR_SUCCESS,
+                "another key renamed");
+    TEST_ASSERT_EQ(heap_get_max(), 128ULL * 1024ULL * 1024ULL, "does not put the default cap in its place");
+    /* One that says the same as the default: its going is a change all the same. */
+    {
+        uint32_t same = (uint32_t)(s_default_cap() / (1024ULL * 1024ULL));
+
+        (void)RegSetDword(mem, "HeapMaxMiB", same);
+        heap_apply_max_mib_gen(128U, HEAP_MAX_GEN_BOOT);
+        TEST_ASSERT_EQ(heap_get_max(), 128ULL * 1024ULL * 1024ULL, "a boot limit over a saved one");
+        TEST_ASSERT_EQ(RegDeleteValue(mem, "HeapMaxMiB"), ERROR_SUCCESS, "which is deleted");
+        TEST_ASSERT_EQ(heap_get_max(), s_default_cap(), "is followed by the default");
+    }
     {
         uint32_t back = (uint32_t)(prev_max / (1024ULL * 1024ULL));
         (void)RegSetValueEx(mem, "HeapMaxMiB", 0, REG_DWORD, (const uint8_t *)&back,
@@ -887,6 +925,15 @@ static void test_heap_max_cap_and_registry(void)
                    ERROR_SUCCESS, "RegSetValueEx(HeapMaxMiB=999) succeeds");
     TEST_ASSERT_EQ(heap_get_max(), 256ULL * 1024ULL * 1024ULL,
                    "live RegSetValueEx(999 MiB) clamped to 256 MiB");
+
+    /* A limit on the boot command line goes over a setting in force, for this boot;
+     * a later change of the setting goes over it. */
+    heap_apply_max_mib_gen(128U, HEAP_MAX_GEN_BOOT);
+    TEST_ASSERT_EQ(heap_get_max(), 128ULL * 1024ULL * 1024ULL, "the boot command line's limit is in force");
+    val = 200U;
+    TEST_ASSERT_EQ(RegSetValueEx(hkey, "HeapMaxMiB", 0, REG_DWORD, (const uint8_t *)&val, sizeof(val)),
+                   ERROR_SUCCESS, "until the setting");
+    TEST_ASSERT_EQ(heap_get_max(), 200ULL * 1024ULL * 1024ULL, "is changed");
 
     /* 5) Lower clamp: 0 MiB -> max(1 MiB, total_heap_size) */
     val = 0U;
@@ -2430,6 +2477,7 @@ static void test_heap_two_passive_publishers_race(void)
 void test_register_heap(void)
 {
     test_suite_register_cat("Heap: 16-byte alignment", test_heap_alignment, TEST_CAT_MM);
+    test_suite_register_cat("Heap: requested bytes are counted", test_heap_counts_requested, TEST_CAT_MM);
     test_suite_register_cat("Heap: zero-on-free scrubs the payload",
                             test_heap_zero_on_free, TEST_CAT_MM);
     test_suite_register_cat("Heap: init-on-alloc zeroing", test_heap_init_on_alloc, TEST_CAT_MM);

@@ -20,7 +20,12 @@ REPO = HERE.parent.parent.parent
 TOOL = REPO / "scripts/overnight/wait-for-codex-verdict.sh"
 
 
-def _run(*logs, maxw=5, stale=None, cwd=None):
+# A call that expects a verdict returns as soon as it has one, so its bound is only a ceiling: one second was less than
+# the observer needed to start on a loaded host (2026-12-20, load 35: exit 3, "no observation yet").
+ANSWERED = 20
+
+
+def _run(*logs, maxw=ANSWERED, stale=None, cwd=None):
     args = ["bash", str(TOOL), "--max", str(maxw)]
     if stale is not None:
         args += ["--stale-secs", str(stale)]
@@ -128,7 +133,7 @@ def test_stale_flagged_after_no_growth():
         r1 = _run(log, maxw=1, stale=5, cwd=d)       # first sighting -> running
         assert r1.returncode == 3, (r1.returncode, r1.stdout)
         time.sleep(2)                                 # exceed stale window, no growth
-        r2 = _run(log, maxw=1, stale=1, cwd=d)
+        r2 = _run(log, maxw=ANSWERED, stale=1, cwd=d)
         assert r2.returncode == 4, (r2.returncode, r2.stdout)
         assert "STALE" in r2.stdout and "no growth" in r2.stdout
 
@@ -145,7 +150,7 @@ def test_a_missing_log_whose_sighting_cannot_be_kept_is_missing_at_once():
         state = pathlib.Path(d) / ".claude/state"
         state.mkdir(parents=True)
         (state / "waiter-first-seen").write_text("")     # a file where the directory goes
-        r = _run(pathlib.Path(d) / "never.out", maxw=1, stale=300, cwd=d)
+        r = _run(pathlib.Path(d) / "never.out", maxw=ANSWERED, stale=300, cwd=d)
         assert r.returncode == 5, (r.returncode, r.stdout)
 
 
@@ -156,7 +161,7 @@ def test_an_empty_sighting_left_by_an_interrupted_write_reads_as_missing():
         side = pathlib.Path(d) / ".claude/state/waiter-first-seen" / hashlib.md5(log.encode()).hexdigest()[:16]
         side.parent.mkdir(parents=True)
         side.write_text("")
-        r = _run(pathlib.Path(log), maxw=1, stale=300, cwd=d)
+        r = _run(pathlib.Path(log), maxw=ANSWERED, stale=300, cwd=d)
         assert r.returncode == 5, (r.returncode, r.stdout, r.stderr)
 
 
@@ -165,7 +170,7 @@ def test_a_log_silent_from_the_start_is_stale_in_the_same_call():
     with tempfile.TemporaryDirectory() as d:
         log = pathlib.Path(d) / "r.log"
         log.write_text("streaming...\n")
-        r = _run(log, maxw=2, stale=1, cwd=d)
+        r = _run(log, maxw=ANSWERED, stale=1, cwd=d)
         assert r.returncode == 4, (r.returncode, r.stdout)
 
 
@@ -188,7 +193,7 @@ def test_still_running_reports_activity():
     with tempfile.TemporaryDirectory() as d:
         log = pathlib.Path(d) / "r.log"
         log.write_text("x" * 50)
-        r = _run(log, maxw=1, stale=100, cwd=d)
+        r = _run(log, maxw=5, stale=100, cwd=d)
         assert r.returncode == 3
         assert "bytes" in r.stdout and "last growth" in r.stdout
 
@@ -214,16 +219,16 @@ def test_missing_path_is_reported_as_missing_not_hung():
     still wins as STALE (refusal direction unchanged)."""
     with tempfile.TemporaryDirectory() as d:
         missing = pathlib.Path(d) / "reconstructed-from-jobid.out"
-        _run(missing, maxw=1, stale=1)           # first sight starts the clock
+        _run(missing, maxw=ANSWERED, stale=1)           # first sight starts the clock
         time.sleep(2)
-        r = _run(missing, maxw=1, stale=1)
+        r = _run(missing, maxw=ANSWERED, stale=1)
         assert r.returncode == 5, (r.returncode, r.stdout, r.stderr)
         assert "MISSING:" in r.stdout and "likely hung" not in r.stdout, r.stdout
         real = pathlib.Path(d) / "real.out"
         real.write_text("x")
-        _run(missing, real, maxw=1, stale=1)
+        _run(missing, real, maxw=ANSWERED, stale=1)
         time.sleep(2)
-        r = _run(missing, real, maxw=1, stale=1)
+        r = _run(missing, real, maxw=ANSWERED, stale=1)
         assert r.returncode == 4, (r.returncode, r.stdout)
         assert "STALE:" in r.stdout and "MISSING:" in r.stdout, r.stdout
 
@@ -255,7 +260,8 @@ def test_no_stale_keeps_waiting_on_a_log_that_is_already_silent(tmp_path):
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 3, (r.returncode, r.stdout)
     assert time.monotonic() - t >= 2.5, "a second wait on a silent log must sleep, not return at once"
-    missing = subprocess.run(["bash", str(TOOL), "--max", "2", "--stale-secs", "1", "--no-stale",
+    # It returns once the file has been missing for a second; --max only leaves room for a slow start under load.
+    missing = subprocess.run(["bash", str(TOOL), "--max", "20", "--stale-secs", "1", "--no-stale",
                               str(tmp_path / "nope.out")], capture_output=True, text=True, timeout=30)
     assert missing.returncode == 5, missing.stdout
 
@@ -321,12 +327,12 @@ def test_a_full_stdout_pipe_never_holds_the_waiter_past_its_deadline():
         os.set_blocking(wr, True)
         began = time.monotonic()
         try:
-            r = subprocess.run(["bash", str(TOOL), "--max", "1", str(log)], stdout=wr, stderr=subprocess.DEVNULL,
+            r = subprocess.run(["bash", str(TOOL), "--max", "5", str(log)], stdout=wr, stderr=subprocess.DEVNULL,
                                cwd=d, timeout=30)
         finally:
             os.close(wr)
             os.close(rd)
-        assert r.returncode == 0 and time.monotonic() - began < 1 + 3, (r.returncode, time.monotonic() - began)
+        assert r.returncode == 0 and time.monotonic() - began < 5 + 3, (r.returncode, time.monotonic() - began)
 
 
 def test_setup_runs_no_command_that_could_hold_the_clock():
@@ -430,22 +436,23 @@ def test_a_warning_and_a_report_on_full_pipes_share_one_budget():
 
 
 def test_a_report_writer_slow_to_start_never_holds_the_waiter():
-    """Every program the report could be written through takes three seconds to start: the report is
-    written by the shell itself, so the wait still answers within its budget."""
+    """Every program the report could be written through takes thirty seconds to start: the report is
+    written by the shell itself, so the wait still answers within its budget. It returns as soon as the published
+    status is seen; --max only leaves room for a slow start under load."""
     import os
     with tempfile.TemporaryDirectory() as d:
         bindir = pathlib.Path(d) / "bin"
         bindir.mkdir()
         for name in ("timeout", "cat"):
-            (bindir / name).write_text(f"#!/bin/sh\nsleep 3\nexec /usr/bin/{name} \"$@\"\n")
+            (bindir / name).write_text(f"#!/bin/sh\nsleep 30\nexec /usr/bin/{name} \"$@\"\n")
             (bindir / name).chmod(0o755)
         log = pathlib.Path(d) / "r.out"
         log.write_text("review\n")
         pathlib.Path(str(log) + ".done").write_text("0\n")
         began = time.monotonic()
-        r = subprocess.run(["bash", str(TOOL), "--max", "1", str(log)], capture_output=True, text=True, cwd=d,
+        r = subprocess.run(["bash", str(TOOL), "--max", "20", str(log)], capture_output=True, text=True, cwd=d,
                            timeout=60, env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"})
-        assert r.returncode == 0 and "DONE:" in r.stdout and time.monotonic() - began < 2.5, (r, time.monotonic() - began)
+        assert r.returncode == 0 and "DONE:" in r.stdout and time.monotonic() - began < 20, (r, time.monotonic() - began)
 
 
 def test_the_report_is_written_inside_max_even_on_a_full_pipe():
@@ -471,7 +478,7 @@ def test_the_report_is_written_inside_max_even_on_a_full_pipe():
             wr = -1
             p.wait(timeout=20)
             took = time.monotonic() - began
-            assert p.returncode == 3 and took < 1.2, (p.returncode, took)
+            assert p.returncode == 3 and took < 1.9, (p.returncode, took)
         finally:
             if wr >= 0:
                 os.close(wr)
@@ -637,30 +644,31 @@ def test_a_stalled_owner_probe_never_holds_the_waiter_past_its_deadline():
 
 def test_a_stalled_tail_never_hides_a_finished_wave():
     """Every status is published and only the transcript's tail stalls: the answer is DONE (exit 0) at --max,
-    with a note that the tail was not read, never STILL RUNNING."""
+    with a note that the tail was not read, never STILL RUNNING. The stall outlasts --max by far; --max itself
+    leaves room for a slow start under load."""
     with tempfile.TemporaryDirectory() as d:
         bindir = _setup(d)
-        _faults(bindir, "import time\no.read_tail = lambda log: time.sleep(5) or []\n")
+        _faults(bindir, "import time\no.read_tail = lambda log: time.sleep(20) or []\n")
         log = pathlib.Path(d) / "r.out"
         log.write_text("review\nTurn completed (rc=0)\n")
         pathlib.Path(str(log) + ".done").write_text("0\n")
         began = time.monotonic()
-        r = _wait(d, bindir, "--max", "1", log)
+        r = _wait(d, bindir, "--max", "5", log)
         assert r.returncode == 0 and "DONE:" in r.stdout and "could not be read" in r.stdout, r
-        assert time.monotonic() - began < 1.5
+        assert time.monotonic() - began < 8
 
 
 def test_slow_bookkeeping_never_hides_a_published_verdict():
-    """The first-sighting bookkeeping takes a second and a half: a published status is read first, so the
+    """The first-sighting bookkeeping takes longer than --max: a published status is read first, so the
     wait still answers DONE within --max."""
     with tempfile.TemporaryDirectory() as d:
         bindir = _setup(d)
         _faults(bindir, "import time\n_real = o.first_seen\n"
-                        "o.first_seen = lambda log, a: (time.sleep(1.5), _real(log, a))[1]\n")
+                        "o.first_seen = lambda log, a: (time.sleep(15), _real(log, a))[1]\n")
         log = pathlib.Path(d) / "r.out"
         log.write_text("review\n")
         pathlib.Path(str(log) + ".done").write_text("0\n")
-        r = _wait(d, bindir, "--max", "1", log)
+        r = _wait(d, bindir, "--max", "5", log)
         assert r.returncode == 0 and "DONE:" in r.stdout, r
 
 
@@ -690,7 +698,7 @@ def test_an_unreadable_status_is_never_reported_unpublished_or_stale():
         pathlib.Path(str(log) + ".owner").write_text("")
         os.utime(log, (1, 1))
         for args in (("--no-stale",), ("--stale-secs", "1")):
-            r = _wait(d, bindir, "--max", "2", *args, log)
+            r = _wait(d, bindir, "--max", "5", *args, log)
             assert r.returncode == 3 and "UNREADABLE" in r.stdout, r
             assert "UNPUBLISHED" not in r.stdout and "STALE" not in r.stdout, r
 

@@ -51,18 +51,22 @@ title: "TODO-02 -- AArch64 Kernel Port"
 
 ## 1. UEFI AA64 Bootloader
 
+**Release:** later
+
 Port `src/boot/uefi/bootx64.c` to produce a `BOOTAA64.EFI` for ARM UEFI systems.
 
 - [ ] Create `src/boot/uefi/bootaa64.c` (or conditionalize bootx64.c with `#ifdef __aarch64__`)
 - [ ] PE/COFF machine type: `IMAGE_FILE_MACHINE_ARM64` (0xAA64)
 - [ ] Same GOP, boot.conf, memory map, ExitBootServices flow
 - [ ] Jump to kernel at EL1 (most UEFI firmware drops to EL1 before boot services)
-- [ ] Decide how the ARM kernel discovers hardware: ACPI (as the x86 path does) or the Devicetree QEMU `virt` can pass; record it in the boot_info handoff
+- [ ] Discover hardware through ACPI where the firmware has it and through the device tree where it does not; `boot_info` says which. The Raspberry Pi has only the tree: `16-architecture-ports/TODO-04` §4 reads it in full
 - [ ] Commit: `"arch: AArch64 UEFI bootloader (BOOTAA64.EFI)"`
 
 ---
 
 ## 2. Exception Vectors + EL1 Entry
+
+**Release:** later
 
 ARM64 exception handling via VBAR_EL1 vector table.
 
@@ -76,9 +80,12 @@ ARM64 exception handling via VBAR_EL1 vector table.
 
 ## 3. GICv3 Interrupt Controller
 
+**Release:** later
+
 ARM Generic Interrupt Controller v3 (replacement for LAPIC+IOAPIC).
 
 - [ ] `src/kernel/arch/aarch64/gicv3.c` -- GICD (distributor) + GICR (redistributor) + ICC system registers
+- [ ] Put an interrupt controller interface in front of it, chosen at start: GICv2 and the Pi 3 controllers are further back ends (`16-architecture-ports/TODO-04` §5)
 - [ ] Configure SPIs (shared peripheral interrupts) for timer, UART, virtio
 - [ ] Priority-based masking (equivalent to IRQL)
 - [ ] IPI via SGI (software generated interrupt) -- replace LAPIC IPI
@@ -87,6 +94,8 @@ ARM Generic Interrupt Controller v3 (replacement for LAPIC+IOAPIC).
 ---
 
 ## 4. ARM Generic Timer
+
+**Release:** later
 
 Always-present, always-calibrated timer (no calibration dance like x86).
 
@@ -100,6 +109,8 @@ Always-present, always-calibrated timer (no calibration dance like x86).
 
 ## 5. TTBR Page Tables
 
+**Release:** later
+
 ARM64 4-level page tables with 4 KiB granule (48-bit VA).
 
 - [ ] TTBR0_EL1 for user space, TTBR1_EL1 for kernel space
@@ -112,9 +123,12 @@ ARM64 4-level page tables with 4 KiB granule (48-bit VA).
 
 ## 6. PSCI SMP Bringup
 
+**Release:** later
+
 Power State Coordination Interface -- firmware-assisted CPU bringup.
 
 - [ ] `PSCI_CPU_ON` call via `HVC` or `SMC` instruction
+- [ ] Put a "start this core" interface in front of it, chosen per core: spin tables are its second back end (`16-architecture-ports/TODO-04` §6)
 - [ ] One call per AP -- no trampoline needed (firmware handles mode switch)
 - [ ] AP entry at EL1 with MMU enabled (firmware sets it up)
 - [ ] Much simpler than INIT/SIPI -- ~50 lines vs ~300 for x86
@@ -123,6 +137,8 @@ Power State Coordination Interface -- firmware-assisted CPU bringup.
 ---
 
 ## 7. SVC Syscall Entry
+
+**Release:** later
 
 ARM64 syscall via `SVC #0` instruction -> EL0 to EL1 exception.
 
@@ -136,6 +152,8 @@ ARM64 syscall via `SVC #0` instruction -> EL0 to EL1 exception.
 
 ## 8. NEON/SVE Context Switch
 
+**Release:** later
+
 Save/restore SIMD state on context switch.
 
 - [ ] NEON: 32 x 128-bit V registers (v0-v31) + FPCR + FPSR
@@ -147,11 +165,14 @@ Save/restore SIMD state on context switch.
 
 ## 9. ARM Security Features
 
+**Release:** later
+
 > [!TIP]
 > ARM64 has several security features that are BETTER than x86-64 equivalents.
 > MTE (Memory Tagging Extension) is hardware-assisted KASAN at near-zero cost.
 > PAC (Pointer Authentication) makes ROP attacks significantly harder.
 
+- [ ] Every feature here is found at run time and the kernel still starts without it: the base is ARMv8.0 (`16-architecture-ports/TODO-04` §7)
 - [ ] PAN (Privileged Access Never) -- ARM equivalent of SMAP, prevents kernel from accessing user memory
 - [ ] BTI (Branch Target Identification) -- ARM equivalent of CET IBT
 - [ ] PAC (Pointer Authentication Codes) -- sign return addresses, no x86 equivalent
@@ -161,6 +182,8 @@ Save/restore SIMD state on context switch.
 ---
 
 ## 10. QEMU AArch64 Test Suite
+
+**Release:** later
 
 - [ ] `scripts/machines/run-aarch64.ps1` -- QEMU `-machine virt -cpu cortex-a72 -m 2G`. Lives alongside `scripts/machines/run-qemu.ps1` (the x86-64 launcher), not under `scripts/debug/` which is reserved for test-category bat runners.
 - [ ] `scripts/debug/kernel/run-all-kernel-tests-aarch64.bat` -- Windows-side wrapper that invokes `scripts/machines/run-aarch64.ps1` with `-TestOnly`, parallel to the existing x86-64 `run-all-kernel-tests.bat` / `run-all-kernel-tests-tcg.bat` / `run-all-kernel-tests-1cpu.bat` family.

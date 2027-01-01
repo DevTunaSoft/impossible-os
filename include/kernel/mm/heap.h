@@ -42,6 +42,8 @@ void *krealloc(void *ptr, size_t new_size);
 /* Get heap statistics */
 uint64_t heap_get_total(void);
 uint64_t heap_get_used(void);
+uint64_t heap_get_requested(void);      /* of it, what callers asked for */
+uint64_t heap_get_failures(void);       /* allocations refused since boot, for want of memory */
 uint64_t heap_get_free(void);
 uint64_t heap_get_max(void);
 uint32_t heap_get_segment_count(void);
@@ -61,6 +63,10 @@ void heap_apply_registry_config(void);
  * generations (gen <= last applied generation) so concurrent registry
  * writers can never leave an obsolete cap installed. */
 void heap_apply_max_mib_gen(uint32_t mib, uint64_t gen);
+
+/* The generation of a limit on the boot command line: it goes over a saved
+ * setting already in force, and a change of the setting goes over it. */
+#define HEAP_MAX_GEN_BOOT (~0ULL)
 
 /* The same update without logging, safe under a spinlock (the registry
  * publishes the cap under its own lock; lock order is registry then heap).

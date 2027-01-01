@@ -1066,7 +1066,11 @@ Layer the high-half kernel onto the existing per-process page tables: every proc
 
 ## 7. Retire the `0x800000` USER_BASE Ceiling + BSS Guard
 
+**Release:** 1
+
 With user space owning the lower half, drop the hardcoded ceiling and all the bookkeeping that defended it.
+
+A draft of 2026-12-24, unreviewed and never on main, is kept on the build PC as `.claude/state/draft-2026-12-24-todo33-s7.patch` (on `7f1e2dcd7`; with section 19's on top, `draft-2026-12-24-todo33-s7-and-s19.patch`): read it before starting.
 
 - [ ] Widen `KERNEL_UBSAN_CHECKS` with `bounds`, `alignment` and `null` once the guard is gone (root `Makefile`; `null` costs 36 KiB, `bounds` about 122 KiB) ← XREF: `00-infrastructure/TODO-01-developer-tooling-stack.md` §14
 - [ ] `test_highhalf.c` (shipped in §3, `TEST_CAT_MM`) gains the retired-ceiling case: `user_range.h` no longer bounds the kernel image, and an image past `0x800000` builds
@@ -1204,6 +1208,8 @@ With user space owning the lower half, drop the hardcoded ceiling and all the bo
 
 ## 8. 5-Level Paging (LA57) Support -- Exceeds Win11
 
+**Release:** later
+
 Optional competitive edge: support 57-bit virtual addresses on capable hardware. Linux made LA57 unconditional in 6.10; Windows does not support 5-level paging at all.
 
 > [!TIP]
@@ -1325,12 +1331,13 @@ Measured BSS consumers (`build/kernel.map`, 2026-07-17; BSS end `0x7fe000` vs `U
 > **Accepted:** [H] a timed-out `boot_async_group` worker keeps running and can race a later PMM allocation (reason: degraded-boot-only window; the unlocked bitmap owns it) -> XREF: `03-memory-concurrency/TODO-03 §1` (item: "Close the timed-out-async-worker window" at line 108)
 > **Accepted:** [H] `-DKERNEL_TESTS` was unconditional, so every test seam shipped in the release kernel (reason: pre-existing, build-level); the flavor MECHANISM shipped in `TODO-10 §26` 2026-07-17, leaving the proof + the unguarded TUs -> XREF: `02-kernel-core/TODO-10 §27` (item: "Add `scripts/check-release-symbols.sh`" -- the proof the seams are gone) + `02-kernel-core/TODO-10 §28` (item: "Prune `src/kernel/fs/ntfs/ntfs_test.c`, `src/kernel/fs/ixfs/ixfs_test.c`, `src/kernel/main/test_threads.c` from `C_SRCS`")
 > **Accepted:** [M] the real 271 KiB `devices` static is `xhci_dev.c`, not `blkdev.c`; converting it adds an ISR-reachable NULL window to a known hot-plug hazard (reason: scope) -> XREF: `04-drivers-hardware/TODO-10 §1` (item: "Convert the 271 KiB `devices[XHCI_MAX_DEVICES]` static" at line 83)
-> **Accepted:** [M] `registry_init`'s partial-rollback branch has no deterministic coverage; tests may not call subsystem init (reason: infra) -> XREF: `02-kernel-core/TODO-14 §20` (item: "Extract the `registry_init` two-pool allocation into a pure transaction helper" at line 967)
 > **Quality reviewed:** 2026-07-17 | Codex 5x (design + adversarial + consistency + perf + re-adversarial) | 3H+7M+2L fixed, 3H+2M accepted-XREF | scope: kernel-code-quality
 
 ---
 
 ## 11. Unpark the Ceiling-Stalled Kernel Queue
+
+**Release:** 1
 
 §10 turned 8 KiB of headroom into 1280 KiB, retiring the blocker that four TODO files are parked behind. This section is the sweep that collects on it. **No kernel code ships here** -- it is a stamp/status sweep plus the re-apply of one already-reviewed stash; each unparked section then returns to its own TODO's normal pipeline.
 
@@ -1799,8 +1806,12 @@ The unit-test suite table (`g_test_state.suites`, 4,096 slots of 24 bytes, 98,35
 
 ## 19. Page-Table Entries and CR3 as Distinct Types -- a Raw Cast Fails to Compile
 
+**Release:** 1
+
 > **Spawned-by:** section 7 (review)
 > **User impact:** none visible; a physical address used as a pointer becomes a compile error instead of a fault that only appears once the identity map is gone (§5).
+
+A draft of 2026-12-24, unreviewed and never on main, is kept on the build PC as `.claude/state/draft-2026-12-24-todo33-s19.patch` (on `186abe9f1`): read it before starting.
 
 A text lint cannot tell an entry from a pointer without types: nine review rounds of §7's Check 45 each found a new spelling (todo/answers.md Q103). The owner of "this value is a physical address" is the type system. `pte_t` is `typedef uint64_t pte_t` today (`include/kernel/mm/vmm.h:58`), so `(void *)entry` compiles. This section makes an entry and a CR3 value distinct one-member struct types, read only through inline accessors, so a pointer cast of either is refused by the compiler on every spelling.
 
@@ -1814,6 +1825,8 @@ A text lint cannot tell an entry from a pointer without types: nine review round
 **Test checkpoint:** `bash scripts/build.sh` `=== BUILD OK ===`; `SUITE=mm` and the full suite green; the compile-fail test refuses all three casts; the smoke matrix passes.
 
 ## 20. Review follow-up: Linker VMA/LMA Split + Higher-Half Jump
+
+**Release:** 1
 
 > **Spawned-by:** section 3 (review)
 
@@ -2466,6 +2479,8 @@ Section 6 (Per-Process PML4: Kernel High Shared, User Low Private) stopped its r
 ---
 
 ## 26. A Section Grows While It Is Mapped
+
+**Release:** 1
 
 > **Spawned-by:** root
 

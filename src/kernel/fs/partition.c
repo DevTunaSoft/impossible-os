@@ -833,8 +833,8 @@ static int ab_boot_disk_index(void)
  * cross-slot fallback would boot the metadata-rejected, possibly-exhausted
  * root and defeat rollback). If the selected slot is absent or fails to init,
  * C: is left unmounted (g_ab_slot_mismatch=1): this boot will not reach
- * mark-boot-successful, so the bootloader's tries counter advances and the
- * NEXT boot rolls back. Only a disk with NO slot-tagged IXFS (legacy
+ * mark-boot-successful, and the bootloader's own rules choose the slot of the
+ * next boot. Only a disk with NO slot-tagged IXFS (legacy
  * single-slot / raw volume) keeps the first-IXFS fallback. Success is recorded
  * in g_ab_mounted_slot (>= 0). */
 /* Attempt to mount part_at(idx)'s IXFS as C:. Returns 1 on success (records
@@ -935,8 +935,8 @@ static void mount_active_ixfs(int active_slot)
          * fallback -- the bootloader already rejected the alternatives. If the
          * selected slot is absent, its root failed to probe as IXFS, or
          * ixfs_init fails, leave C: unmounted: this boot will not reach
-         * mark-boot-successful, so the bootloader's tries counter advances and
-         * the NEXT boot rolls back. */
+         * mark-boot-successful, and the bootloader's own rules choose the slot of
+         * the next boot. */
         if (target >= 0 && try_mount_ixfs_as_c(target)) {
             g_ab_slot_mismatch = 0;
             klog(LOG_INFO, "blk", "A/B: mounted slot %d as C:",
@@ -946,7 +946,7 @@ static void mount_active_ixfs(int active_slot)
         g_ab_slot_mismatch = 1;
         klog(LOG_WARN, "blk",
              "A/B: selected slot %d root unavailable/corrupt -- C: not mounted "
-             "(boot will fail; bootloader rolls back next boot)",
+             "(boot will fail; the bootloader chooses the slot of the next boot)",
              (uint64_t)active_slot);
         return;
     }
@@ -1092,8 +1092,14 @@ void partition_mount_filesystems(int active_slot)
             /* Load MFT record allocator (NTFS spec 12.3).
              * Enables ntfs_alloc_mft_record() / ntfs_free_mft_record().
              * Requires bitmap to be loaded first.
-             * Non-fatal: write operations will fail gracefully. */
-            ntfs_mft_alloc_load(ntfs_vol);
+             * Without the bitmap only writes fail. Without the map of where
+             * the records are nothing past the first ones can be found, so
+             * the volume is not mounted. */
+            if (ntfs_mft_alloc_load(ntfs_vol) != NTFS_OK && ntfs_vol->mft_data_run_count == 0) {
+                klog(LOG_ERROR, "ntfs", "%s: the MFT's own run list is damaged; not mounted", name);
+                ntfs_volume_free(ntfs_vol);
+                continue;
+            }
 
             /* Load system metafiles ($Volume label, $Bitmap, $UpCase, $MFTMirr).
              * Non-fatal: individual failures are logged but mount continues. */

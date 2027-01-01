@@ -92,6 +92,8 @@ struct ntfs_volume {
     uint64_t mft_cache_misses;             /* Telemetry: cache misses */
     uint64_t mft_cache_evictions;          /* Telemetry: LRU evictions */
     uint8_t  mft_cache_loaded;             /* 1 if cache is initialized */
+    spinlock_t mft_cache_lock;             /* Guards the entries and the counters above */
+    uint64_t mft_cache_writes;             /* Counts invalidations: a read that raced one is not kept */
 
     /* ---- $LogFile Journal (§13.1) ---- */
     struct ntfs_data_run *log_runs;        /* $LogFile data runs */
@@ -125,6 +127,9 @@ struct ntfs_volume {
  * The volume struct is allocated via kmalloc (< 100 bytes). */
 struct ntfs_volume *ntfs_init(const struct blkdev *dev);
 
+/* Release a volume that nothing uses, with all that was loaded for it. */
+void ntfs_volume_free(struct ntfs_volume *vol);
+
 /* Check if sector 0 of a block device contains a valid NTFS OEM ID.
  * Used by the partition scanner to identify NTFS partitions.
  * Returns 1 if NTFS, 0 otherwise. */
@@ -140,6 +145,8 @@ int ntfs_probe(const uint8_t *sector);
  * Non-fatal: individual failures are logged but don't abort mount.
  * Call after ntfs_init() and ntfs_bitmap_load(). */
 int ntfs_load_sysfiles(struct ntfs_volume *vol);
+
+#define NTFS_UPCASE_TABLE_SIZE  (65536 * 2)  /* 128 KB */
 
 /* Return the uppercase equivalent of a Unicode code point.
  * Uses the $UpCase table if loaded, falls back to ASCII towupper. */
@@ -210,6 +217,9 @@ int ntfs_read_mft_record_raw(struct ntfs_volume *vol, uint64_t inode,
 /* Initialize the MFT record cache. Call after ntfs_init().
  * cache_size: number of entries (0 = use default of 64). */
 int ntfs_cache_init(struct ntfs_volume *vol, uint32_t cache_size);
+
+/* Release the cache of a volume that nothing uses. */
+void ntfs_cache_free(struct ntfs_volume *vol);
 
 /* Invalidate a specific inode's cache entry (e.g., after write). */
 void ntfs_cache_invalidate(struct ntfs_volume *vol, uint64_t inode);
@@ -413,6 +423,10 @@ int ntfs_decode_file_name(const uint8_t *record,
 /* Sentinel LCN value for sparse (unallocated) runs -- reads as all zeros */
 #define NTFS_LCN_SPARSE  ((uint64_t)-1)
 
+/* More clusters than any volume has. In bytes, at 2 MiB a cluster, the largest
+ * there is, it still fits 64 bits. */
+#define NTFS_MAX_CLUSTERS  (1ULL << 40)
+
 /* Attribute flags (at offset 0x0C in attribute header) */
 #define NTFS_ATTR_FLAG_COMPRESSED  0x0001  /* Data is LZNT1-compressed */
 #define NTFS_ATTR_FLAG_ENCRYPTED   0x4000  /* Data is encrypted (EFS) */
@@ -436,12 +450,19 @@ struct ntfs_nonres_header {
     uint64_t init_size;      /* 0x38: Initialized size in bytes */
 };
 
+/* The least an attribute header takes, with its value in the record and without. */
+#define NTFS_RES_HEADER_SIZE     0x18u
+#define NTFS_NONRES_HEADER_SIZE  0x40u
+/* The records that are always in the first run of $MFT. */
+#define NTFS_FIRST_RUN_RECORDS   16u
+
 /* Decode data runs from a non-resident attribute.
  * attr: raw pointer to the attribute (from iterator).
  * runs: output array to fill with decoded runs.
  * max_runs: capacity of runs[].
  * nrhdr: if non-NULL, filled with non-resident header fields.
- * Returns the number of runs decoded (0..max_runs), or -1 on error. */
+ * Returns the number of runs decoded (0..max_runs), or -1 when the list is
+ * damaged or has more runs than there is room for. */
 int ntfs_decode_data_runs(const uint8_t *attr, struct ntfs_data_run *runs,
                           int max_runs, struct ntfs_nonres_header *nrhdr);
 
@@ -1212,6 +1233,20 @@ struct ntfs_txn {
  * Parses restart area, caches CurrentLsn and write position.
  * Called during NTFS volume mount. */
 int ntfs_journal_init(struct ntfs_volume *vol);
+
+/* Where the restart area of a restart page begins, or -1 when its pages are not
+ * the 4 KiB every one is read as, or the area or a client it declares does not
+ * lie in the page. */
+int ntfs_log_restart_area(const uint8_t *page);
+
+/* Write [offset, offset + length) of a file into the clusters of its runs, from
+ * src or, with src NULL, zeros. Fails when a byte has no cluster. */
+int ntfs_write_clusters(struct ntfs_volume *vol, const struct ntfs_data_run *runs, int run_count,
+                        uint64_t offset, uint64_t length, const uint8_t *src);
+
+/* Put an LSN in both restart pages, and with `forget` make it the oldest that
+ * recovery needs. With neither page whole both are left as they are. */
+int ntfs_log_set_restart(struct ntfs_volume *vol, uint64_t lsn, int forget);
 
 /* Begin a new transaction.
  * Returns a transaction context, or NULL on failure. */

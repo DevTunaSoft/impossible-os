@@ -44,19 +44,21 @@ title: "TODO-09 -- Calculator"
 
 ## Implementation Order
 
-| Step | Section                   | 💎/⭐ | Dependency                                                                             | Status |
-| ---- | ------------------------- | ----- | -------------------------------------------------------------------------------------- | :----: |
-| 1    | §1 Standard Calculator UI | 💎    | §7                                                                                     |  [ ]   |
-| 2    | §2 Arithmetic Engine      | 💎    | §7                                                                                     |  [ ]   |
-| 3    | §3 Memory + History       | ⭐    | §7                                                                                     |  [ ]   |
-| 4    | §4 Scientific Mode        | 💎    | §7                                                                                     |  [ ]   |
-| 5    | §5 Programmer Mode        | 💎    | §7                                                                                     |  [ ]   |
-| 6    | §6 Calculator             | 💎    | §7                                                                                     |  [ ]   |
-| 7    | §7 Import Calculator      | 💎    | `10-platform-services/TODO-07` §7 (PE programs run), `10-platform-services/TODO-13` §2 |  [ ]   |
+| Step | Section                   | 💎/⭐ | Dependency           | Status |
+| ---- | ------------------------- | ----- | -------------------- | :----: |
+| 1    | §1 Standard Calculator UI | 💎    | §7                   |  [ ]   |
+| 2    | §2 Arithmetic Engine      | 💎    | §7                   |  [ ]   |
+| 3    | §3 Memory + History       | ⭐    | §7                   |  [ ]   |
+| 4    | §4 Scientific Mode        | 💎    | §7                   |  [ ]   |
+| 5    | §5 Programmer Mode        | 💎    | §7                   |  [ ]   |
+| 6    | §6 Calculator             | 💎    | §7                   |  [ ]   |
+| 7    | §7 Import Calculator      | 💎    | `11-apps/TODO-15` §1 |  [ ]   |
 
 ---
 
 ## 1. Standard Calculator UI
+
+**Release:** later
 
 **Design:** [`shell.md#window-chrome`](../../docs/design/shell.md#window-chrome), [`controls.md#which-rules-apply-to-every-control`](../../docs/design/controls.md#which-rules-apply-to-every-control)
 
@@ -69,6 +71,8 @@ Built in Calculator, where the items of this section are kept in `docs/os-roadma
 
 ## 2. Arithmetic Engine
 
+**Release:** later
+
 **Moved:** calculator
 
 Built in Calculator, where the items of this section are kept in `docs/os-roadmap`. The section keeps its place here and stays open until §7 has brought it and it is shown to work.
@@ -77,6 +81,8 @@ Built in Calculator, where the items of this section are kept in `docs/os-roadma
 - [ ] Commit: `"imports: calculator brings this section"`
 
 ## 3. Memory + History
+
+**Release:** later
 
 **Moved:** calculator
 
@@ -87,6 +93,8 @@ Built in Calculator, where the items of this section are kept in `docs/os-roadma
 
 ## 4. Scientific Mode
 
+**Release:** later
+
 **Moved:** calculator
 
 Built in Calculator, where the items of this section are kept in `docs/os-roadmap`. The section keeps its place here and stays open until §7 has brought it and it is shown to work.
@@ -96,6 +104,8 @@ Built in Calculator, where the items of this section are kept in `docs/os-roadma
 
 ## 5. Programmer Mode
 
+**Release:** later
+
 **Moved:** calculator
 
 Built in Calculator, where the items of this section are kept in `docs/os-roadmap`. The section keeps its place here and stays open until §7 has brought it and it is shown to work.
@@ -104,6 +114,8 @@ Built in Calculator, where the items of this section are kept in `docs/os-roadma
 - [ ] Commit: `"imports: calculator brings this section"`
 
 ## 6. Calculator
+
+**Release:** later
 
 **Design:** [`shell.md#window-chrome`](../../docs/design/shell.md#window-chrome), [`controls.md#which-rules-apply-to-every-control`](../../docs/design/controls.md#which-rules-apply-to-every-control)
 
@@ -120,15 +132,16 @@ Built in Calculator, where the items of this section are kept in `docs/os-roadma
 
 ## 7. Import Calculator
 
+**Release:** 1
+
 > **Spawned-by:** root
 
 **Import:** calculator
 
-Calculator is developed in its own repository and proved on Windows. This section brings its program and tests here and runs them on the OS.
+Calculator is developed in its own repository and proved on Windows. This section brings its whole source and its tests here and builds them; opening it on the desktop is `11-apps/TODO-15` §25.
 
 - [ ] Copy the pinned program with `python3 scripts/imports.py --pull calculator` into `src/apps/calculator/`
-- [ ] Build it in the OS build and run its engine tests there
-- [ ] Open it on the desktop and walk its Standard, Scientific and Programmer windows
+- [ ] Build it in the OS build and run its engine tests on the build host
 - [ ] Propose what had to change here with `python3 scripts/imports.py --propose calculator`
 - [ ] Commit: `"apps: Calculator imported"`
 

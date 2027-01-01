@@ -784,13 +784,16 @@ def _file_needs_locked(root, found):
                     owner_text = owner_path.read_text(encoding="utf-8")
                 dep_ref = f"`{needs_rel}` {SIGN}{number}"
                 extra_texts[home_file] = _add_io_dependency(owner_text, home_num, dep_ref, append=True)
+        # Due when the tier it completes is; what a program of ours needs by itself is due with the program.
+        home_text = text if home_file == NEEDS else extra_texts.get(home_file, "")
+        home = next((b for k, _title, b in todo_fence.section_blocks(home_text, unmasked=True) if k == int(home_num)), []) if home_match else []
         items = ["- [ ] Name what it stands on (a driver, a protocol, an engine, a file system) and the section that builds that; add it to this row's dependencies, and file a section where there is none"]
         items += [f"- [ ] `{f}` of `{dll}` acts as on Windows, whichever section builds it" for dll, f in new] or [f"- [ ] {what[0].upper()}{what[1:]}, as {source} declares it"]
         table = list(re.finditer(r"^\|[^\n]*\n", text[text.index("## Implementation Order"):], re.M))
         rows = text.index("## Implementation Order") + next(m.end() for k, m in enumerate(table) if k + 1 == len(table) or table[k + 1].start() != m.end())
         row = f"| 💎 | {number} | {SIGN}{number} {what[0].upper()}{what[1:]} | {stands} | [ ] |\n"
         body = "\n".join([f"## {number}. {what[0].upper()}{what[1:]}", "", "> **Spawned-by:** root", "", "**Design:** n/a -- declared by a program; the session that builds it names its design", "",
-                          f"**Need:** {name}", "", *items, f"- [ ] Show it on this OS and on Windows with {source}'s own test, and compare", f'- [ ] Commit: `"needs: {name}"`', ""])
+                          f"**Release:** {todo_fence.release_of(home)}", "", f"**Need:** {name}", "", *items, f"- [ ] Show it on this OS and on Windows with {source}'s own test, and compare", f'- [ ] Commit: `"needs: {name}"`', ""])
         text = text[:rows] + row + text[rows:]
         end = text.index("\n---\n", text.index(f"## {number - 1}. "))
         text = text[:end].rstrip("\n") + "\n\n" + body + text[end:]

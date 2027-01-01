@@ -57,6 +57,8 @@ The desktop icon list, grid and drawing are owned by `08-graphics-ui/TODO-08` §
 
 ## 2. Special Folder Icons (Always Present)
 
+**Release:** 1
+
 **Design:** [`shell.md#desktop`](../../docs/design/shell.md#desktop), [`icons.md#system-icons`](../../docs/design/icons.md#system-icons)
 
 The five default desktop icons, in order: This PC, Recycle Bin, the user folder, Network and Control Panel (`docs/design/shell.md#desktop`). They are added to the canonical icon list of `08-graphics-ui/TODO-08` §4 at boot, sit at the top of the grid, and cannot be renamed or deleted.
@@ -76,6 +78,8 @@ The five default desktop icons, in order: This PC, Recycle Bin, the user folder,
 
 ## 3. Dynamic Icons from Desktop Directory
 
+**Release:** 1
+
 **Design:** [`shell.md#desktop`](../../docs/design/shell.md#desktop), [`icons.md#system-icons`](../../docs/design/icons.md#system-icons)
 Scan `C:\Users\Default\Desktop\` and create icons for each file/folder found.
 
@@ -88,6 +92,8 @@ Scan `C:\Users\Default\Desktop\` and create icons for each file/folder found.
 **Test checkpoint:** Create `C:\Users\Default\Desktop\test.txt` -- icon appears on desktop after refresh.
 
 ## 4. Icon Interaction (Select, Drag, Rename)
+
+**Release:** 1
 
 **Design:** [`shell.md#desktop`](../../docs/design/shell.md#desktop), [`icons.md#system-icons`](../../docs/design/icons.md#system-icons)
 Click to select, drag to reposition, F2 or slow double-click to rename.
@@ -102,6 +108,8 @@ Click to select, drag to reposition, F2 or slow double-click to rename.
 **Test checkpoint:** Click icon -- highlights. Drag icon -- repositions. F2 -- rename inline. Delete -- icon removed.
 
 ## 5. Shortcut (.lnk) File Support
+
+**Release:** 1
 
 **Design:** [`shell.md#desktop`](../../docs/design/shell.md#desktop), [`icons.md#system-icons`](../../docs/design/icons.md#system-icons)
 Simple shortcut format: target path + optional icon override.
@@ -119,12 +127,22 @@ Simple shortcut format: target path + optional icon override.
 
 ## 6. File Type Icon Association
 
+**Release:** 1
+
 **Design:** [`shell.md#desktop`](../../docs/design/shell.md#desktop), [`icons.md#system-icons`](../../docs/design/icons.md#system-icons)
 Show correct icon based on file extension.
 
 **Files:** `src/kernel/icon_store.c`, `include/icon_store.h`
 
-- [ ] Icons by extension from the closed set in `docs/design/icons.md#system-icons`: `.exe` = `exe_default`, `.dll` = `dll_default`, `.txt`/`.md`/`.log`/`.cfg`/`.conf`/`.ini` = `text_file`, `.jpg`/`.png`/`.bmp` = `file_image`, `.zip` = `file_archive`
+- [ ] Icons by extension from the closed set in `docs/design/icons.md#system-icons`: `.exe` = `exe_default`, `.dll` = `dll_default`, `.txt`/`.md` = `text_file`, `.jpg`/`.png`/`.bmp` = `file_image`, `.zip` = `file_archive`
+- [ ] The twenty kinds of file that Impossible Icons drew each get their icon
+  - **Requested-by:** impossible/icons 1798290031785202-01fdc5; the pictures come with the [switch-over to the pinned art](../08-graphics-ui/TODO-01-graphics-asset-foundation.md#13-switch-over-to-the-pinned-art), until then these extensions keep `text_file` or `file_default`
+  - **Requested-by:** impossible/icons 1798377673262079-1a7720 (`file_csv`, a kind of its own; commit `5beea48`)
+  - Documents: `file_spreadsheet` .xlsx .ods .xls; `file_presentation` .pptx .odp .ppt; `file_database` .db .sqlite .mdb; `file_csv` .csv .tsv; `file_data` .json .xml .yaml .yml; `file_web` .html .htm; `file_ebook` .epub .mobi
+  - Media: `file_vector` .svg .eps; `file_3d` .stl .obj .gltf; `file_subtitle` .srt .vtt .ass; `file_playlist` .m3u .pls .xspf; `file_icon` .ico .icns; `file_cursor` .cur .ani
+  - System: `file_script` .sh .bat .ps1 .cmd; `file_settings` .ini .conf .cfg .toml; `file_log` .log; `file_certificate` .crt .cer .pem; `file_key` .key .ppk; `file_shortcut` .lnk .url; `file_torrent` .torrent
+  - Test: each extension gives its own icon, in capitals too, and none of them gives the default one; `.csv` and `.tsv` give `file_csv`, `.json` gives `file_data`
+  - `.toml` stays with `file_settings`: programs keep their settings in it, and one extension has one icon
 - [ ] Directories use `folder_closed`
 - [ ] Unknown extension: `file_default`; never invent an icon outside the set (a new type needs a new icon in `resources/icons/src/` first)
 - [ ] Extend the shipped `icon_for_extension(ext)` (`icon_store.c`, returns `system_icon_t`) rather than adding a second lookup
@@ -136,6 +154,8 @@ Show correct icon based on file extension.
 **Test checkpoint:** Desktop shows different icons for `.txt`, `.exe`, `.jpg` files.
 
 ## 7. Icon Right-Click Context Menu
+
+**Release:** 1
 
 **Design:** [`shell.md#context-menus`](../../docs/design/shell.md#context-menus)
 

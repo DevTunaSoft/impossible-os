@@ -70,14 +70,9 @@ static FILE_OBJECT *file_from_handle(HANDLE h)
     return file_from_handle_entry(h, (HANDLE_TABLE_ENTRY *)0);
 }
 
-/* Convert VFS seconds-since-boot to FILETIME (100-ns ticks since 1601).
- * Adds boot epoch offset: boot_epoch_filetime() returns the FILETIME of
- * system boot. If unavailable, returns a fixed 2026 epoch. */
-static FILETIME vfs_seconds_to_filetime(uint32_t secs)
+FILETIME nt_file_vfs_time(uint32_t secs)
 {
-    /* Approximate: use 2026-01-01 00:00:00 UTC as epoch fallback */
-    FILETIME base = 133800288000000000ULL;  /* 2026-01-01 in FILETIME */
-    return base + (uint64_t)secs * FILETIME_TICKS_PER_SECOND;
+    return filetime_from_unix_seconds_checked(secs);
 }
 
 /* A decoded native path as the VFS takes it: the \\??\\ prefix of the DOS
@@ -452,10 +447,10 @@ static NTSTATUS NtQueryInformationFile_handler(uint64_t a1, uint64_t a2, uint64_
         ps = nt_file_fill_stat(fo, &st);
         if (!NT_SUCCESS(ps))
             return ps;
-        bi.CreationTime = vfs_seconds_to_filetime(st.ctime);
-        bi.LastAccessTime = vfs_seconds_to_filetime(st.atime);
-        bi.LastWriteTime = vfs_seconds_to_filetime(st.mtime);
-        bi.ChangeTime = vfs_seconds_to_filetime(st.mtime);
+        bi.CreationTime = nt_file_vfs_time(st.ctime);
+        bi.LastAccessTime = nt_file_vfs_time(st.atime);
+        bi.LastWriteTime = nt_file_vfs_time(st.mtime);
+        bi.ChangeTime = nt_file_vfs_time(st.mtime);
         bi.FileAttributes = ((st.type & VFS_DIRECTORY) != 0)
             ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
         return nt_file_reply(iosb, info, &bi, sizeof(bi), sizeof(bi), STATUS_SUCCESS);
@@ -523,10 +518,10 @@ static NTSTATUS NtQueryInformationFile_handler(uint64_t a1, uint64_t a2, uint64_
         ps = nt_file_fill_stat(fo, &st);
         if (!NT_SUCCESS(ps))
             return ps;
-        noi.CreationTime = vfs_seconds_to_filetime(st.ctime);
-        noi.LastAccessTime = vfs_seconds_to_filetime(st.atime);
-        noi.LastWriteTime = vfs_seconds_to_filetime(st.mtime);
-        noi.ChangeTime = vfs_seconds_to_filetime(st.mtime);
+        noi.CreationTime = nt_file_vfs_time(st.ctime);
+        noi.LastAccessTime = nt_file_vfs_time(st.atime);
+        noi.LastWriteTime = nt_file_vfs_time(st.mtime);
+        noi.ChangeTime = nt_file_vfs_time(st.mtime);
         noi.AllocationSize = (st.size + 4095) & ~(uint64_t)4095;
         noi.EndOfFile = st.size;
         noi.FileAttributes = ((st.type & VFS_DIRECTORY) != 0)
@@ -540,30 +535,55 @@ static NTSTATUS NtQueryInformationFile_handler(uint64_t a1, uint64_t a2, uint64_
 
 /* ---- NtSetInformationFile ----------------------------------------------- */
 
-/* Apply FileBasicInformation. A zero time or attribute field means "leave this
- * alone" in the NT contract; each zero time reaches the filesystem as NULL, which is
- * how set_times spells that. */
+/* A time of FileBasicInformation as the filesystem's Unix seconds: 0 leaves the time alone, as
+ * do -1 and -2 (which on Windows stop and resume the handle's own updates of it), and a time the
+ * filesystem cannot hold (before 1970, or past 2106) is refused rather than wrapped. */
+static int nt_file_basic_time(FILETIME ft, filetime_t *out, const filetime_t **use)
+{
+    uint64_t secs;
+
+    *use = (const filetime_t *)0;
+    if (ft == 0 || ft == (FILETIME)-1 || ft == (FILETIME)-2)
+        return 0;
+    if (ft < FILETIME_EPOCH_OFFSET_100NS)
+        return -1;
+    secs = filetime_to_unix_seconds(ft);
+    if (secs == 0 || secs > 0xFFFFFFFFull)
+        return -1;
+    out->seconds = (uint32_t)secs;
+    *use = out;
+    return 0;
+}
+
+/* Apply FileBasicInformation. A zero time or attribute field means "leave this alone" in the NT
+ * contract; each such time reaches the filesystem as NULL, which is how set_times spells that.
+ * Every field is checked before any is applied, and the attributes, which a filesystem may refuse,
+ * go first: a refused request changes nothing. */
 NTSTATUS nt_file_apply_basic_info(struct vfs_node *node, const FILE_BASIC_INFORMATION *bi)
 {
-    int times = bi->CreationTime || bi->LastWriteTime || bi->LastAccessTime;
+    filetime_t ct, mt, at, xt;
+    const filetime_t *cp, *mp, *ap, *xp;
 
+    /* ChangeTime too is checked, though no filesystem here keeps one: a bad value refuses the
+     * whole request, and a good one alone changes nothing, as on FAT under Windows. */
+    if (nt_file_basic_time(bi->CreationTime, &ct, &cp) != 0 ||
+        nt_file_basic_time(bi->LastWriteTime, &mt, &mp) != 0 ||
+        nt_file_basic_time(bi->LastAccessTime, &at, &ap) != 0 ||
+        nt_file_basic_time(bi->ChangeTime, &xt, &xp) != 0)
+        return STATUS_INVALID_PARAMETER;
+    (void)xp;
+    if (!cp && !mp && !ap && !bi->FileAttributes)
+        return STATUS_SUCCESS;
     /* Neither is done when one of them cannot be. */
-    if ((times && (!node->ops || !node->ops->set_times)) ||
+    if (((cp || mp || ap) && (!node->ops || !node->ops->set_times)) ||
         (bi->FileAttributes && (!node->ops || !node->ops->set_attr)))
         return STATUS_NOT_SUPPORTED;
-    if (times) {
-        filetime_t ct, mt, at;
-
-        ct.seconds = (uint32_t)filetime_to_unix_seconds(bi->CreationTime);
-        mt.seconds = (uint32_t)filetime_to_unix_seconds(bi->LastWriteTime);
-        at.seconds = (uint32_t)filetime_to_unix_seconds(bi->LastAccessTime);
-        if (node->ops->set_times(node,
-                                 bi->CreationTime ? &ct : (filetime_t *)0,
-                                 bi->LastWriteTime ? &mt : (filetime_t *)0,
-                                 bi->LastAccessTime ? &at : (filetime_t *)0) != 0)
-            return STATUS_UNSUCCESSFUL;
-    }
+    if (node->ops->set_basic)       /* one change, all of it or none */
+        return node->ops->set_basic(node, cp, mp, ap, bi->FileAttributes) == 0 ? STATUS_SUCCESS
+                                                                                : STATUS_UNSUCCESSFUL;
     if (bi->FileAttributes && node->ops->set_attr(node, bi->FileAttributes) != 0)
+        return STATUS_UNSUCCESSFUL;
+    if ((cp || mp || ap) && node->ops->set_times(node, cp, mp, ap) != 0)
         return STATUS_UNSUCCESSFUL;
     return STATUS_SUCCESS;
 }
@@ -1211,10 +1231,10 @@ static NTSTATUS NtQueryAttributesFile_handler(uint64_t a1, uint64_t a2)
     {
         FILE_BASIC_INFORMATION kbi;
 
-        kbi.CreationTime = vfs_seconds_to_filetime(st.ctime);
-        kbi.LastAccessTime = vfs_seconds_to_filetime(st.atime);
-        kbi.LastWriteTime = vfs_seconds_to_filetime(st.mtime);
-        kbi.ChangeTime = vfs_seconds_to_filetime(st.mtime);
+        kbi.CreationTime = nt_file_vfs_time(st.ctime);
+        kbi.LastAccessTime = nt_file_vfs_time(st.atime);
+        kbi.LastWriteTime = nt_file_vfs_time(st.mtime);
+        kbi.ChangeTime = nt_file_vfs_time(st.mtime);
         kbi.FileAttributes = ((st.type & VFS_DIRECTORY) != 0)
             ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
         kbi._pad = 0;

@@ -25,6 +25,8 @@
 #include "kernel/sched/irql.h"
 #include "kernel/sched/irql_store.h"
 #include "kernel/sched/dpc.h"
+#include "kernel/boot_timing.h"
+#include "kernel/time/mono_clock.h"   /* a TSC the clock refuses */
 #include "kernel/sched/dpc_config.h" /* DPC_BUDGET_* (watchdog sweep test) */
 #include "kernel/sched/spinlock.h"   /* local_irq_save -- remote DPC IF check */
 #include "kernel/sched/ktimer.h"
@@ -1824,6 +1826,14 @@ static void ktimer_dpc_routine(struct _KDPC *dpc, void *ctx, void *a1, void *a2)
     (void)dpc; (void)ctx; (void)a1; (void)a2;
 }
 
+/* One scan, and how often it fired `t`: a timer of the system may be due at the same tick. */
+static uint32_t ktimer_expire_counting(kernel_timer_t *t)
+{
+    (void)ktimer_test_watch(t);
+    (void)ktimer_expire_current_cpu();
+    return ktimer_test_watch((kernel_timer_t *)0);
+}
+
 /* Test: KeInitializeTimer field defaults. */
 static void test_ktimer_init_fields(void)
 {
@@ -1870,18 +1880,20 @@ static void test_ktimer_set_cancel(void)
  * Drives expiry deterministically (due == now) instead of waiting for ticks. */
 static void test_ktimer_single_shot_fires(void)
 {
-    kernel_timer_t t;
+    kernel_timer_t t, other;
     KDPC dpc;
     KIRQL old;
     uint32_t fired, queued_after, active_after;
     void *arg1_after, *arg2_after;
 
+    KeInitializeTimer(&other);
     KeInitializeTimer(&t);
     KeInitializeDpc(&dpc, ktimer_dpc_routine, (void *)0);
 
     KeRaiseIrql(HIGH_LEVEL, &old);
+    KeSetTimerEx(&other, system_get_ticks(), 0, (KDPC *)0);   /* due in the same scan */
     KeSetTimerEx(&t, system_get_ticks(), 0, &dpc);   /* due now */
-    fired        = ktimer_expire_current_cpu();
+    fired        = ktimer_expire_counting(&t);
     queued_after = dpc.queued;
     active_after = t.active;
     arg1_after   = dpc.system_arg1;                   /* must be the timer */
@@ -1912,7 +1924,7 @@ static void test_ktimer_periodic_rearm(void)
     KeRaiseIrql(HIGH_LEVEL, &old);
     now          = system_get_ticks();
     KeSetTimerEx(&t, now, 5, &dpc);   /* due now, 5-tick period */
-    fired        = ktimer_expire_current_cpu();
+    fired        = ktimer_expire_counting(&t);
     active_after = t.active;
     due_after    = t.due_time_ticks;
     KeRemoveQueueDpc(&dpc);
@@ -1935,7 +1947,7 @@ static void test_ktimer_null_dpc_fires(void)
 
     KeRaiseIrql(HIGH_LEVEL, &old);
     KeSetTimerEx(&t, system_get_ticks(), 0, (KDPC *)0);  /* due now, no DPC */
-    fired        = ktimer_expire_current_cpu();
+    fired        = ktimer_expire_counting(&t);
     active_after = t.active;
     KeLowerIrql(old);
 
@@ -1957,7 +1969,7 @@ static void test_ktimer_future_no_fire(void)
 
     KeRaiseIrql(HIGH_LEVEL, &old);
     KeSetTimerEx(&t, system_get_ticks() + 1000000ull, 0, &dpc);  /* far future */
-    fired        = ktimer_expire_current_cpu();
+    fired        = ktimer_expire_counting(&t);
     queued_after = dpc.queued;
     active_after = t.active;
     KeCancelTimer(&t);                                /* clean up */
@@ -1985,7 +1997,7 @@ static void test_ktimer_rearm_replaces_dpc(void)
     KeRaiseIrql(HIGH_LEVEL, &old);
     KeSetTimerEx(&t, system_get_ticks() + 1000000ull, 0, &dpc_a);  /* future, DPC A */
     KeSetTimerEx(&t, system_get_ticks(), 0, &dpc_b);               /* re-arm due-now, DPC B */
-    fired        = ktimer_expire_current_cpu();
+    fired        = ktimer_expire_counting(&t);
     a_queued     = dpc_a.queued;
     b_queued     = dpc_b.queued;
     active_after = t.active;
@@ -2017,7 +2029,7 @@ static void test_ktimer_overdue_periodic_bounded(void)
     /* Far overdue with period 1: the old do/while would spin `now` times under
      * the lock; the O(1) re-arm advances once to now+1. */
     KeSetTimerEx(&t, (now > 100000ull) ? (now - 100000ull) : 0, 1, &dpc);
-    fired        = ktimer_expire_current_cpu();
+    fired        = ktimer_expire_counting(&t);
     active_after = t.active;
     due_after    = t.due_time_ticks;
     KeRemoveQueueDpc(&dpc);
@@ -2045,7 +2057,7 @@ static void test_ktimer_dpc_target_normalized(void)
 
     KeRaiseIrql(HIGH_LEVEL, &old);
     KeSetTimerEx(&t, system_get_ticks(), 0, &dpc);   /* due now */
-    fired            = ktimer_expire_current_cpu();
+    fired            = ktimer_expire_counting(&t);
     queued_cpu_after = dpc.queued_cpu;
     target_after     = dpc.cpu_target;               /* must be UNMUTATED */
     KeRemoveQueueDpc(&dpc);
@@ -2542,6 +2554,24 @@ static void test_apc_kernel_depth(void)
     fake.state = THREAD_DEAD;
     apc_rundown_thread(&fake);
     TEST_ASSERT_EQ((uint64_t)fake.apc_state.kernel_apc_depth, 0u, "depth 0 after rundown");
+}
+
+/* The clock may refuse the TSC long after dpc_init(): the 100 us limit goes with it. */
+static void test_dpc_watchdog_limit_follows_clock(void)
+{
+    int had = mono_clock_source_stopped(MONO_SRC_TSC);
+    uint64_t hz, with, without, untimed;
+
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 0);
+    hz = boot_timing_tsc_freq();
+    with = dpc_watchdog_threshold(1);
+    untimed = dpc_watchdog_threshold(0);
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, 1);
+    without = dpc_watchdog_threshold(1);
+    mono_clock_test_mark_stopped(MONO_SRC_TSC, had);
+    TEST_ASSERT_EQ(with, hz / 1000000u * DPC_WATCHDOG_SINGLE_DPC_US, "a DPC is timed at the TSC's rate");
+    TEST_ASSERT_EQ(untimed, 0u, "a CPU without RDTSCP times none");
+    TEST_ASSERT_EQ(without, 0u, "a refused TSC times none");
 }
 
 /* Test: DPC watchdog strict-mode toggle (default off). */
@@ -5144,6 +5174,21 @@ struct simd_preempt_ctx {
     volatile uint32_t *workers_done;
 };
 
+/* The time a thread waited, of which one look counts 10 ms at most. A busy host
+ * stops the CPU for longer than these waits last: the clock counts that, but no
+ * tick came that could have run the other thread (1 of 12 suites at load 20,
+ * 2026-12-27). It needs no tick, so it ends when the timer has stopped too. */
+struct simd_wait { uint64_t last, waited; };
+
+static int simd_wait_over(struct simd_wait *w, uint64_t now, uint32_t ms)
+{
+    uint64_t d = now - w->last;
+
+    w->waited += d < 10000000u ? d : 10000000u;
+    w->last = now;
+    return w->waited >= (uint64_t)ms * 1000000u;
+}
+
 static void test_simd_preempt_worker(void *arg)
 {
     struct simd_preempt_ctx *ctx = (struct simd_preempt_ctx *)arg;
@@ -5151,7 +5196,8 @@ static void test_simd_preempt_worker(void *arg)
     uint8_t got_xmm[256]  __attribute__((aligned(32)));
     uint8_t want_ymm[512] __attribute__((aligned(32)));
     uint8_t got_ymm[512]  __attribute__((aligned(32)));
-    uint64_t start_tick, deadline_ns;
+    uint64_t start_tick;
+    struct simd_wait wait;
     uint32_t i;
 
     for (i = 0; i < 256u; i++)
@@ -5171,14 +5217,14 @@ static void test_simd_preempt_worker(void *arg)
         test_fpu_load_xmm16(want_xmm);
 
     __atomic_fetch_add(ctx->both_ready, 1u, __ATOMIC_ACQ_REL);
-    /* Wait until both siblings are loaded: bounded by BOTH a 500 ms monotonic
+    /* Wait until both siblings are loaded: bounded by BOTH a 500 ms
      * deadline AND an interrupt-independent spin cap so a stalled timer cannot
      * hang the boot test runner. */
-    deadline_ns = uptime_ns() + 500000000ULL;
+    wait = (struct simd_wait){ uptime_ns(), 0 };
     {
         uint32_t bspins = 0;
         while (__atomic_load_n(ctx->both_ready, __ATOMIC_ACQUIRE) < 2u) {
-            if (uptime_ns() >= deadline_ns || ++bspins >= 16000000u) {
+            if (simd_wait_over(&wait, uptime_ns(), 500u) || ++bspins >= 16000000u) {
                 ctx->timed_out = 1u;
                 __atomic_fetch_add(ctx->workers_done, 1u, __ATOMIC_ACQ_REL);
                 thread_exit(0);
@@ -5192,7 +5238,7 @@ static void test_simd_preempt_worker(void *arg)
      * and record involuntary alternations between A and B. Both a monotonic
      * deadline and an interrupt-independent spin cap prevent hangs if ticks stall. */
     start_tick = system_get_ticks();
-    deadline_ns = uptime_ns() + 1000000000ULL;
+    wait = (struct simd_wait){ uptime_ns(), 0 };
     {
         uint32_t mspins = 0;
         uint64_t last_tick = start_tick;
@@ -5234,7 +5280,7 @@ static void test_simd_preempt_worker(void *arg)
                 ctx->ticks_seen = (uint32_t)(now_ticks - start_tick);
                 break;
             }
-            if (uptime_ns() >= deadline_ns || ++mspins >= 16000000u) {
+            if (simd_wait_over(&wait, uptime_ns(), 1000u) || ++mspins >= 16000000u) {
                 ctx->ticks_seen = (uint32_t)(now_ticks - start_tick);
                 ctx->timed_out = 1u;
                 break;
@@ -5257,7 +5303,10 @@ static void test_sched_per_thread_simd_isolation_preempt(void)
     struct simd_preempt_ctx a, b;
     int use_avx = (cpu_has(CPU_FEATURE_AVX) && (g_cpu.xcr0_active & 0x6ULL) == 0x6ULL) ? 1 : 0;
     int tid_a, tid_b;
-    uint64_t wait_deadline;
+    struct simd_wait wait = { 0, 0 };
+
+    TEST_ASSERT(!simd_wait_over(&wait, 5000000000u, 500u), "a host pause of 5 s ends no wait of 500 ms");
+    TEST_ASSERT(simd_wait_over(&(struct simd_wait){ 0, 495000000u }, 5000000u, 500u), "500 ms without a tick do");
 
     memset(&a, 0, sizeof(a));
     memset(&b, 0, sizeof(b));
@@ -5279,9 +5328,9 @@ static void test_sched_per_thread_simd_isolation_preempt(void)
 
     if (tid_a > 0 && tid_b > 0) {
         uint32_t rspins = 0;
-        wait_deadline = uptime_ns() + 2000000000ULL;
+        wait = (struct simd_wait){ uptime_ns(), 0 };
         while (__atomic_load_n(&workers_done, __ATOMIC_ACQUIRE) < 2u &&
-               uptime_ns() < wait_deadline && ++rspins < 32000000u)
+               !simd_wait_over(&wait, uptime_ns(), 2000u) && ++rspins < 32000000u)
             __asm__ volatile ("pause");
     }
     scheduler_disable();
@@ -6272,6 +6321,8 @@ void test_register_sched(void)
                             test_irql_monotonic_violation_counted, TEST_CAT_SCHED);
     test_suite_register_cat("Sched: kernel_apc_depth tracks insert/remove/rundown",
                             test_apc_kernel_depth, TEST_CAT_SCHED);
+    test_suite_register_cat("Sched: DPC watchdog limit follows the clock",
+                            test_dpc_watchdog_limit_follows_clock, TEST_CAT_SCHED);
     test_suite_register_cat("Sched: DPC watchdog strict-mode toggle",
                             test_dpc_watchdog_strict_toggle, TEST_CAT_SCHED);
     test_suite_register_cat("dpc remote target: AP leaves the BSP thread's APC",

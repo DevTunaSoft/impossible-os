@@ -58,6 +58,8 @@ title: "TODO-01 -- Audio System & Media Player"
 
 ## 1. Audio Abstraction Layer
 
+**Release:** 1
+
 `struct audio_device` (name, sample_rate, channels, bits_per_sample, play_fn/stop_fn/volume_fn). `audio_init()` detects and registers sound hardware. `audio_play/stop/set_volume/get_volume/is_playing()`. Volume persisted in Registry. `SYS_AUDIO_PLAY`, `SYS_AUDIO_VOLUME`.
 
 **Files:** `src/kernel/audio.c` (new), `include/audio.h` (new)
@@ -77,6 +79,8 @@ title: "TODO-01 -- Audio System & Media Player"
 
 ## 2. Audio Mixer
 
+**Release:** 1
+
 8 simultaneous streams. `struct audio_stream` (PMM PCM buffer, sample count, position, per-stream volume, loop flag). Mixer thread sums active streams into INT32 accumulator, normalizes, clamps to INT16, applies master volume, feeds DMA ring buffer. `audio_mixer_stream_add()/stream_stop()`. Mute outputs silence without stopping mixer.
 
 **Files:** `src/kernel/audio_mixer.c` (new), `include/audio_mixer.h` (new)
@@ -92,11 +96,16 @@ title: "TODO-01 -- Audio System & Media Player"
 - [ ] Per-stream `loop` flag support; `STREAM_DONE` state set on completion
 - [ ] `g_mute` path: zero-fill DMA buffer; do NOT pause stream position advance
 - [ ] Spinlock guard on `g_streams[]` table; atomic `g_is_playing` set when any stream active
-- [ ] `audio_mixer_stream_add(pcm, samples, vol_0_255)` → handle (0–7); -1 on full
+- [ ] `audio_mixer_stream_add(clip, vol_0_255)` → handle (0 to 7); -1 on full
+- [ ] Each stream is converted from its clip's rate and channels to the device's as it is mixed: rate by the resampler, mono to both sides, stereo to mono by the mean
+  - Test: a 22.05 kHz mono clip on a 48 kHz stereo device and a 48 kHz stereo clip on a 22.05 kHz mono one keep their length within one sample and their pitch
+  - Asked for by the system sounds, whose files are 22.05 kHz mono (`09-desktop-shell/TODO-02-file-associations-resources.md` §7)
 - [ ] `audio_mixer_stream_stop(handle)` → mark `STREAM_FREE`
 - [ ] Commit: `"kernel: audio mixer -- 8-stream INT32 mix, DMA ring, mute, per-stream volume"`
 
 ## 3. WAV Decoder
+
+**Release:** 1
 
 **Moved:** impossible-sdk
 
@@ -107,6 +116,8 @@ Built in Impossible SDK, where the items of this section are kept in `docs/os-ro
 
 ## 4. MP3 Decoder
 
+**Release:** 1
+
 **Moved:** impossible-sdk
 
 Built in Impossible SDK, where the items of this section are kept in `docs/os-roadmap`. The section keeps its place here and stays open until `11-apps/TODO-15` §2 has brought it and it is shown to work.
@@ -115,6 +126,8 @@ Built in Impossible SDK, where the items of this section are kept in `docs/os-ro
 - [ ] Commit: `"imports: impossible-sdk brings MP3 Decoder"`
 
 ## 5. OGG Vorbis Decoder
+
+**Release:** 1
 
 **Moved:** impossible-sdk
 
@@ -125,6 +138,8 @@ Built in Impossible SDK, where the items of this section are kept in `docs/os-ro
 
 ## 6. FLAC Decoder (Stretch)
 
+**Release:** 1
+
 **Moved:** impossible-sdk
 
 Built in Impossible SDK, where the items of this section are kept in `docs/os-roadmap`. The section keeps its place here and stays open until `11-apps/TODO-15` §2 has brought it and it is shown to work.
@@ -133,6 +148,8 @@ Built in Impossible SDK, where the items of this section are kept in `docs/os-ro
 - [ ] Commit: `"imports: impossible-sdk brings FLAC Decoder (Stretch)"`
 
 ## 7. Unified Audio Loader
+
+**Release:** 1
 
 `audio_load(path)` detects format by extension (`.wav`/`.mp3`/`.ogg`/`.flac`) → dispatches to decoder → returns `audio_clip *`. Single entry point for all callers: media player, system sounds, any app via `SYS_AUDIO_PLAY`.
 
@@ -151,6 +168,8 @@ Built in Impossible SDK, where the items of this section are kept in `docs/os-ro
 
 ## 8. Media Player App
 
+**Release:** later
+
 **Design:** [`shell.md#window-chrome`](../../docs/design/shell.md#window-chrome), [`controls.md#which-rules-apply-to-every-control`](../../docs/design/controls.md#which-rules-apply-to-every-control)
 
 **Moved:** music
@@ -164,6 +183,8 @@ What is this OS's own work stays here:
 - [ ] Commit: `"imports: music brings Media Player App"`
 
 ## 9. Volume Control Popup
+
+**Release:** 1
 
 **Design:** [`shell.md#volume-and-brightness-overlay`](../../docs/design/shell.md#volume-and-brightness-overlay)
 
@@ -183,6 +204,8 @@ Volume has no popup of its own: the volume slider and mute live in the quick set
 
 ## 10. `mmsys.cpl` -- Sound Settings Applet
 
+**Release:** 1
+
 **Design:** [`shell.md#settings-and-control-panel-frame`](../../docs/design/shell.md#settings-and-control-panel-frame), [`controls.md#cards-and-settings-rows`](../../docs/design/controls.md#cards-and-settings-rows)
 
 Control Panel Sound applet: master volume slider + mute + output device selector + system sounds enable/disable + test sound button. Extends `09-desktop-shell/TODO-11 §3`.
@@ -195,8 +218,9 @@ Control Panel Sound applet: master volume slider + mute + output device selector
 - [ ] `src/apps/control/applets/mmsys.c` implementing `CPlApplet()` messages `CPL_INIT/INQUIRE/DBLCLK/STOP`
 - [ ] Settings rows: device combo box, volume slider, mute toggle switch (controls per `docs/design/controls.md`)
 - [ ] `audio_get_device_list(names, max)` stub in `audio.c` -- returns registered device name(s)
-- [ ] System sounds toggle switch → `HKLM\SYSTEM\Sound\SystemSoundsEnabled`
-- [ ] "Test sound" button → `audio_play_file("C:\\Impossible\\Media\\test.wav")`
+- [ ] System sounds toggle switch → `HKLM\SYSTEM\Sound\SystemSounds` (the one name of this setting; `09-desktop-shell/TODO-02-file-associations-resources.md` §7 reads it)
+- [ ] Sound set picker: every set of the installed `manifest.json` by its title, with a play button for each of its sounds → `HKLM\SYSTEM\Sound\SoundSet`; a choice made here survives a new default
+- [ ] "Test sound" button → `system_sound_play(SOUND_NOTIFY)`, so it is heard in the chosen set
 - [ ] Sample rate read-only row from `g_audio_dev.sample_rate`
 - [ ] Slider drag → immediate `audio_set_volume()`; the quick settings slider reflects it next time it opens
 - [ ] Changes apply immediately and persist to the Registry (no Apply/Cancel)

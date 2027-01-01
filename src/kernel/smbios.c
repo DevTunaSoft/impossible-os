@@ -620,17 +620,19 @@ static void smbios_dump_top3(const struct smbios_type_profile *prof,
             top_ticks[2] = v;             top_idx[2] = t;
         }
     }
+    uint32_t ms;
+    (void)boot_ms_between(0, total_ticks, &ms);
     klog(LOG_INFO, "SMBIOS",
-         "profile: total %u ms across all parsed structures",
-         (uint64_t)boot_timing_tsc_delta_ms(total_ticks));
+         "profile: total %u ms across all parsed structures", (uint64_t)ms);
     for (int i = 0; i < 3; i++) {
         if (top_idx[i] == 0xFFFFFFFFu) break;
+        (void)boot_ms_between(0, top_ticks[i], &ms);
         klog(LOG_INFO, "SMBIOS",
              "profile: top%d type=%u count=%u total=%u ms",
              ((uint64_t)i + 1),
              (uint64_t)top_idx[i],
              (uint64_t)prof[top_idx[i]].count,
-             (uint64_t)boot_timing_tsc_delta_ms(top_ticks[i]));
+             (uint64_t)ms);
     }
 }
 
@@ -758,7 +760,8 @@ static int walk_structures(uint64_t table_phys, const uint8_t *view,
         case 19: parse_type19(hdr); break;
         default: break;
         }
-        uint64_t dt = smbios_rdtsc() - t0;
+        uint64_t t1 = smbios_rdtsc();
+        uint64_t dt = t1 > t0 ? t1 - t0 : 0;
         if (hdr->type < TYPE_BUCKET_COUNT) {
             prof[hdr->type].total_ticks += dt;
             prof[hdr->type].count++;
@@ -856,8 +859,8 @@ int smbios_init(void)
         table_seen = 1;
         /* The entry point is a firmware-named address from the handoff: it is
          * read only once the memory map places it in firmware memory, and
-         * only through a kernel view of it (firmware may put it anywhere). A stale or bogus pointer falls through to 2.x
-         * instead of faulting. */
+         * only through a kernel view of it (firmware may put it anywhere). A
+         * stale or bogus pointer falls through to 2.x instead of faulting. */
         const struct smbios3_entry *ep =
             firmware_table_mmap_contains(ep_addr, sizeof(struct smbios3_entry))
             ? firmware_phys_view(ep_addr, sizeof(struct smbios3_entry)) : (const void *)0;
@@ -1001,12 +1004,13 @@ int smbios_init(void)
          s_info.bios_date[0] ? s_info.bios_date : "Unknown");
 
     if (s_info.cpu_max_speed_mhz > 0) {
+        /* klog reads every number as 64 bits (klog.h). */
         klog(LOG_INFO, "SMBIOS", "CPU: %s, %u cores / %u threads, %u MHz",
              s_info.cpu_manufacturer[0] ?
                  s_info.cpu_manufacturer : "Unknown",
-             (uint32_t)s_info.cpu_core_count,
-             (uint32_t)s_info.cpu_thread_count,
-             (uint32_t)s_info.cpu_max_speed_mhz);
+             (uint64_t)s_info.cpu_core_count,
+             (uint64_t)s_info.cpu_thread_count,
+             (uint64_t)s_info.cpu_max_speed_mhz);
     }
 
     if (s_info.ram_total_mb > 0) {
@@ -1014,14 +1018,14 @@ int smbios_init(void)
             klog(LOG_INFO, "SMBIOS", "RAM: %u GB %s @ %u MHz (%u DIMMs)",
                  s_info.ram_total_mb / 1024,
                  mem_type_name(s_info.ram_type),
-                 (uint32_t)s_info.ram_speed_mhz,
-                 (uint32_t)s_info.ram_dimm_count);
+                 (uint64_t)s_info.ram_speed_mhz,
+                 (uint64_t)s_info.ram_dimm_count);
         } else {
             klog(LOG_INFO, "SMBIOS", "RAM: %u MB %s @ %u MHz (%u DIMMs)",
                  s_info.ram_total_mb,
                  mem_type_name(s_info.ram_type),
-                 (uint32_t)s_info.ram_speed_mhz,
-                 (uint32_t)s_info.ram_dimm_count);
+                 (uint64_t)s_info.ram_speed_mhz,
+                 (uint64_t)s_info.ram_dimm_count);
         }
     }
 
