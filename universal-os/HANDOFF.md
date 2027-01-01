@@ -61,6 +61,6 @@ A section called planned, stubbed, or researched must not be described as implem
 
 ## First engineering phase
 
-The first phase is evidence gathering, not a broad rewrite. Establish the repository baseline, measure memory, map the current loader and syscall boundaries, and inventory architecture and driver coupling. Then compare continuing with the existing kernel, refactoring selected foundations, or replacing the core while reusing audited components. The project queue defines the exact deliverables and acceptance checks.
+The first phase is evidence gathering, not a broad rewrite. Establish the repository/build baseline, measure memory, map the current loader and syscall boundaries, inventory architecture and driver coupling, define initial hardware/test tiers, map the current build and evidence workflow, and record security plus update/recovery requirements. These discovery tasks are independent and can run concurrently. Then compare continuing with the existing kernel, refactoring selected foundations, or replacing the core while reusing audited components. The project queue defines the exact deliverables and acceptance checks.
 
 The target first-release date is January 2028. Treat it as a planning target, not a reason to weaken security, compatibility evidence, or memory requirements. Re-estimate it after the architecture decision and first measured vertical slice.
