@@ -15,6 +15,8 @@ Status values: **READY** can start now; **IN PROGRESS** is active; **QUEUED** ha
 
 ## Active queue
 
+This queue has two horizons. The **discovery and architecture gate** below is the actionable near-term work. The **long-range work map** later in this file captures the full product lifecycle without pretending architecture-dependent implementation tickets are ready. This is a thorough project map, not a claim that every future engineering ticket is already decomposed; those tickets must be split and accepted before their phase starts.
+
 | ID | Task | Status | Depends on | Scope |
 | --- | --- | --- | --- | --- |
 | UOS-001 | Verify fork baseline and build reproducibility | READY | — | Read-only baseline report; no product code changes |
@@ -26,7 +28,7 @@ Status values: **READY** can start now; **IN PROGRESS** is active; **QUEUED** ha
 | UOS-007 | Record the first architecture decision | QUEUED | 006 | Short decision record with rationale and reversal cost |
 | UOS-008 | Specify one vertical-slice implementation | QUEUED | 007 | A small buildable milestone and acceptance checks |
 
-Tasks UOS-001 through UOS-005 are intentionally independent and can proceed in parallel. UOS-006 is the first task that must wait for their evidence. If any evidence source is unavailable, record the gap and continue the other tasks.
+Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally independent and can proceed in parallel. UOS-006 is the first task that needs their combined evidence. If any evidence source is unavailable, record the gap and continue the other tasks.
 
 ## Task cards
 
@@ -70,6 +72,38 @@ Tasks UOS-001 through UOS-005 are intentionally independent and can proceed in p
 
 **Acceptance:** Each target identifies format/runtime/API expectations, a candidate app or fixture, a testable first behavior, and unresolved prerequisites. Mark every target as proposed, not implemented.
 
+### UOS-009 — Define initial hardware and test tiers
+
+**Goal:** State which device classes the first architecture should account for, without promising support the project cannot prove.
+
+**Work:** Propose a minimum development/emulator tier and a first real-hardware tier. Record CPU architecture/features, RAM range, firmware, storage, display/GPU expectations, networking, and available test equipment. Separate must-support from later targets and identify gaps in access.
+
+**Acceptance:** A short profile table with rationale, evidence or explicit assumptions, and measurable boot/use criteria. Do not choose a final RAM floor without project-owner review of the proposed tradeoff.
+
+### UOS-010 — Map current build, CI, and evidence workflow
+
+**Goal:** Make the project’s existing development workflow clear to Hermes and prevent duplicate or conflicting task systems.
+
+**Work:** Inspect repository instructions, build/test entrypoints, CI workflows, branch/commit conventions, generated-artifact rules, and existing roadmap/task tooling. Determine how Hermes can record logs and push commits from the designated computer.
+
+**Acceptance:** Source-linked workflow notes naming verified commands and automation, known gaps, and the canonical task/evidence locations. No workflow changes in this task.
+
+### UOS-011 — Define security goals and threat boundaries
+
+**Goal:** Capture security constraints that the architecture and app compatibility layers must satisfy.
+
+**Work:** Identify assets, trust boundaries, attacker capabilities, kernel/user boundary, app isolation, permissions/capabilities, filesystem/network access, update integrity, secrets, and expected failure containment. Record relevant existing protections and open questions.
+
+**Acceptance:** A concise threat model with scoped in/out-of-scope threats, required properties, evidence, and unresolved owner decisions. Do not design or implement a security subsystem in this task.
+
+### UOS-012 — Define data, update, and recovery requirements
+
+**Goal:** Clarify how the system should preserve user data and recover from failed updates or boot.
+
+**Work:** Capture requirements for immutable/selectively immutable system areas, mutable user/app/config data, transactional updates, rollback, recovery media or environment, encryption considerations, and disk-space expectations. List failure scenarios.
+
+**Acceptance:** A requirements table with data classes, update behavior, recovery behavior, assumptions, and measurable acceptance questions. Do not select a storage or update technology in this task.
+
 ### UOS-006 — Score reuse, refactor, and replacement options
 
 **Goal:** Decide which current components are suitable foundations for Universal OS.
@@ -93,6 +127,67 @@ Tasks UOS-001 through UOS-005 are intentionally independent and can proceed in p
 **Work:** Specify one narrow user-visible capability, affected components, required tools, test and emulator plan, memory budget measurement method, and rollback path.
 
 **Acceptance:** One bounded implementation task with explicit inputs, outputs, tests, and pass/fail criteria. Split it into code tasks before implementation if it spans independent components.
+
+## Long-range work map
+
+This section describes the work Universal OS will need beyond the current discovery phase. These are **provisional workstreams**, not tickets for Hermes to start prematurely. After UOS-007, turn the selected path into small tasks with explicit dependencies, files, tests, and acceptance evidence. Unselected architecture paths should be marked SUPERSEDED with a reason.
+
+### Phase A — Architecture and foundation
+
+- Resolve boot/firmware boundary, kernel and user-space split, architecture portability boundary, memory map, process/thread model, IPC, filesystem/VFS, device model, and ABI dispatch.
+- Decide what is native, shared, or compatibility-specific. Define how architecture and app ABI identity flow from loader through process creation and syscall/runtime dispatch.
+- Prove one bootable vertical slice in an emulator, then on the first supported hardware tier.
+- Acceptance gate: repeatable build and boot, documented architecture decision, security boundaries, measured idle and process memory, recovery path for the slice, and no compatibility claims beyond tested behavior.
+
+### Phase B — Core OS services
+
+- Build only the services required by the vertical slice: process isolation, virtual memory, scheduling, handles/IPC, filesystem, timers, logging, networking, and device discovery.
+- Keep each subsystem separately testable; define ownership, error handling, resource limits, and failure behavior.
+- Add driver interfaces and a CPU graphics fallback before depending on accelerated GPU paths.
+- Acceptance gate: automated unit/integration tests, fault-injection cases for critical paths, boot and idle memory measurements, and a real-hardware support report.
+
+### Phase C — Application ABI tracks
+
+Keep each compatibility track independently testable and share common kernel services only when semantics match.
+
+- **Windows:** PE loading, process/runtime expectations, Win32/NT API surface, libraries, graphics/input, filesystem/registry behavior, installation and application lifecycle.
+- **Linux:** ELF ABI identification, syscall coverage, signal/thread behavior, virtual memory, filesystems, dynamic linking, libraries, graphics/audio/network integration, and packaging.
+- **Android:** APK packaging, ART execution, Bionic, Binder, permissions, app lifecycle, graphics/input/audio, storage, and native libraries, with no required Android guest.
+- For each track, maintain a versioned compatibility matrix with named apps/fixtures and exact exercised behaviors. Prioritize one narrow vertical slice per track before broadening.
+- Acceptance gate: launch and behavior tests in a clean environment; ABI-specific conformance tests; isolation/security tests; memory and startup measurements; explicit known limits.
+
+### Phase D — Hardware, drivers, and graphics
+
+- Establish device support tiers; improve CPU, firmware, storage, networking, audio, input, display, GPU, and power-management support against actual hardware.
+- Decide which upstream drivers or specifications are legally and technically reusable. Keep fallback paths and avoid tying the OS to one vendor.
+- Acceptance gate: device matrix with exact models/firmware, automated emulator coverage where possible, real-hardware tests, recovery evidence, and measured performance.
+
+### Phase E — User experience and developer workflow
+
+- Build the shell, settings, file manager, terminal, app installation/discovery, permissions UI, diagnostics, and developer SDK/tooling only as the OS foundations and chosen app tracks permit.
+- Keep user-facing behavior consistent across ABI tracks while exposing compatibility limits clearly.
+- Acceptance gate: task-based usability checks, accessibility and input coverage, install/update/uninstall tests, reproducible SDK samples, and idle resource measurements.
+
+### Phase F — Security, updates, and operations
+
+- Implement the threat-model controls, least privilege, process isolation, secure boot/update decisions where supported, signed/verified updates, rollback, backup/recovery, diagnostics, and security response process.
+- Define dependency inventory, vulnerability handling, source/provenance notices, and release artifact verification.
+- Acceptance gate: security review, adversarial/fault-injection tests, update interruption and rollback tests, recovery drills, and no unresolved release-blocking findings.
+
+### Phase G — Performance, compatibility, and release
+
+- Set supported hardware and resource budgets from measured baselines. Track boot, idle RAM/CPU, process overhead, app startup, sustained workload, storage, and GPU behavior.
+- Run regression and compatibility suites continuously; test upgrades from supported prior builds and clean installs.
+- Prepare documentation, installer, release engineering, support policy, known-issues list, and rollback plan.
+- Acceptance gate: all first-release app targets are precisely scoped and pass their published checks; supported device matrix is reproducible; security, recovery, and resource targets pass; release artifacts are signed/verified as designed.
+
+## Required gates between phases
+
+1. **Discovery gate:** UOS-001–005 and UOS-009–012 have evidence or explicit unknowns; UOS-006 compares options.
+2. **Architecture gate:** UOS-007 records a chosen direction and owner decision. No major rewrite begins before this gate.
+3. **Vertical-slice gate:** UOS-008 specifies a bounded slice; implementation tasks are split and testable.
+4. **Expansion gate:** each new subsystem or ABI track has a named use case, dependency map, test fixture, memory impact measurement, and rollback/failure behavior.
+5. **Release gate:** compatibility, hardware, security, updates/recovery, resource use, and documentation all meet published acceptance criteria.
 
 ## Execution and handoff rules
 
@@ -125,5 +220,5 @@ Tasks UOS-001 through UOS-005 are intentionally independent and can proceed in p
 ### 2027-01-01 — Planning setup
 
 - Existing code observations and project constraints are in [HANDOFF.md](HANDOFF.md).
-- Current actionable work: UOS-001 through UOS-005, all independent and READY.
+- Current actionable work: UOS-001 through UOS-005 and UOS-009 through UOS-012, all independent and READY.
 - No Universal OS kernel implementation is claimed by this queue.
