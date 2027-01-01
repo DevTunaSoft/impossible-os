@@ -9,7 +9,7 @@
 
 Tasks are deliberately small and independently completable. A task may list dependencies only when its output is genuinely needed to begin. Do not batch unrelated tasks into one commit. When a task has a dependency, Hermes should work on any other READY task and must not idle waiting.
 
-Each task must have one outcome, a bounded set of files or evidence, concrete acceptance checks, and a handoff note. If a task grows beyond one focused change or one reviewable evidence package, split it before implementation. Keep code and evidence commits small and coherent.
+Each task must have one outcome, a bounded set of files or evidence, concrete acceptance checks, and a handoff note. If a task grows beyond one focused change or one reviewable evidence package, split it before implementation. Keep code and evidence commits small and coherent. Assign one worker to each task ID. Parallel tasks must use separate branches/worktrees and output paths; serialize updates to this queue and rebase before pushing to avoid overwriting another task's status.
 
 Status values: **READY** can start now; **IN PROGRESS** is active; **QUEUED** has unmet dependencies; **BLOCKED** needs a named external fact or owner decision; **DONE** meets acceptance criteria with evidence; **SUPERSEDED** was replaced by a recorded task.
 
@@ -20,7 +20,7 @@ This queue has two horizons. The **discovery and architecture gate** below is th
 | ID | Task | Status | Depends on | Scope |
 | --- | --- | --- | --- | --- |
 | UOS-001 | Verify fork baseline and build reproducibility | READY | — | Read-only baseline report; no product code changes |
-| UOS-002 | Measure current memory footprint | READY | — | One reproducible baseline report; independent of 001 |
+| UOS-002 | Inventory static memory costs | READY | — | Source/build-artifact accounting; independent of 001 |
 | UOS-003 | Map executable and ABI boundaries | READY | — | Loader/process/syscall inventory; independent of 001/002 |
 | UOS-004 | Inventory architecture and hardware coupling | READY | — | CPU/driver/GPU portability inventory; independent |
 | UOS-005 | Define compatibility targets and test fixtures | READY | — | App classes and concrete test candidates; independent research |
@@ -32,7 +32,7 @@ This queue has two horizons. The **discovery and architecture gate** below is th
 | UOS-007 | Record the first architecture decision | QUEUED | UOS-006 | Short decision record with rationale and reversal cost |
 | UOS-008 | Specify one vertical-slice implementation | QUEUED | UOS-007 | A small buildable milestone and acceptance checks |
 
-Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally independent and can proceed in parallel. UOS-006 is the first task that needs their combined evidence. If any evidence source is unavailable, record the gap and continue the other tasks.
+Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally independent and can proceed in parallel. UOS-013 waits only for the baseline build and static accounting; it can run alongside the other research tasks. UOS-006 is the first task that needs the complete evidence set. If any evidence source is unavailable, record the gap and continue the other tasks.
 
 ## Task cards
 
@@ -96,11 +96,11 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Goal:** Capture security constraints that the architecture and app compatibility layers must satisfy.
 
-**Work:** Identify assets, trust boundaries, attacker capabilities, kernel/user boundary, app isolation, permissions/capabilities, filesystem/network access, update integrity, secrets, and expected failure containment. Record relevant existing protections and open questions.
+**Work:** Identify assets, trust boundaries, attacker capabilities, kernel/user boundary, app isolation, permissions/capabilities, filesystem/network access, update authenticity/integrity, secrets, and expected failure containment. Keep user-data retention and update interruption/recovery scenarios in UOS-012. Record relevant existing protections and open questions.
 
 **Acceptance:** A concise threat model with scoped in/out-of-scope threats, required properties, evidence, and unresolved owner decisions. Do not design or implement a security subsystem in this task.
 
-### UOS-012 — Define data, update, and recovery requirements
+### UOS-013 — Measure boot-idle and process memory\n\n**Goal:** Measure the runtime memory baseline on top of the verified build, separately from source-level static accounting.\n\n**Work:** Use a named emulator or machine and isolated build/run artifacts. Measure boot-idle memory and one minimal process if supported. State whether figures include framebuffer, caches, reserved pages, and emulator overhead.\n\n**Acceptance:** Reproducible procedure, exact environment/build/commit, units, raw observations or log locations, and separate idle/per-process figures. If runtime measurement is unsupported, state the concrete limitation; do not substitute estimates.\n\n### UOS-012 — Define data, update, and recovery requirements
 
 **Goal:** Clarify how the system should preserve user data and recover from failed updates or boot.
 
@@ -112,7 +112,7 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Goal:** Decide which current components are suitable foundations for Universal OS.
 
-**Work:** Compare retaining the current core, refactoring selected layers, and replacing the core while reusing audited components. Use evidence from UOS-001–005, including license/provenance, portability, compatibility, driver/GPU maturity, security, memory cost, maintenance effort, and reversal cost.
+**Work:** Compare retaining the current core, refactoring selected layers, and replacing the core while reusing audited components. Use evidence from UOS-001–005 and UOS-009–013, including license/provenance, portability, compatibility, driver/GPU maturity, security, static and runtime memory cost, maintenance effort, and reversal cost.
 
 **Acceptance:** A compact scorecard that cites task evidence, states unknowns, and identifies the smallest viable next build step.
 
@@ -132,7 +132,7 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Acceptance:** One bounded implementation task with explicit inputs, outputs, tests, and pass/fail criteria. Split it into code tasks before implementation if it spans independent components.
 
-## Long-range work map
+## Evidence and parallel-work protocol\n\n- Put each report at `universal-os/evidence/UOS-###/report.md`, with source links, commands, environment, commit SHA, findings, unknowns, and acceptance checklist. Link it from the task card when done. Store large logs as CI artifacts or attach a compact excerpt and location; do not commit generated disks, build trees, or unbounded logs.\n- One task ID has one active owner. Parallel workers do not edit the same source files or task card. Use isolated worktrees/output directories for builds and emulator state. If isolation is unavailable, continue non-conflicting research and record the blocked runtime check; do not corrupt or clean another task's artifacts.\n- Queue edits are serialized and rebased before push. A status change must include the commit/evidence link, and no task is DONE without its own acceptance evidence.\n- Hermes must preserve failed/skipped test output and record cleanup size and paths. Cleanup is limited to known generated outputs and must never remove source, user data, or another worker's active artifacts.\n\n## Long-range work map
 
 This section describes the work Universal OS will need beyond the current discovery phase. These are **provisional workstreams**, not tickets for Hermes to start prematurely. After UOS-007, turn the selected path into small tasks with explicit dependencies, files, tests, and acceptance evidence. Unselected architecture paths should be marked SUPERSEDED with a reason.
 
@@ -145,7 +145,7 @@ This section describes the work Universal OS will need beyond the current discov
 
 ### Phase B — Core OS services
 
-- Build only the services required by the vertical slice: process isolation, virtual memory, scheduling, handles/IPC, filesystem, timers, logging, networking, and device discovery.
+- Build only the services required by the vertical slice: process isolation, virtual memory, scheduling, handles/IPC, filesystem, timers, logging, networking, device discovery, service lifecycle, and observability.
 - Keep each subsystem separately testable; define ownership, error handling, resource limits, and failure behavior.
 - Add driver interfaces and a CPU graphics fallback before depending on accelerated GPU paths.
 - Acceptance gate: automated unit/integration tests, fault-injection cases for critical paths, boot and idle memory measurements, and a real-hardware support report.
@@ -175,7 +175,7 @@ Keep each compatibility track independently testable and share common kernel ser
 ### Phase F — Security, updates, and operations
 
 - Implement the threat-model controls, least privilege, process isolation, secure boot/update decisions where supported, signed/verified updates, rollback, backup/recovery, diagnostics, and security response process.
-- Define dependency inventory, vulnerability handling, source/provenance notices, and release artifact verification.
+- Define dependency inventory, vulnerability handling, source/provenance notices, software bill of materials, reproducible build strategy, and release artifact verification.
 - Acceptance gate: security review, adversarial/fault-injection tests, update interruption and rollback tests, recovery drills, and no unresolved release-blocking findings.
 
 ### Phase G — Performance, compatibility, and release
@@ -187,7 +187,7 @@ Keep each compatibility track independently testable and share common kernel ser
 
 ## Required gates between phases
 
-1. **Discovery gate:** UOS-001–005 and UOS-009–012 have evidence or explicit unknowns; UOS-006 compares options.
+1. **Discovery gate:** UOS-001–005 and UOS-009–013 have evidence or explicit unknowns; UOS-006 compares options.
 2. **Architecture gate:** UOS-007 records a chosen direction and owner decision. No major rewrite begins before this gate.
 3. **Vertical-slice gate:** UOS-008 specifies a bounded slice; implementation tasks are split and testable.
 4. **Expansion gate:** each new subsystem or ABI track has a named use case, dependency map, test fixture, memory impact measurement, and rollback/failure behavior.
@@ -224,5 +224,5 @@ Keep each compatibility track independently testable and share common kernel ser
 ### 2027-01-01 — Planning setup
 
 - Existing code observations and project constraints are in [HANDOFF.md](HANDOFF.md).
-- Current actionable work: UOS-001 through UOS-005 and UOS-009 through UOS-012, all independent and READY.
+- Current actionable work: UOS-001 through UOS-005 and UOS-009 through UOS-012 are independent and READY; UOS-013 follows the baseline build and static accounting.
 - No Universal OS kernel implementation is claimed by this queue.
