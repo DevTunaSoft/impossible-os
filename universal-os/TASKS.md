@@ -24,9 +24,13 @@ This queue has two horizons. The **discovery and architecture gate** below is th
 | UOS-003 | Map executable and ABI boundaries | READY | — | Loader/process/syscall inventory; independent of 001/002 |
 | UOS-004 | Inventory architecture and hardware coupling | READY | — | CPU/driver/GPU portability inventory; independent |
 | UOS-005 | Define compatibility targets and test fixtures | READY | — | App classes and concrete test candidates; independent research |
-| UOS-006 | Score reuse, refactor, and replacement options | QUEUED | 001, 002, 003, 004, 005 | One evidence-based comparison |
-| UOS-007 | Record the first architecture decision | QUEUED | 006 | Short decision record with rationale and reversal cost |
-| UOS-008 | Specify one vertical-slice implementation | QUEUED | 007 | A small buildable milestone and acceptance checks |
+| UOS-009 | Define initial hardware and test tiers | READY | — | Target device profiles and coverage limits |
+| UOS-010 | Map current build, CI, and evidence workflow | READY | — | Existing automation and local workflow only |
+| UOS-011 | Define security goals and threat boundaries | READY | — | Threat model and security constraints |
+| UOS-012 | Define data, update, and recovery requirements | READY | — | Requirements and failure cases only |
+| UOS-006 | Score reuse, refactor, and replacement options | QUEUED | UOS-001–005, UOS-009–012 | One evidence-based comparison |
+| UOS-007 | Record the first architecture decision | QUEUED | UOS-006 | Short decision record with rationale and reversal cost |
+| UOS-008 | Specify one vertical-slice implementation | QUEUED | UOS-007 | A small buildable milestone and acceptance checks |
 
 Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally independent and can proceed in parallel. UOS-006 is the first task that needs their combined evidence. If any evidence source is unavailable, record the gap and continue the other tasks.
 
