@@ -142,7 +142,13 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 **Acceptance:** One bounded implementation task with explicit inputs, outputs, tests, and pass/fail criteria. Split it into code tasks before implementation if it spans independent components.
 
 ## Evidence and parallel-work protocol
-\n- Put each report at `universal-os/evidence/UOS-###/report.md`, with source links, commands, environment, commit SHA, findings, unknowns, and acceptance checklist. Link it from the task card when done. Store large logs as CI artifacts or attach a compact excerpt and location; do not commit generated disks, build trees, or unbounded logs.\n- One task ID has one active owner. Parallel workers do not edit the same source files or task card. Use isolated worktrees/output directories for builds and emulator state. If isolation is unavailable, continue non-conflicting research and record the blocked runtime check; do not corrupt or clean another task's artifacts.\n- Queue edits are serialized and rebased before push. A status change must include the commit/evidence link, and no task is DONE without its own acceptance evidence.\n- Hermes must preserve failed/skipped test output and record cleanup size and paths. Cleanup is limited to known generated outputs and must never remove source, user data, or another worker's active artifacts.\n\n## Long-range work map
+
+- Put each report at `universal-os/evidence/UOS-###/report.md`, with source links, commands, environment, commit SHA, findings, unknowns, and acceptance checklist. Link it from the task card when done. Store large logs as CI artifacts or attach a compact excerpt and location; do not commit generated disks, build trees, or unbounded logs.
+- One task ID has one active owner. Parallel workers do not edit the same source files or task card. Use isolated worktrees/output directories for builds and emulator state. If isolation is unavailable, continue non-conflicting research and record the blocked runtime check; do not corrupt or clean another task's artifacts.
+- Queue edits are serialized and rebased before push. A status change must include the commit/evidence link, and no task is DONE without its own acceptance evidence.
+- Hermes must preserve failed/skipped test output and record cleanup size and paths. Cleanup is limited to known generated outputs and must never remove source, user data, or another worker's active artifacts.
+
+## Long-range work map
 
 This section describes the work Universal OS will need beyond the current discovery phase. These are **provisional workstreams**, not tickets for Hermes to start prematurely. After UOS-007, turn the selected path into small tasks with explicit dependencies, files, tests, and acceptance evidence. Unselected architecture paths should be marked SUPERSEDED with a reason.
 
