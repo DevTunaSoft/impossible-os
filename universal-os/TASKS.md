@@ -73,9 +73,9 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Goal:** Turn “Windows, Linux, Android apps” into testable target classes without overstating support.
 
-**Work:** List representative app types and candidate fixtures for Windows PE/Win32, Linux ELF/syscalls/dynamic linking, and Android APK/ART/Bionic/Binder/graphics/lifecycle. Respect the no-required-guest product rule; VMs may be used as development tools only.
+**Work:** List representative app types and candidate fixtures for Windows PE/Win32, Linux ELF/syscalls/dynamic linking, and Android APK/ART/Bionic/Binder/graphics/lifecycle. Check fixture licenses and provenance and prefer small redistributable test programs. Respect the no-required-guest product rule; VMs may be used as development tools only.
 
-**Acceptance:** Each target identifies format/runtime/API expectations, a candidate app or fixture, a testable first behavior, and unresolved prerequisites. Mark every target as proposed, not implemented.
+**Acceptance:** Each target identifies format/runtime/API expectations, a candidate app or fixture, fixture license/provenance, a testable first behavior, and unresolved prerequisites. Mark every target as proposed, not implemented.
 
 ### UOS-009 — Define initial hardware and test tiers
 
