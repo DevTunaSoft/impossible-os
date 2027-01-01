@@ -23,6 +23,7 @@ The existing Impossible OS code is the starting codebase and an engineering refe
 8. **No lock-in:** Keep app formats, runtimes, drivers, package sources, and build tools behind documented interfaces. Avoid making one vendor or library a hard requirement without a documented reason.
 9. **Updates and recovery:** The future system should have a selectively immutable foundation, transactional updates, recovery, and mutable user data, applications, settings, development tools, and approved extensions.
 10. **Open source:** Keep source and third-party notices accurate. Reuse of code from this repository carries its GPL-3.0-only terms. Do not change the repository license or copy code with incompatible terms without a documented review.
+11. **Operational independence:** Core boot, local login, files, recovery, and built-in tools must not require a cloud account, one vendor service, an AI service, or network access. Optional online features must fail safely and leave local system use available.
 
 ## Existing code facts that shape the first review
 
@@ -61,6 +62,6 @@ A section called planned, stubbed, or researched must not be described as implem
 
 ## First engineering phase
 
-The first phase is evidence gathering, not a broad rewrite. Establish the repository/build baseline, measure memory, map the current loader and syscall boundaries, inventory architecture and driver coupling, define initial hardware/test tiers, map the current build and evidence workflow, and record security plus update/recovery requirements. These discovery tasks are independent and can run concurrently. Then compare continuing with the existing kernel, refactoring selected foundations, or replacing the core while reusing audited components. The project queue defines the exact deliverables and acceptance checks.
+The first phase is evidence gathering, not a broad rewrite. Establish the repository/build baseline, inventory static memory costs, then measure runtime memory from the verified build, map the current loader and syscall boundaries, inventory architecture and driver coupling, define initial hardware and future portability targets, map the current build and evidence workflow, and record security plus update/recovery requirements. The source/research tasks are independent and can run concurrently; runtime measurement depends only on the baseline build and static accounting. Then compare continuing with the existing kernel, refactoring selected foundations, or replacing the core while reusing audited components. The project queue defines the exact deliverables and acceptance checks.
 
 The target first-release date is January 2028. Treat it as a planning target, not a reason to weaken security, compatibility evidence, or memory requirements. Re-estimate it after the architecture decision and first measured vertical slice.
