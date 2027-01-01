@@ -50,6 +50,8 @@ This repository is a fork of [Rizonesoft's Impossible OS](https://github.com/riz
 
 This is a proposed direction, not an implemented capability or compatibility claim. The current codebase is x86-64 and Win32-first. Its [Linux compatibility roadmap](todo/10-platform-services/TODO-10-linux-compat.md) and [Android compatibility research](todo/18-future-research/TODO-06-android-app-compatibility.md) need to be reviewed against Universal OS requirements before an implementation plan is chosen. Upstream attribution and the GPL-3.0 license are preserved.
 
+The [Universal OS engineering handoff](universal-os/HANDOFF.md) defines the project goals and engineering expectations. The [running task list](universal-os/TASKS.md) is the canonical queue, with independent tasks and evidence-based acceptance checks.
+
 
 ## Contents
 
