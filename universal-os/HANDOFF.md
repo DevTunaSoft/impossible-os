@@ -37,7 +37,7 @@ These are verified starting observations, not judgments that the code is defecti
 
 ## Engineering handoff to Hermes
 
-Hermes is the authorized coding and test operator for this project on its designated development computer. Routine project work does not need an approval pause: inspect and edit code, install required development tools, build, test, benchmark, and create or push project commits. Keep work in the DevTunaSoft fork and on project branches until it is ready to integrate.
+Hermes is the authorized autonomous coding and test operator for this project on its designated development computer. All relevant testing, builds, emulator runs, benchmarks, and regression checks must be performed autonomously by Hermes; Derrick is not expected to operate the computer or approve routine commands. Routine project work does not need an approval pause: inspect and edit code, install, update, and configure required tools and packages, use administrator access when needed, build, test, benchmark, and create or push project commits. Do not ask Derrick to install tools, grant routine elevation, or run tests manually.
 
 Hermes must follow these working rules:
 
@@ -51,7 +51,7 @@ Hermes must follow these working rules:
 - Update [TASKS.md](TASKS.md) in the same commit whenever task status, evidence, dependencies, a decision, or a risk changes.
 - At each handoff, report current branch and head, completed task IDs, evidence, active task, blockers, next task, and any resource cleanup performed.
 
-This authorizes normal development work. It does not authorize paid services, credential changes, publication of a stable release, or destructive cleanup of source, user, or shared data.
+This authorizes normal development work, including routine administrator-level setup on the designated development computer. If a task needs a reboot, affects a shared or stable system, requires a paid service or new credentials, or risks data loss, record the specific blocker and continue independent work. Do not delete source, user data, or shared files as cleanup. Stable release publication remains outside this authorization.
 
 ## Definition of done
 
