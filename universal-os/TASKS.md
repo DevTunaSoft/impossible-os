@@ -28,7 +28,8 @@ This queue has two horizons. The **discovery and architecture gate** below is th
 | UOS-010 | Map current build, CI, and evidence workflow | READY | — | Existing automation and local workflow only |
 | UOS-011 | Define security goals and threat boundaries | READY | — | Threat model and security constraints |
 | UOS-012 | Define data, update, and recovery requirements | READY | — | Requirements and failure cases only |
-| UOS-006 | Score reuse, refactor, and replacement options | QUEUED | UOS-001–005, UOS-009–012 | One evidence-based comparison |
+| UOS-013 | Measure boot-idle and process memory | QUEUED | UOS-001, UOS-002 | Runtime memory report; isolated build/run artifacts |
+| UOS-006 | Score reuse, refactor, and replacement options | QUEUED | UOS-001–005, UOS-009–013 | One evidence-based comparison |
 | UOS-007 | Record the first architecture decision | QUEUED | UOS-006 | Short decision record with rationale and reversal cost |
 | UOS-008 | Specify one vertical-slice implementation | QUEUED | UOS-007 | A small buildable milestone and acceptance checks |
 
@@ -44,13 +45,13 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Acceptance:** Report exact commit and upstream comparison; exact commands and environment; actual build/test outcomes and logs; dirty files before and after; no source changes. Do not claim a command ran unless it did.
 
-### UOS-002 — Measure current memory footprint
+### UOS-002 — Inventory static memory costs
 
-**Goal:** Produce a measured baseline that can guide low-memory decisions.
+**Goal:** Inventory memory that can be calculated without relying on a concurrently produced boot image.
 
-**Work:** Record static task/process storage from source and build artifacts; measure boot-idle memory in a named emulator or machine; measure one minimal process if supported. Identify measurement method and whether values include framebuffer, caches, or reserved pages.
+**Work:** Record static task/process storage and other fixed buffers from source and available build artifacts. Identify per-task/per-thread multipliers, compile-time limits, and likely lazy versus always-allocated state. Do not run a competing build or runtime measurement.
 
-**Acceptance:** Each figure includes environment, build flavor, method, units, and evidence. Separate static, boot-idle, and per-process figures. If a measure cannot be collected, explain the exact limitation and leave it unknown.
+**Acceptance:** Source-linked table with exact sizes, formulas, units, build flavor if applicable, and known omissions. Keep runtime measurements in UOS-013. If a value depends on linker layout or unavailable artifacts, label it unknown.
 
 ### UOS-003 — Map executable and ABI boundaries
 
@@ -100,13 +101,21 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Acceptance:** A concise threat model with scoped in/out-of-scope threats, required properties, evidence, and unresolved owner decisions. Do not design or implement a security subsystem in this task.
 
-### UOS-013 — Measure boot-idle and process memory\n\n**Goal:** Measure the runtime memory baseline on top of the verified build, separately from source-level static accounting.\n\n**Work:** Use a named emulator or machine and isolated build/run artifacts. Measure boot-idle memory and one minimal process if supported. State whether figures include framebuffer, caches, reserved pages, and emulator overhead.\n\n**Acceptance:** Reproducible procedure, exact environment/build/commit, units, raw observations or log locations, and separate idle/per-process figures. If runtime measurement is unsupported, state the concrete limitation; do not substitute estimates.\n\n### UOS-012 — Define data, update, and recovery requirements
+### UOS-012 — Define data, update, and recovery requirements
 
 **Goal:** Clarify how the system should preserve user data and recover from failed updates or boot.
 
-**Work:** Capture requirements for immutable/selectively immutable system areas, mutable user/app/config data, transactional updates, rollback, recovery media or environment, encryption considerations, and disk-space expectations. List failure scenarios.
+**Work:** Capture requirements for immutable/selectively immutable system areas, mutable user/app/config data, transactional updates, rollback, recovery media or environment, encryption considerations, and disk-space expectations. List failure scenarios. Leave cryptographic trust and threat controls to UOS-011.
 
 **Acceptance:** A requirements table with data classes, update behavior, recovery behavior, assumptions, and measurable acceptance questions. Do not select a storage or update technology in this task.
+
+### UOS-013 — Measure boot-idle and process memory
+
+**Goal:** Measure the runtime memory baseline on top of the verified build, separately from source-level static accounting.
+
+**Work:** Use a named emulator or machine and isolated build/run artifacts. Measure boot-idle memory and one minimal process if supported. State whether figures include framebuffer, caches, reserved pages, and emulator overhead.
+
+**Acceptance:** Reproducible procedure, exact environment/build/commit, units, raw observations or log locations, and separate idle/per-process figures. If runtime measurement is unsupported, state the concrete limitation; do not substitute estimates.
 
 ### UOS-006 — Score reuse, refactor, and replacement options
 
@@ -132,7 +141,8 @@ Tasks UOS-001 through UOS-005 and UOS-009 through UOS-012 are intentionally inde
 
 **Acceptance:** One bounded implementation task with explicit inputs, outputs, tests, and pass/fail criteria. Split it into code tasks before implementation if it spans independent components.
 
-## Evidence and parallel-work protocol\n\n- Put each report at `universal-os/evidence/UOS-###/report.md`, with source links, commands, environment, commit SHA, findings, unknowns, and acceptance checklist. Link it from the task card when done. Store large logs as CI artifacts or attach a compact excerpt and location; do not commit generated disks, build trees, or unbounded logs.\n- One task ID has one active owner. Parallel workers do not edit the same source files or task card. Use isolated worktrees/output directories for builds and emulator state. If isolation is unavailable, continue non-conflicting research and record the blocked runtime check; do not corrupt or clean another task's artifacts.\n- Queue edits are serialized and rebased before push. A status change must include the commit/evidence link, and no task is DONE without its own acceptance evidence.\n- Hermes must preserve failed/skipped test output and record cleanup size and paths. Cleanup is limited to known generated outputs and must never remove source, user data, or another worker's active artifacts.\n\n## Long-range work map
+## Evidence and parallel-work protocol
+\n- Put each report at `universal-os/evidence/UOS-###/report.md`, with source links, commands, environment, commit SHA, findings, unknowns, and acceptance checklist. Link it from the task card when done. Store large logs as CI artifacts or attach a compact excerpt and location; do not commit generated disks, build trees, or unbounded logs.\n- One task ID has one active owner. Parallel workers do not edit the same source files or task card. Use isolated worktrees/output directories for builds and emulator state. If isolation is unavailable, continue non-conflicting research and record the blocked runtime check; do not corrupt or clean another task's artifacts.\n- Queue edits are serialized and rebased before push. A status change must include the commit/evidence link, and no task is DONE without its own acceptance evidence.\n- Hermes must preserve failed/skipped test output and record cleanup size and paths. Cleanup is limited to known generated outputs and must never remove source, user data, or another worker's active artifacts.\n\n## Long-range work map
 
 This section describes the work Universal OS will need beyond the current discovery phase. These are **provisional workstreams**, not tickets for Hermes to start prematurely. After UOS-007, turn the selected path into small tasks with explicit dependencies, files, tests, and acceptance evidence. Unselected architecture paths should be marked SUPERSEDED with a reason.
 
